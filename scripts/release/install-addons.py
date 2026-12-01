@@ -16,8 +16,7 @@ import tomllib
 
 def data_root():
     if sys.platform == "darwin":
-        default = Path.home() / "Library/Application Support/focus-editor"
-        return default if default.is_dir() else Path.home() / ".local/share/focus-editor"
+        return Path.home() / "Library/Application Support/focus-editor"
     value = os.environ.get("XDG_DATA_HOME", "")
     base = Path(value) if value and Path(value).is_absolute() else Path.home() / ".local/share"
     return base / "focus-editor"
@@ -56,7 +55,7 @@ def install(source, destination, ids=None, editor="focus-editor"):
             if not path.is_relative_to(resolved_directory) or not path.is_file():
                 raise ValueError("Addon asset escapes its directory")
             validated.append((relative, path))
-        target_platform = {("Linux", "x86_64"): "x86_64-unknown-linux-gnu", ("Linux", "aarch64"): "aarch64-unknown-linux-gnu", ("Darwin", "arm64"): "aarch64-apple-darwin", ("Darwin", "x86_64"): "x86_64-apple-darwin"}.get((platform.system(), platform.machine()))
+        target_platform = {("Linux", "x86_64"): "x86_64-unknown-linux-gnu", ("Linux", "aarch64"): "aarch64-unknown-linux-gnu", ("Darwin", "arm64"): "aarch64-apple-darwin"}.get((platform.system(), platform.machine()))
         if manifest.get("target") and manifest["target"] != target_platform:
             raise ValueError("Addon package targets a different platform")
         addon_root = Path(destination) / "addons"

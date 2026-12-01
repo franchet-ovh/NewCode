@@ -36,13 +36,6 @@ writable; failures leave the existing installation available and the Updates
 menu provides a manual download link. Source-build binaries are also eligible
 when a newer published version exists.
 
-On macOS, the editor uses `~/Library/Application Support/focus-editor` when that
-directory exists. Otherwise it uses `~/.local/share/focus-editor`, including the
-addons installed by `bash scripts/install.sh`. Logs, addon installation, and
-shared application data use the same selected root. Startup logs record the
-chosen directory and addon path. If both directories exist, the macOS default
-takes priority.
-
 A dot on the **Addons** activity icon means an installed addon has a newer
 compatible published package. Opening Addons does not dismiss the dot; install
 updates there manually. Addon data is preserved. Update checks use the machine
