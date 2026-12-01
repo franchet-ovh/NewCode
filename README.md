@@ -20,6 +20,27 @@ their data untouched. Add this directory to `PATH` if needed. If the latest
 release's assets have not finished uploading, rerun the installer after its build
 completes.
 
+The editor checks for editor and addon updates in the background at startup and
+every 24 hours. New stable editor packages for the running OS and architecture
+are downloaded and checksum-verified automatically. **Updates** in the menu shows
+the result and offers a manual retry; the status bar reports when an update is
+ready. Close and launch the editor to use it. A browser page reload does not
+restart the editor process.
+
+Updates replace the binaries where they are installed, following executable
+symlinks to their targets and preserving the links. The editor and companion
+server are updated together; running sessions continue until restarted. macOS
+updates use already-published DMGs and replace the installed app bundle. Update
+checks never trigger release builds. The installation directories must be
+writable; failures leave the existing installation available and the Updates
+menu provides a manual download link. Source-build binaries are also eligible
+when a newer published version exists.
+
+A dot on the **Addons** activity icon means an installed addon has a newer
+compatible published package. Opening Addons does not dismiss the dot; install
+updates there manually. Addon data is preserved. Update checks use the machine
+running the editor, including when its UI is viewed through a remote browser.
+
 Publishing a GitHub release (including a prerelease) builds the tagged source and attaches:
 
 - `focus-editor-<tag>-linux-amd64.tar.gz`

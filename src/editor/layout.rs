@@ -232,6 +232,7 @@ impl EditorApp {
         ui.menu_button("Addons", |ui| {
             self.addons.menu(ui, &mut self.settings.addon_enabled)
         });
+        ui.menu_button("Updates", |ui| self.updates.menu(ui));
         if self.addons.take_manager_request() {
             self.sidebar_mode = SidebarMode::AddonManager;
             if super::mobile::is_compact(ctx.viewport_rect().width()) {
@@ -294,14 +295,27 @@ impl EditorApp {
                     {
                         self.sidebar_mode = SidebarMode::Git;
                     }
-                    if theme::nav_button(
+                    let addons_button = theme::nav_button(
                         ui,
                         Icon::Addons,
                         self.sidebar_mode == SidebarMode::AddonManager,
-                        "Addons",
-                    )
-                    .clicked()
-                    {
+                        if self.addons.has_updates() {
+                            "Addons — updates available"
+                        } else {
+                            "Addons"
+                        },
+                    );
+                    if self.addons.has_updates() {
+                        ui.painter().circle_filled(
+                            addons_button.rect.right_top() + egui::vec2(-9.0, 9.0),
+                            3.5,
+                            colors.accent,
+                        );
+                        addons_button
+                            .clone()
+                            .on_hover_text("Addon updates available");
+                    }
+                    if addons_button.clicked() {
                         self.sidebar_mode = SidebarMode::AddonManager;
                         self.addons.open_manager();
                         self.addons.take_manager_request();

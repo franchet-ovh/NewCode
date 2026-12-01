@@ -79,6 +79,7 @@ pub(crate) struct EditorApp {
     mobile: mobile::MobileState,
     git_ui: crate::git_ui::GitUi,
     addons: crate::addons::Addons,
+    updates: crate::updates::Updates,
     search_query: String,
     search_results: Vec<FileMatches>,
     pending_editor_cursor: Option<usize>,
@@ -153,6 +154,7 @@ impl EditorApp {
         addons.discover(&settings.addon_enabled);
         addons.suppressed = arguments.disabled_addons.clone();
         addons.apply_settings(&settings.addon_enabled, &settings.addon_state);
+        addons.enable_update_checks();
         let mut app = Self {
             indentation: indentation::State::load(),
             navigation: Default::default(),
@@ -183,6 +185,7 @@ impl EditorApp {
             mobile: Default::default(),
             git_ui: crate::git_ui::GitUi::default(),
             addons,
+            updates: crate::updates::Updates::new(),
             search_query: String::new(),
             search_results: Vec::new(),
             pending_editor_cursor: None,
@@ -267,6 +270,7 @@ impl EditorApp {
         }
         let opened_find = self.editor_shortcuts(ctx);
         self.update_addons(ctx);
+        self.updates.tick(ctx);
         self.update_window_title(ctx);
         // Hidden panels still own live processes and asynchronous work.
         if let Some(terminal) = self.top.as_mut() {
