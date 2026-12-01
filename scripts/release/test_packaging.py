@@ -21,6 +21,25 @@ spec.loader.exec_module(installer)
 
 
 class PackagingTests(unittest.TestCase):
+    def test_extracted_release_installs_manifest_and_assets_from_source_root(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "extracted-release-linux-amd64"
+            source.mkdir()
+            manifest = "id='github'\nprotocol=1\nexecutable='program'\nicon='icon.png'\n"
+            (source / "addon.toml").write_text(manifest)
+            (source / "program").write_bytes(b"executable")
+            (source / "program").chmod(0o755)
+            (source / "icon.png").write_bytes(b"icon")
+            destination = root / "app"
+            self.assertEqual(installer.install(source, destination, ["other"]), [])
+            target = destination / "addons/github"
+            self.assertEqual(installer.install(source, destination, ["github"]), [target])
+            self.assertEqual((target / "addon.toml").read_text(), manifest)
+            self.assertEqual((target / "program").read_bytes(), b"executable")
+            self.assertEqual((target / "icon.png").read_bytes(), b"icon")
+            self.assertTrue((target / "program").stat().st_mode & 0o111)
+
     def test_macos_binaries_require_the_selected_native_architecture(self):
         for target, architecture in zip(MACOS_TARGETS, ("x86_64", "arm64")):
             with self.subTest(target=target):

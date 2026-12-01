@@ -25,13 +25,17 @@ def data_root():
 def install(source, destination, ids=None, editor="focus-editor"):
     source = Path(source).resolve(strict=True)
     installed = []
-    for directory in sorted(source.iterdir()):
-        if not directory.is_dir() or (ids and directory.name not in ids):
+    single = (source / "addon.toml").is_file()
+    directories = [source] if single else sorted(source.iterdir())
+    for directory in directories:
+        if not directory.is_dir() or (not single and ids and directory.name not in ids):
             continue
         manifest = tomllib.loads((directory / "addon.toml").read_text())
         addon_id = manifest["id"]
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", addon_id) or directory.name != addon_id:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", addon_id) or (not single and directory.name != addon_id):
             raise ValueError("Invalid addon ID/directory")
+        if ids and addon_id not in ids:
+            continue
         if manifest["protocol"] != 1:
             raise ValueError("Unsupported addon protocol")
         if manifest.get("editor_version_req") is not None:
@@ -131,7 +135,8 @@ def main():
     if not source.exists():
         source = here / "Focus Editor.app/Contents/Resources/addons"
     parser.add_argument("--addon", action="append", help="Install only this addon ID; repeat for several")
-    parser.add_argument("--source", type=Path, default=source)
+    parser.add_argument("--source", type=Path, default=source,
+                        help="Addon collection or extracted release directory containing addon.toml")
     parser.add_argument("--data-root", type=Path, default=data_root())
     parser.add_argument("--editor", default="focus-editor", help="Editor executable used for compatibility validation")
     args = parser.parse_args()
