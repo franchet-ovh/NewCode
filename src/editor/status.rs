@@ -76,6 +76,9 @@ impl EditorApp {
             Item { text: git, details: git_details, action: Some(Action::Git), max_width: 240.0 },
             Item { text: format!("Logs: {errors} errors, {warnings} warnings"), details: "Retained application logs for this session, not compiler diagnostics. Click to view warnings and errors.".into(), action: Some(Action::Logs), max_width: 230.0 },
         ];
+        if let Some(message) = self.updates.summary() {
+            items.push(Item::label(message));
+        }
         if let Some(path) = self.active_file.clone() {
             let cursor = self
                 .pending_editor_cursor

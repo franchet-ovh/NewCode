@@ -326,7 +326,15 @@ impl EditorApp {
                             (MobilePanel::Terminal, "Terminal".to_owned()),
                             (MobilePanel::Logs, "Logs".to_owned()),
                             (MobilePanel::Problems, "Problems".to_owned()),
-                            (MobilePanel::Manager, "Addon Manager".to_owned()),
+                            (
+                                MobilePanel::Manager,
+                                if self.addons.has_updates() {
+                                    "Addon Manager •"
+                                } else {
+                                    "Addon Manager"
+                                }
+                                .to_owned(),
+                            ),
                         ];
                         entries.extend(addons.iter().map(|(id, name, side)| {
                             (

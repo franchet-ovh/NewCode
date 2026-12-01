@@ -35,6 +35,7 @@ Examples:
         println!("focus-editor-server {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    crate::updates::apply_at_startup();
     crate::platform::prepare_environment();
     let config = Arc::new(config::Config::load(&args)?);
     let server = Arc::new(Server::http(config.address).map_err(std::io::Error::other)?);

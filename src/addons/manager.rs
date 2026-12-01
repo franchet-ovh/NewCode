@@ -34,6 +34,10 @@ pub(super) struct Manager {
     changing: Option<String>,
     settings: Option<settings::Draft>,
     settings_update: Option<settings::SettingsUpdate>,
+    update_checks: bool,
+    update_checked: Option<std::time::Instant>,
+    update_pending: Option<mpsc::Receiver<Result<Catalog, String>>>,
+    update_catalog: Option<Catalog>,
 }
 impl Default for Manager {
     fn default() -> Self {
@@ -55,10 +59,75 @@ impl Default for Manager {
             changing: None,
             settings: None,
             settings_update: None,
+            update_checks: false,
+            update_checked: None,
+            update_pending: None,
+            update_catalog: None,
         }
     }
 }
 impl Addons {
+    pub fn enable_update_checks(&mut self) {
+        self.manager.update_checks = !cfg!(test);
+    }
+
+    pub fn has_updates(&self) -> bool {
+        self.manager.update_catalog.as_ref().is_some_and(|catalog| {
+            available(catalog).iter().any(|package| {
+                self.entries.iter().any(|addon| {
+                    addon.manifest.id == package.id
+                        && newer(&package.version, &addon.manifest.version)
+                })
+            })
+        })
+    }
+
+    fn update_check_tick(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.manager.update_pending {
+            match rx.try_recv() {
+                Ok(result) => {
+                    match result {
+                        Ok(catalog) => {
+                            // Never replace a release explicitly selected in the manager.
+                            if self.manager.release == "latest" && !self.manager_busy() {
+                                self.manager.catalog = Some(catalog.clone());
+                            }
+                            self.manager.update_catalog = Some(catalog);
+                        }
+                        Err(error) => log::warn!("Addon update check failed: {error}"),
+                    }
+                    self.manager.update_pending = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.manager.update_pending = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.manager.update_checks
+            && self.manager.update_pending.is_none()
+            && self
+                .manager
+                .update_checked
+                .is_none_or(|t| t.elapsed() >= crate::updates::INTERVAL)
+        {
+            self.manager.update_checked = Some(std::time::Instant::now());
+            let (tx, rx) = mpsc::channel();
+            self.manager.update_pending = Some(rx);
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(catalog::fetch("latest"));
+                ctx.request_repaint();
+            });
+        }
+        if self.manager.update_checks {
+            let remaining = self
+                .manager
+                .update_checked
+                .map(|t| crate::updates::INTERVAL.saturating_sub(t.elapsed()))
+                .unwrap_or(crate::updates::INTERVAL);
+            ctx.request_repaint_after(remaining.max(std::time::Duration::from_secs(1)));
+        }
+    }
+
     pub fn take_settings_update(&mut self) -> Option<settings::SettingsUpdate> {
         self.manager.settings_update.take()
     }
@@ -122,6 +191,67 @@ enum Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_dot_tracks_versions_and_compatibility_even_when_disabled() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = running_fixture(root.path());
+        host.entries[0].manifest.version = "0.9.0".into();
+        host.entries[0].enabled = false;
+        host.manager.update_catalog = Some(Catalog {
+            schema: 2,
+            release: "latest".into(),
+            editor_version: String::new(),
+            packages: vec![package()],
+        });
+        assert!(host.has_updates());
+        host.open_manager();
+        assert!(
+            host.has_updates(),
+            "Viewing updates must not dismiss the dot"
+        );
+        host.entries[0].manifest.version = "1.0.0".into();
+        assert!(!host.has_updates());
+        host.entries[0].manifest.version = "0.9.0".into();
+        let catalog = host.manager.update_catalog.as_mut().unwrap();
+        catalog.packages[0].editor_version_req = Some(">99.0.0".into());
+        assert!(!host.has_updates());
+        let catalog = host.manager.update_catalog.as_mut().unwrap();
+        catalog.packages[0].editor_version_req = None;
+        catalog.packages[0].target = "wrong-platform".into();
+        assert!(!host.has_updates());
+        host.entries.clear();
+        assert!(!host.has_updates());
+        assert!(!newer("0.10.0", "1.0.0"));
+        assert!(newer("0.10.0", "0.9.0"));
+    }
+
+    #[test]
+    fn background_catalog_does_not_replace_selected_release() {
+        let mut host = Addons::default();
+        host.manager.release = "addon_fixture_1.0.0".into();
+        host.manager.catalog = Some(Catalog {
+            schema: 2,
+            release: "selected".into(),
+            editor_version: String::new(),
+            packages: vec![],
+        });
+        let (tx, rx) = mpsc::channel();
+        host.manager.update_pending = Some(rx);
+        tx.send(Ok(Catalog {
+            schema: 2,
+            release: "latest".into(),
+            editor_version: String::new(),
+            packages: vec![package()],
+        }))
+        .unwrap();
+        host.update_check_tick(&egui::Context::default());
+        assert_eq!(host.manager.catalog.as_ref().unwrap().release, "selected");
+        assert_eq!(
+            host.manager.update_catalog.as_ref().unwrap().release,
+            "latest"
+        );
+    }
+
     fn package() -> Package {
         Package {
             id: "fixture".into(),
@@ -391,6 +521,16 @@ mod tests {
         }
     }
 }
+fn newer(candidate: &str, installed: &str) -> bool {
+    match (
+        semver::Version::parse(candidate),
+        semver::Version::parse(installed),
+    ) {
+        (Ok(candidate), Ok(installed)) => candidate > installed,
+        _ => false,
+    }
+}
+
 fn compatibility(catalog: &Catalog, package: &Package) -> Option<String> {
     if catalog.schema == 1 && catalog.editor_version != env!("CARGO_PKG_VERSION") {
         Some(format!(
@@ -444,6 +584,12 @@ impl Addons {
     }
 
     pub fn open_manager(&mut self) {
+        if self.manager.release == "latest"
+            && !self.manager_busy()
+            && let Some(catalog) = &self.manager.update_catalog
+        {
+            self.manager.catalog = Some(catalog.clone());
+        }
         self.manager.requested = true;
         self.manager.detail_visible = true;
         if let Ok(root) = crate::app_paths::data_root() {
@@ -605,6 +751,7 @@ impl Addons {
         });
     }
     pub fn manager_tick(&mut self, ctx: &egui::Context, enabled_settings: &BTreeMap<String, bool>) {
+        self.update_check_tick(ctx);
         let mut events = Vec::new();
         if let Some(receiver) = &self.manager.pending {
             loop {
@@ -637,6 +784,9 @@ impl Addons {
                 }
                 Event::Progress(text) => self.manager.progress = text,
                 Event::Catalog(catalog) => {
+                    if catalog.release == "latest" {
+                        self.manager.update_catalog = Some(catalog.clone());
+                    }
                     self.manager.catalog = Some(catalog);
                     self.manager.pending = None;
                     self.manager.progress = "Catalog ready".into();

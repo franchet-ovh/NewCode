@@ -181,6 +181,7 @@ impl EditorApp {
         }
         let suppressed = self.addons.suppressed.clone();
         self.addons = crate::addons::Addons::default();
+        self.addons.enable_update_checks();
         self.addons.suppressed = suppressed;
         self.addons
             .set_workspace_storage(settings.workspace.as_deref());

@@ -19,6 +19,7 @@ mod syntax;
 mod terminal;
 mod terminal_fonts;
 mod ui_theme;
+mod updates;
 mod workspaces;
 
 #[cfg(test)]
@@ -56,6 +57,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("focus-editor {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    updates::apply_at_startup();
     platform::prepare_environment();
     if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return Err("Focus Editor supports Linux and macOS".into());
