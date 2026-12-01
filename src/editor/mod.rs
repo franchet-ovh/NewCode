@@ -15,6 +15,7 @@ use text_view::EditorLayoutCache;
 mod addons;
 mod clipboard;
 mod close_dialog;
+mod container_attach;
 mod creation;
 mod deletion;
 mod disk_changes;
@@ -57,6 +58,8 @@ pub(crate) struct EditorApp {
     settings: Settings,
     settings_path: PathBuf,
     pending_workspace: Option<PathBuf>,
+    attachment_ui: container_attach::AttachUi,
+    container_tabs: Option<PathBuf>,
     open_files: Vec<PathBuf>,
     active_file: Option<PathBuf>,
     preview_file: Option<PathBuf>,
@@ -136,7 +139,20 @@ impl EditorApp {
             Err(error) => (None, Some(format!("Terminal failed to start: {error}"))),
         };
         theme::apply(ctx, settings.appearance);
-        let (open_files, active_file, buffer) = restore_open_files(&settings);
+        let container_tabs = arguments.attachment.as_ref().and_then(|attachment| {
+            container_attach::session_path(attachment)
+                .map_err(|error| log::warn!("{error}"))
+                .ok()
+        });
+        let tabs = container_attach::tab_settings(&settings, container_tabs.as_deref())
+            .unwrap_or_else(|error| {
+                log::warn!("{error}");
+                let mut empty = settings.clone();
+                empty.open_files.clear();
+                empty.active_file = None;
+                empty
+            });
+        let (open_files, active_file, buffer) = restore_open_files(&tabs);
         let next_document_id = open_files.len() as u64;
         let document_ids = open_files
             .iter()
@@ -163,6 +179,8 @@ impl EditorApp {
             settings,
             settings_path,
             pending_workspace: None,
+            attachment_ui: Default::default(),
+            container_tabs,
             open_files,
             active_file,
             preview_file: None,
@@ -244,6 +262,7 @@ impl EditorApp {
                 crate::file_picker::Purpose::Addon => self.addons.install_local(ctx, path),
             }
         }
+        self.poll_attachment(ctx);
         self.dev_container
             .sync_workspace(self.settings.workspace.as_deref());
         if self.dev_container.tick() {
@@ -302,6 +321,7 @@ impl EditorApp {
         self.poll_disk_changes(ctx);
         self.update_navigation(ctx);
         if !self.disk_changes.has_conflict() {
+            self.attach_dialog(ctx);
             self.rename_dialog(ctx);
             self.close_dialog(ctx);
             if !self.disk_changes.has_conflict() {

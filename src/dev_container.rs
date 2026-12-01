@@ -87,6 +87,9 @@ impl Default for DevContainer {
 }
 
 impl DevContainer {
+    pub(crate) fn busy(&self) -> bool {
+        self.events.is_some()
+    }
     pub(crate) fn sync_workspace(&mut self, workspace: Option<&Path>) {
         let workspace = workspace.map(Path::to_path_buf);
         if self.workspace == workspace {

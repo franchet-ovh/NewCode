@@ -2,6 +2,9 @@
 # Isolated Docker substitute for attachment tests. Reject all lifecycle commands.
 printf '%s %s\n' "$1" "$2" >> "$FOCUS_ATTACH_TEST_ROOT/docker.log"
 case "$1" in
+    ps)
+        printf 'my-container\nother-container\n'
+        ;;
     inspect)
         /bin/cat "$FOCUS_ATTACH_TEST_ROOT/inspection.json"
         ;;
