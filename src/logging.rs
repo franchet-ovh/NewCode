@@ -287,6 +287,7 @@ fn init_at(
             Ok(())
         });
     logger.try_init()?;
+    crate::app_paths::log_data_root()?;
     Ok(())
 }
 

@@ -20,9 +20,9 @@ fn should_detach(args: &[OsString]) -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn log_path() -> io::Result<PathBuf> {
-    dirs::data_local_dir()
-        .map(|root| root.join("focus-editor/logs/launch.log"))
-        .ok_or_else(|| {
+    crate::app_paths::data_root()
+        .map(|root| root.join("logs/launch.log"))
+        .map_err(|_| {
             io::Error::other(
                 "Cannot find the local data directory for launch logs. Use --foreground.",
             )

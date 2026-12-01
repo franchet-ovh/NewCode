@@ -1,9 +1,45 @@
 //! One application data root for logs and installed addons.
 use std::{io, path::PathBuf};
 pub(crate) fn data_root() -> io::Result<PathBuf> {
-    dirs::data_local_dir()
+    let default = dirs::data_local_dir()
         .map(|p| p.join("focus-editor"))
-        .ok_or_else(|| io::Error::other("Cannot locate application data directory"))
+        .ok_or_else(|| io::Error::other("Cannot locate application data directory"))?;
+    #[cfg(target_os = "macos")]
+    {
+        let home =
+            dirs::home_dir().ok_or_else(|| io::Error::other("Cannot locate home directory"))?;
+        return Ok(macos_data_root(
+            default,
+            home.join(".local/share/focus-editor"),
+        ));
+    }
+    #[cfg(not(target_os = "macos"))]
+    Ok(default)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_data_root(default: PathBuf, fallback: PathBuf) -> PathBuf {
+    if default.is_dir() { default } else { fallback }
+}
+
+pub(crate) fn log_data_root() -> io::Result<()> {
+    let root = data_root()?;
+    log::info!(
+        "Application data directory selected: {} (addons: {})",
+        root.display(),
+        root.join("addons").display()
+    );
+    #[cfg(target_os = "macos")]
+    if root
+        == dirs::home_dir()
+            .unwrap_or_default()
+            .join(".local/share/focus-editor")
+    {
+        log::info!(
+            "Using source-install data directory because the default macOS focus-editor directory was not found"
+        );
+    }
+    Ok(())
 }
 pub(crate) fn addons() -> io::Result<PathBuf> {
     Ok(data_root()?.join("addons"))
@@ -27,6 +63,17 @@ pub(crate) fn workspace_dir(path: &std::path::Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn macos_prefers_default_directory_and_otherwise_uses_source_install() {
+        let root = tempfile::tempdir().unwrap();
+        let default = root.path().join("Library/Application Support/focus-editor");
+        let fallback = root.path().join(".local/share/focus-editor");
+        assert_eq!(macos_data_root(default.clone(), fallback.clone()), fallback);
+        std::fs::create_dir_all(&fallback).unwrap();
+        assert_eq!(macos_data_root(default.clone(), fallback.clone()), fallback);
+        std::fs::create_dir_all(&default).unwrap();
+        assert_eq!(macos_data_root(default.clone(), fallback), default);
+    }
     #[test]
     fn workspace_identity_is_canonical_and_beside_shared_assets() {
         let root = tempfile::tempdir().unwrap();
