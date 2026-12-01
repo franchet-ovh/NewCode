@@ -5,6 +5,10 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 destination="${HOME:?HOME must be set}/.local/share/focus-editor"
+if [[ $(uname -s) == Darwin ]]; then
+    destination="$HOME/Library/Application Support/focus-editor"
+fi
+printf 'Installing editor and addons into %s\n' "$destination"
 
 cargo build --release --bins --target-dir target
 
