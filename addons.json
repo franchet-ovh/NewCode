@@ -587,10 +587,63 @@
         {
           "version": "0.7.2",
           "release": "addon_github_0.7.2",
-          "status": "planned",
+          "status": "published",
           "protocol": 1,
           "editor_version_req": ">=0.6.0, <0.8.0",
-          "packages": []
+          "packages": [
+            {
+              "id": "github",
+              "name": "GitHub",
+              "description": "GitHub issues, pull requests, and issue branch workflows.",
+              "publisher": "Focus Editor project",
+              "version": "0.7.2",
+              "protocol": 1,
+              "target": "aarch64-apple-darwin",
+              "editor_version_req": ">=0.6.0, <0.8.0",
+              "archive": "focus-addon-github-addon_github_0.7.2-macos-arm64.tar.gz",
+              "size": 541748,
+              "sha256": "027afcbc73903175d92809a591e941de2c69ed133e81485ec4f5c729a8a34ead"
+            },
+            {
+              "id": "github",
+              "name": "GitHub",
+              "description": "GitHub issues, pull requests, and issue branch workflows.",
+              "publisher": "Focus Editor project",
+              "version": "0.7.2",
+              "protocol": 1,
+              "target": "aarch64-unknown-linux-gnu",
+              "editor_version_req": ">=0.6.0, <0.8.0",
+              "archive": "focus-addon-github-addon_github_0.7.2-linux-arm64.tar.gz",
+              "size": 568583,
+              "sha256": "063176f72d928bf9d740445b515682e029ec223cc7fefc0e485ef90cee34fb3d"
+            },
+            {
+              "id": "github",
+              "name": "GitHub",
+              "description": "GitHub issues, pull requests, and issue branch workflows.",
+              "publisher": "Focus Editor project",
+              "version": "0.7.2",
+              "protocol": 1,
+              "target": "x86_64-apple-darwin",
+              "editor_version_req": ">=0.6.0, <0.8.0",
+              "archive": "focus-addon-github-addon_github_0.7.2-macos-amd64.tar.gz",
+              "size": 564397,
+              "sha256": "6b748095e14c6bd8d3ca07892edbbdadb4067d5fb92aa7f25f8c4285c67e5811"
+            },
+            {
+              "id": "github",
+              "name": "GitHub",
+              "description": "GitHub issues, pull requests, and issue branch workflows.",
+              "publisher": "Focus Editor project",
+              "version": "0.7.2",
+              "protocol": 1,
+              "target": "x86_64-unknown-linux-gnu",
+              "editor_version_req": ">=0.6.0, <0.8.0",
+              "archive": "focus-addon-github-addon_github_0.7.2-linux-amd64.tar.gz",
+              "size": 593680,
+              "sha256": "baa4fcbf9791952e8600f78c2b8de46e7ddfde081aa1986dd5ad1e7382796407"
+            }
+          ]
         },
         {
           "version": "0.7.1",
