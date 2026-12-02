@@ -59,9 +59,13 @@ impl EditorApp {
             return Ok(());
         }
         let mut settings = self.settings.clone();
-        settings.session_workspace = settings.workspace.clone();
-        settings.open_files = self.open_files.clone();
-        settings.active_file = self.active_file.clone();
+        if let Some(path) = &self.container_tabs {
+            super::container_attach::write_tabs(path, &self.open_files, self.active_file.clone())?;
+        } else {
+            settings.session_workspace = settings.workspace.clone();
+            settings.open_files = self.open_files.clone();
+            settings.active_file = self.active_file.clone();
+        }
         crate::settings::write_workspace(&self.settings_path, &settings)
     }
 
@@ -163,22 +167,61 @@ impl EditorApp {
     }
 
     pub(super) fn switch_workspace(&mut self, path: PathBuf, ctx: &eframe::egui::Context) {
+        self.switch_context(path, None, ctx);
+    }
+
+    pub(super) fn switch_context(
+        &mut self,
+        path: PathBuf,
+        attachment: Option<crate::dev_container::attachment::Attachment>,
+        ctx: &eframe::egui::Context,
+    ) -> bool {
         if self.addons.worktree_busy() || self.addons.manager_busy() {
             self.status = "Wait for the add-on operation before switching workspaces".into();
-            return;
+            return false;
         }
         // Read the destination before touching the current editor.
-        let (settings, settings_path) = match crate::settings::load_workspace(Some(&path)) {
+        let (mut settings, settings_path) = match crate::settings::load_workspace(Some(&path)) {
             Ok(loaded) => loaded,
             Err(error) => {
                 self.status = error;
-                return;
+                return false;
             }
         };
         if !self.save_settings() {
             self.status = "Could not save current workspace settings; switch cancelled".into();
-            return;
+            return false;
         }
+        if settings_path == self.settings_path {
+            match crate::settings::load_workspace(Some(&path)) {
+                Ok((fresh, _)) => settings = fresh,
+                Err(error) => {
+                    self.status = error;
+                    return false;
+                }
+            }
+        }
+        let container_tabs = match attachment
+            .as_ref()
+            .map(super::container_attach::session_path)
+            .transpose()
+        {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = error;
+                return false;
+            }
+        };
+        let tab_settings =
+            match super::container_attach::tab_settings(&settings, container_tabs.as_deref()) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    self.status = error;
+                    return false;
+                }
+            };
+        self.attachment_ui = Default::default();
+        self.navigation = Default::default();
         let suppressed = self.addons.suppressed.clone();
         self.addons = crate::addons::Addons::default();
         self.addons.enable_update_checks();
@@ -190,13 +233,19 @@ impl EditorApp {
             .apply_settings(&settings.addon_enabled, &settings.addon_state);
         self.top = None;
         self.terminal_error = None;
-        self.dev_container = Default::default();
+        if self.dev_container.is_attached() {
+            self.dev_container.detach_attachment();
+        }
+        self.dev_container = attachment
+            .map(crate::dev_container::DevContainer::attached)
+            .unwrap_or_default();
+        self.container_tabs = container_tabs;
         self.git_ui = Default::default();
         self.explorer_cache.clear();
         self.disk_changes = Default::default();
         self.settings = settings;
         self.settings_path = settings_path;
-        let (files, active, buffer) = restore_open_files(&self.settings);
+        let (files, active, buffer) = restore_open_files(&tab_settings);
         self.open_files = files;
         self.active_file = active;
         self.buffer = buffer;
@@ -235,7 +284,10 @@ impl EditorApp {
         ctx.memory_mut(|memory| *memory = Default::default());
         crate::ui_theme::apply(ctx, self.settings.appearance);
         let cwd = self.settings.workspace.clone();
-        self.restart_terminal(ctx, cwd.as_deref(), None);
+        let runtime = self.dev_container.runtime().cloned();
+        self.addons.sync(cwd.as_deref(), runtime.as_ref());
+        self.restart_terminal(ctx, cwd.as_deref(), runtime.as_ref());
         self.status = format!("Workspace: {}", path.display());
+        true
     }
 }

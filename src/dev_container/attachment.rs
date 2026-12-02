@@ -197,7 +197,7 @@ impl DevContainer {
             .add(focus_addon_support::ui_theme::control_button("Detach"))
             .clicked();
         if detach {
-            self.detach_attachment();
+            ctx.data_mut(|data| data.insert_temp(egui::Id::new("detach_attached_container"), true));
             ui.close();
         } else if reconnect {
             self.reconnect_attachment(ctx.clone());
@@ -247,7 +247,7 @@ impl DevContainer {
         }
     }
 
-    fn detach_attachment(&mut self) {
+    pub(crate) fn detach_attachment(&mut self) {
         self.state = State::Unavailable;
         let (tx, rx) = mpsc::channel();
         self.events = Some(rx);
