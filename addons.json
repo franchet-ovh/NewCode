@@ -1106,10 +1106,63 @@
         {
           "version": "0.7.2",
           "release": "addon_lsp-python_0.7.2",
-          "status": "planned",
+          "status": "published",
           "protocol": 1,
           "editor_version_req": ">=0.6.0, <0.8.0",
-          "packages": []
+          "packages": [
+            {
+              "id": "lsp-python",
+              "name": "Python",
+              "description": "Python completion, mypy type checking, linting, formatting, and symbols.",
+              "publisher": "Focus Editor project",
+              "version": "0.7.2",
+              "protocol": 1,
+              "target": "aarch64-apple-darwin",
+              "editor_version_req": ">=0.6.0, <0.8.0",
+              "archive": "focus-addon-lsp-python-addon_lsp-python_0.7.2-macos-arm64.tar.gz",
+              "size": 369060,
+              "sha256": "dc3176e8cf177ef15fba3fe401665a256bbca3c9d6dd3bb442f79a89dfedef8a"
+            },
+            {
+              "id": "lsp-python",
+              "name": "Python",
+              "description": "Python completion, mypy type checking, linting, formatting, and symbols.",
+              "publisher": "Focus Editor project",
+              "version": "0.7.2",
+              "protocol": 1,
+              "target": "aarch64-unknown-linux-gnu",
+              "editor_version_req": ">=0.6.0, <0.8.0",
+              "archive": "focus-addon-lsp-python-addon_lsp-python_0.7.2-linux-arm64.tar.gz",
+              "size": 394942,
+              "sha256": "2c4e7940d4e11642f40ed99476c9da4504ef0f49222ff42be6f48ea967ce5e4c"
+            },
+            {
+              "id": "lsp-python",
+              "name": "Python",
+              "description": "Python completion, mypy type checking, linting, formatting, and symbols.",
+              "publisher": "Focus Editor project",
+              "version": "0.7.2",
+              "protocol": 1,
+              "target": "x86_64-apple-darwin",
+              "editor_version_req": ">=0.6.0, <0.8.0",
+              "archive": "focus-addon-lsp-python-addon_lsp-python_0.7.2-macos-amd64.tar.gz",
+              "size": 384860,
+              "sha256": "2803a7eff498fc24ab9608c381adba4994dc56dfb39ee5486a4c7073cc886ac5"
+            },
+            {
+              "id": "lsp-python",
+              "name": "Python",
+              "description": "Python completion, mypy type checking, linting, formatting, and symbols.",
+              "publisher": "Focus Editor project",
+              "version": "0.7.2",
+              "protocol": 1,
+              "target": "x86_64-unknown-linux-gnu",
+              "editor_version_req": ">=0.6.0, <0.8.0",
+              "archive": "focus-addon-lsp-python-addon_lsp-python_0.7.2-linux-amd64.tar.gz",
+              "size": 408067,
+              "sha256": "9c2895fc6a9c7540f3961a71e4309830e9171b3583c1c3ada2129fa0ac17bb50"
+            }
+          ]
         },
         {
           "version": "0.7.1",
