@@ -7,19 +7,23 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import tomllib
-from addon_release import release_targets, build_matrix, CONTAINER_TARGETS, RELEASE_TARGETS, assets, manifests, package_addons, editor_compatibility, version_files
+from addon_release import release_targets, build_matrix, CONTAINER_TARGETS, NATIVE_ADDON_TARGETS, MACOS_TARGETS, assets, manifests, package_addons, editor_compatibility, version_files
 from addon_index import planned, encode
 import publish_addon as publisher
 
 
 class AddonReleaseTests(unittest.TestCase):
     def test_workspace_releases_require_native_and_portable_packages(self):
-        self.assertEqual(set(release_targets({'execution': 'workspace'})), set(RELEASE_TARGETS + CONTAINER_TARGETS))
-        self.assertEqual(release_targets({}), RELEASE_TARGETS)
+        self.assertEqual(set(release_targets({'execution': 'workspace'})), set(NATIVE_ADDON_TARGETS + CONTAINER_TARGETS))
+        self.assertEqual(release_targets({}), NATIVE_ADDON_TARGETS)
         matrix = build_matrix({'execution': 'workspace'})['include']
-        self.assertEqual(len(matrix), 4)
+        self.assertEqual(len(matrix), 6)
         for item in matrix:
-            self.assertEqual(item['runner'], 'ubuntu-24.04-arm' if item['target'].startswith('aarch64') else 'ubuntu-24.04')
+            if item['target'] in MACOS_TARGETS:
+                self.assertEqual(item['runner'], 'macos-15' if item['target'].startswith('aarch64') else 'macos-15-intel')
+            else:
+                self.assertEqual(item['runner'], 'ubuntu-24.04-arm' if item['target'].startswith('aarch64') else 'ubuntu-24.04')
+        self.assertEqual(len(build_matrix({})['include']), 4)
 
     def test_editor_bounds_preserve_omitted_end_and_validate_ranges(self):
         manifest = {'editor_version_req': '>=0.4.8, <0.5.0'}
@@ -51,7 +55,7 @@ class AddonReleaseTests(unittest.TestCase):
                 self.assertEqual(other, {p: p.read_bytes() for p in other})
                 manifest_path, manifest = publisher.definition('first')
                 self.assertEqual(manifest['editor_version_req'], expected)
-                for target in RELEASE_TARGETS:
+                for target in NATIVE_ADDON_TARGETS:
                     source = root / 'build' / target / 'addons/first'
                     source.mkdir(parents=True)
                     (source / 'addon.toml').write_text(f'target="{target}"\n' + manifest_path.read_text())
@@ -105,14 +109,14 @@ class AddonReleaseTests(unittest.TestCase):
                     publisher.reserve('first', 'a'*40)
                 api.assert_not_called()
 
-    def test_all_bundled_addons_have_compatibility_metadata_for_both_release_targets(self):
+    def test_all_bundled_addons_have_compatibility_metadata_for_all_release_targets(self):
         repo = publisher.ROOT
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             definitions = manifests(repo)
             self.assertTrue({'lsp-python', 'lsp-rust'}.issubset({m['id'] for _, m in definitions}))
             for path, manifest in definitions:
-                for target in RELEASE_TARGETS:
+                for target in release_targets(manifest):
                     with self.subTest(addon=manifest['id'], target=target):
                         build = root / target
                         stage = build / 'addons' / manifest['id']
@@ -204,7 +208,7 @@ class AddonReleaseTests(unittest.TestCase):
                         (source / asset).write_bytes(b'fixture')
                 package_addons(root / 'build' / target, root / 'dist', 'addon_first_0.4.9', target, root, ['first'])
             publisher.finalize('first', 'addon_first_0.4.9', root / 'dist')
-            self.assertEqual(len(json.loads((root / 'dist/addons.json').read_text())['packages']), 4)
+            self.assertEqual(len(json.loads((root / 'dist/addons.json').read_text())['packages']), 6)
             (root / 'dist' / publisher.index_name(CONTAINER_TARGETS[0])).unlink()
             with self.assertRaises(FileNotFoundError):
                 publisher.finalize('first', 'addon_first_0.4.9', root / 'dist')
@@ -218,7 +222,7 @@ class AddonReleaseTests(unittest.TestCase):
             self.assertEqual(tomllib.loads((root / 'Cargo.toml').read_text())['package']['version'], '0.4.8')
             self.assertEqual(other, {p: p.read_bytes() for p in other})
             manifest = publisher.definition('first')[1]
-            for target in RELEASE_TARGETS:
+            for target in NATIVE_ADDON_TARGETS:
                 source = root / 'build' / target / 'addons/first'
                 source.mkdir(parents=True)
                 (source / 'addon.toml').write_text(f'target="{target}"\n' + (root / 'addons/first/addon.toml').read_text())
@@ -229,7 +233,7 @@ class AddonReleaseTests(unittest.TestCase):
             publisher.finalize('first', 'addon_first_0.4.9', root / 'dist')
             catalog = json.loads((root / 'dist/addons.json').read_text())
             self.assertEqual(catalog['schema'], 2)
-            self.assertEqual([p['id'] for p in catalog['packages']], ['first', 'first'])
+            self.assertEqual([p['id'] for p in catalog['packages']], ['first'] * 4)
             self.assertTrue((root / 'dist/SHA256SUMS').is_file())
             (root / 'dist' / catalog['packages'][0]['archive']).write_bytes(b'corrupted')
             with self.assertRaisesRegex(ValueError, 'checksum'):

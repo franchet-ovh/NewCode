@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import addon_index as registry
-from addon_release import RELEASE_TARGETS
+from addon_release import RELEASE_TARGETS, MACOS_TARGETS, CONTAINER_TARGETS
 from github_api import GitHubError
 from import_addon_index import import_history
 
@@ -68,8 +68,42 @@ class IndexTests(unittest.TestCase):
             registry.register(published, 'fixture', 'addon_fixture_1.0.0', changed)
         incomplete = catalog()
         incomplete['packages'].pop()
-        with self.assertRaisesRegex(ValueError, 'Both release targets'):
+        with self.assertRaisesRegex(ValueError, 'All native release targets'):
             registry.register(index, 'fixture', 'addon_fixture_1.0.0', incomplete)
+
+    def test_new_releases_require_macos_and_workspace_container_packages(self):
+        for execution in ('host', 'workspace'):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.source(root)
+                source = root / 'addons/fixture/addon.toml'
+                source.write_text(f'execution="{execution}"\n' + source.read_text())
+                complete = catalog()
+                targets = RELEASE_TARGETS + MACOS_TARGETS
+                if execution == 'workspace':
+                    targets += CONTAINER_TARGETS
+                template = complete['packages'][0]
+                complete['packages'] = [dict(template, target=target, archive=f'fixture-{target}.tar.gz') for target in targets]
+                with patch.object(registry, 'ROOT', root):
+                    published = registry.register(fixture(), 'fixture', 'addon_fixture_1.0.0', complete)
+                    self.assertEqual(len(registry.record(published, 'fixture', '1.0.0')['packages']), len(targets))
+                    for target in targets:
+                        incomplete = copy.deepcopy(complete)
+                        incomplete['packages'] = [p for p in complete['packages'] if p['target'] != target]
+                        with self.assertRaisesRegex(ValueError, 'All native release targets'):
+                            registry.register(fixture(), 'fixture', 'addon_fixture_1.0.0', incomplete)
+
+    def test_published_linux_history_is_unchanged_under_new_source_policy(self):
+        published = registry.register(fixture(), 'fixture', 'addon_fixture_1.0.0', catalog())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.source(root)
+            with patch.object(registry, 'ROOT', root):
+                self.assertEqual(published, registry.register(published, 'fixture', 'addon_fixture_1.0.0', catalog()))
+                changed = catalog()
+                changed['packages'].append(dict(changed['packages'][0], target=MACOS_TARGETS[0]))
+                with self.assertRaises(ValueError):
+                    registry.register(published, 'fixture', 'addon_fixture_1.0.0', changed)
 
     def test_history_cannot_be_deleted_or_reused(self):
         before = registry.register(fixture(), 'fixture', 'addon_fixture_1.0.0', catalog())

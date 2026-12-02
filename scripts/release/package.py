@@ -10,9 +10,7 @@ import subprocess
 import tarfile
 import tempfile
 from prepare_version import validate_versions
-from addon_release import TARGETS, RELEASE_TARGETS, safe_tag
-
-MACOS_TARGETS = ("x86_64-apple-darwin", "aarch64-apple-darwin")
+from addon_release import TARGETS, RELEASE_TARGETS, MACOS_TARGETS, safe_tag
 
 
 def asset_name(tag, target):
