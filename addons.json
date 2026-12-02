@@ -1876,10 +1876,89 @@
         {
           "version": "0.7.2",
           "release": "addon_opencode_0.7.2",
-          "status": "planned",
+          "status": "published",
           "protocol": 1,
           "editor_version_req": ">=0.6.1, <0.8.0",
-          "packages": []
+          "packages": [
+            {
+              "id": "opencode",
+              "name": "OpenCode",
+              "description": "",
+              "publisher": "",
+              "version": "0.7.2",
+              "protocol": 1,
+              "target": "aarch64-apple-darwin",
+              "editor_version_req": ">=0.6.1, <0.8.0",
+              "archive": "focus-addon-opencode-addon_opencode_0.7.2-macos-arm64.tar.gz",
+              "size": 5983596,
+              "sha256": "6e0d1c7ba8c02962e29d349cd2faaee4d5bfb93e6d56840f8ef4366302d78c2d"
+            },
+            {
+              "id": "opencode",
+              "name": "OpenCode",
+              "description": "",
+              "publisher": "",
+              "version": "0.7.2",
+              "protocol": 1,
+              "target": "aarch64-unknown-linux-gnu",
+              "editor_version_req": ">=0.6.1, <0.8.0",
+              "archive": "focus-addon-opencode-addon_opencode_0.7.2-linux-arm64.tar.gz",
+              "size": 6514956,
+              "sha256": "fae3ffba9d2bb20244198a5c760b921a2d445b488873d8b5565ab148636bb514"
+            },
+            {
+              "id": "opencode",
+              "name": "OpenCode",
+              "description": "",
+              "publisher": "",
+              "version": "0.7.2",
+              "protocol": 1,
+              "target": "aarch64-unknown-linux-musl",
+              "editor_version_req": ">=0.6.1, <0.8.0",
+              "archive": "focus-addon-opencode-addon_opencode_0.7.2-linux-musl-arm64.tar.gz",
+              "size": 6540602,
+              "sha256": "e5396a4f09d3d7d7c1d427b5895f5b4e87a94d61329719ff53e82ac5159d177a"
+            },
+            {
+              "id": "opencode",
+              "name": "OpenCode",
+              "description": "",
+              "publisher": "",
+              "version": "0.7.2",
+              "protocol": 1,
+              "target": "x86_64-apple-darwin",
+              "editor_version_req": ">=0.6.1, <0.8.0",
+              "archive": "focus-addon-opencode-addon_opencode_0.7.2-macos-amd64.tar.gz",
+              "size": 6347096,
+              "sha256": "9a67b756a5548f6e2983877091e42a1e16a6b378bde2667ce834a4a2ebb246cf"
+            },
+            {
+              "id": "opencode",
+              "name": "OpenCode",
+              "description": "",
+              "publisher": "",
+              "version": "0.7.2",
+              "protocol": 1,
+              "target": "x86_64-unknown-linux-gnu",
+              "editor_version_req": ">=0.6.1, <0.8.0",
+              "archive": "focus-addon-opencode-addon_opencode_0.7.2-linux-amd64.tar.gz",
+              "size": 6679028,
+              "sha256": "b5d157a884dad73c02de1a05536cfcf3852f4fc475ba21cf3468321af31e0980"
+            },
+            {
+              "id": "opencode",
+              "name": "OpenCode",
+              "description": "",
+              "publisher": "",
+              "version": "0.7.2",
+              "protocol": 1,
+              "target": "x86_64-unknown-linux-musl",
+              "editor_version_req": ">=0.6.1, <0.8.0",
+              "archive": "focus-addon-opencode-addon_opencode_0.7.2-linux-musl-amd64.tar.gz",
+              "size": 6974201,
+              "sha256": "402a54c71023e3b4e0c261bbed953f1b4ebab801437bb1a0ddca995344f80a47"
+            }
+          ]
         },
         {
           "version": "0.7.1",
