@@ -56,7 +56,9 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.done != 'true'
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
@@ -65,12 +67,23 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: runner.os == 'macOS'
+        with:
+          python-version: '3.13'
       - name: Validate committed addon versions
         env:
           ADDON: ${{ inputs.addon }}
           TAG: ${{ needs.prepare.outputs.tag }}
         run: python3 scripts/release/publish_addon.py check --addon "$ADDON" --tag "$TAG"
       - uses: ./.github/actions/linux-checks
+        if: runner.os == 'Linux'
+        with:
+          component: ${{ inputs.addon }}
+          target: ${{ matrix.target }}
+          build-release: 'true'
+      - uses: ./.github/actions/macos-checks
+        if: runner.os == 'macOS'
         with:
           component: ${{ inputs.addon }}
           target: ${{ matrix.target }}

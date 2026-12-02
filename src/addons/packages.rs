@@ -169,9 +169,13 @@ fn directory_checked(root: &Path, path: &Path) -> Result<(), String> {
     Ok(())
 }
 pub(super) fn target() -> Option<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+    target_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+fn target_for(os: &str, architecture: &str) -> Option<&'static str> {
+    match (os, architecture) {
         ("linux", "x86_64") => Some("x86_64-unknown-linux-gnu"),
         ("linux", "aarch64") => Some("aarch64-unknown-linux-gnu"),
+        ("macos", "x86_64") => Some("x86_64-apple-darwin"),
         ("macos", "aarch64") => Some("aarch64-apple-darwin"),
         _ => None,
     }
@@ -471,6 +475,19 @@ pub(super) fn uninstall(root: &Path, id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_platforms_select_matching_addon_targets() {
+        for (os, arch, expected) in [
+            ("linux", "x86_64", "x86_64-unknown-linux-gnu"),
+            ("linux", "aarch64", "aarch64-unknown-linux-gnu"),
+            ("macos", "x86_64", "x86_64-apple-darwin"),
+            ("macos", "aarch64", "aarch64-apple-darwin"),
+        ] {
+            assert_eq!(target_for(os, arch), Some(expected));
+        }
+        assert_eq!(target_for("macos", "unknown"), None);
+    }
+
     fn source(version: &str) -> tempfile::TempDir {
         let directory = tempfile::tempdir().unwrap();
         fs::write(directory.path().join("addon.toml"),format!("category='Test'\nid='fixture'\nname='Fixture'\nversion='{version}'\nprotocol=1\nexecutable='program'\nicon='icon.png'\ntarget='{}'\n",target().unwrap())).unwrap();

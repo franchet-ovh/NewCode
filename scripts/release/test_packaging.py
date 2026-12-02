@@ -95,6 +95,54 @@ class PackagingTests(unittest.TestCase):
             self.assertNotEqual(generate().returncode, 0)
             self.assertEqual((root / "SHA256SUMS-macos").read_text(), manifest)
 
+    def test_normal_release_requires_four_assets_and_writes_platform_checksums(self):
+        from checksums import generate
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            names = [asset_name('v1.2.3', target) for target in RELEASE_TARGETS + MACOS_TARGETS]
+            for name in names:
+                (root / name).write_bytes(name.encode())
+            generate(root, 'v1.2.3', platform='all')
+            for targets, manifest in ((RELEASE_TARGETS, 'SHA256SUMS'), (MACOS_TARGETS, 'SHA256SUMS-macos')):
+                self.assertEqual((root / manifest).read_text(), ''.join(
+                    f'{hashlib.sha256(name.encode()).hexdigest()}  {name}\n'
+                    for name in sorted(asset_name('v1.2.3', target) for target in targets)))
+            generate(root, 'v1.2.3', platform='all')
+            before = {name: (root / name).read_bytes() for name in ('SHA256SUMS', 'SHA256SUMS-macos')}
+            for name in names:
+                asset = root / name
+                asset.unlink()
+                with self.assertRaises(RuntimeError):
+                    generate(root, 'v1.2.3', platform='all')
+                asset.write_bytes(b'')
+                with self.assertRaises(RuntimeError):
+                    generate(root, 'v1.2.3', platform='all')
+                asset.unlink()
+                asset.symlink_to(root / names[(names.index(name) + 1) % len(names)])
+                with self.assertRaises(RuntimeError):
+                    generate(root, 'v1.2.3', platform='all')
+                asset.unlink()
+                asset.write_bytes(name.encode())
+            (root / 'unexpected').write_text('extra')
+            with self.assertRaises(RuntimeError):
+                generate(root, 'v1.2.3', platform='all')
+            self.assertEqual(before, {name: (root / name).read_bytes() for name in before})
+
+    def test_macos_addon_installer_selects_matching_native_package(self):
+        for architecture, target in zip(('x86_64', 'arm64'), MACOS_TARGETS):
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                source = root / 'payload'
+                source.mkdir()
+                (source / 'addon.toml').write_text(f'id="fixture"\nprotocol=1\nexecutable="program"\nicon="icon.png"\ntarget="{target}"\n')
+                (source / 'program').write_text('executable')
+                (source / 'icon.png').write_text('icon')
+                with mock.patch.object(installer.platform, 'system', return_value='Darwin'), mock.patch.object(installer.platform, 'machine', return_value=architecture):
+                    self.assertEqual(installer.install(source, root / 'app'), [root / 'app/addons/fixture'])
+                with mock.patch.object(installer.platform, 'system', return_value='Darwin'), mock.patch.object(installer.platform, 'machine', return_value='arm64' if architecture == 'x86_64' else 'x86_64'):
+                    with self.assertRaisesRegex(ValueError, 'different platform'):
+                        installer.install(source, root / 'app')
+
     def test_linux_archive_keeps_executable_permissions_and_excludes_other_data(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

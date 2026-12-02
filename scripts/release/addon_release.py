@@ -15,16 +15,27 @@ TARGETS = {"x86_64-unknown-linux-musl": ("linux-musl-amd64", ".tar.gz"),
            "aarch64-apple-darwin": ("macos-arm64", ".dmg")}
 RELEASE_TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 
+MACOS_TARGETS = ("x86_64-apple-darwin", "aarch64-apple-darwin")
+NATIVE_ADDON_TARGETS = RELEASE_TARGETS + MACOS_TARGETS
+
 CONTAINER_TARGETS = ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
-ALL_ADDON_TARGETS = RELEASE_TARGETS + CONTAINER_TARGETS
+ALL_ADDON_TARGETS = NATIVE_ADDON_TARGETS + CONTAINER_TARGETS
 
 
 def release_targets(manifest):
-    return ALL_ADDON_TARGETS if manifest.get('execution') == 'workspace' else RELEASE_TARGETS
+    return ALL_ADDON_TARGETS if manifest.get('execution') == 'workspace' else NATIVE_ADDON_TARGETS
 
 
 def build_matrix(manifest):
-    return {'include': [dict(runner='ubuntu-24.04-arm' if target.startswith('aarch64') else 'ubuntu-24.04', target=target) for target in release_targets(manifest)]}
+    runners = {
+        'x86_64-unknown-linux-gnu': 'ubuntu-24.04',
+        'aarch64-unknown-linux-gnu': 'ubuntu-24.04-arm',
+        'x86_64-unknown-linux-musl': 'ubuntu-24.04',
+        'aarch64-unknown-linux-musl': 'ubuntu-24.04-arm',
+        'x86_64-apple-darwin': 'macos-15-intel',
+        'aarch64-apple-darwin': 'macos-15',
+    }
+    return {'include': [dict(runner=runners[target], target=target) for target in release_targets(manifest)]}
 
 
 def safe_tag(tag):

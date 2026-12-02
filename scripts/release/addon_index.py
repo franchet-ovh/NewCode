@@ -10,7 +10,7 @@ import subprocess
 import time
 import tomllib
 
-from addon_release import release_targets, CONTAINER_TARGETS, manifests, stable, require_editor_compatibility, RELEASE_TARGETS
+from addon_release import release_targets, CONTAINER_TARGETS, manifests, stable, require_editor_compatibility, RELEASE_TARGETS, MACOS_TARGETS
 from github_api import api, gh, GitHubError
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -184,10 +184,21 @@ def register(index, addon_id, tag, catalog):
         raise ValueError('Release is not a matching planned/published index entry')
     source = ROOT / 'addons' / addon_id / 'addon.toml'
     definition = tomllib.loads(source.read_text()) if source.is_file() else {}
-    # Source policy applies only to its matching release; historical records stay valid.
-    expected = release_targets(definition) if definition.get('version') == version else (RELEASE_TARGETS + CONTAINER_TARGETS if any(p['target'] in CONTAINER_TARGETS for p in catalog['packages']) else RELEASE_TARGETS)
+    targets = {p['target'] for p in catalog['packages']}
+    # Already published history is immutable, including pre-macOS releases.
+    if item['status'] == 'published':
+        expected = {p['target'] for p in item['packages']}
+    elif definition.get('version') == version:
+        expected = release_targets(definition)
+    else:
+        # Older plans can still be registered by their original release tooling.
+        expected = RELEASE_TARGETS
+        if targets.intersection(MACOS_TARGETS):
+            expected += MACOS_TARGETS
+        if targets.intersection(CONTAINER_TARGETS):
+            expected += CONTAINER_TARGETS
     if {p['target'] for p in catalog['packages']} != set(expected):
-        raise ValueError('Both release targets and any required container targets must be published before indexing')
+        raise ValueError('All native release targets and any required container targets must be published before indexing')
     updated = dict(item, status='published', packages=sorted(catalog['packages'], key=lambda package: package['target']))
     validate_packages(addon_id, updated)
     if item['status'] == 'published' and item != updated:
