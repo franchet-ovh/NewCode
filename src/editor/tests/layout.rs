@@ -9,35 +9,40 @@ fn addon_manager_is_the_fourth_activity_and_preserves_file_tabs() {
     let mut app = test_app();
     let files = app.open_files.clone();
     let buffer = app.buffer.clone();
-    let mut frame = |events: Vec<egui::Event>| {
-        let _ = crate::test_frame(
-            &ctx,
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(900.0, 600.0),
-                )),
-                events,
-                ..Default::default()
-            },
-            |ui| app.activity_bar(ui),
-        );
-    };
-    frame(vec![]);
-    for pressed in [true, false] {
-        frame(vec![
-            egui::Event::PointerMoved(egui::pos2(24.0, 173.0)),
-            egui::Event::PointerButton {
-                pos: egui::pos2(24.0, 173.0),
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: Default::default(),
-            },
-        ]);
+    for (y, expected) in [
+        (173.0, SidebarMode::AddonManager),
+        (221.0, SidebarMode::Agents),
+    ] {
+        let mut frame = |events: Vec<egui::Event>| {
+            let _ = crate::test_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.activity_bar(ui),
+            );
+        };
+        frame(vec![]);
+        for pressed in [true, false] {
+            frame(vec![
+                egui::Event::PointerMoved(egui::pos2(24.0, y)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(24.0, y),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]);
+        }
+        assert!(app.sidebar_mode == expected, "Unexpected activity at y={y}");
+        assert_eq!(app.open_files, files);
+        assert_eq!(app.buffer, buffer);
     }
-    assert!(matches!(app.sidebar_mode, SidebarMode::AddonManager));
-    assert_eq!(app.open_files, files);
-    assert_eq!(app.buffer, buffer);
 }
 
 #[test]
