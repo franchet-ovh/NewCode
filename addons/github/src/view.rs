@@ -88,6 +88,22 @@ impl App {
                     ],
                 ),
             ]);
+            sidebar.push(W::muted(if self.automation_enabled() {
+                "ai:ready queue · Codex · one isolated agent at a time"
+            } else {
+                "ai:ready queue paused"
+            }));
+            sidebar.push(W::button(
+                "automation_toggle",
+                if self.automation_enabled() {
+                    "Pause issue queue"
+                } else {
+                    "Enable issue queue"
+                },
+            ));
+            sidebar.push(W::muted(
+                "See Agents for worktree paths, sessions, and pull requests.",
+            ));
             let pending = self
                 .stored
                 .cleanup

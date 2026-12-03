@@ -1,5 +1,6 @@
 mod api;
 mod assistant;
+mod automation;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -77,6 +78,8 @@ struct Cleanup {
 #[derive(Default, Serialize, Deserialize)]
 struct Stored {
     #[serde(default)]
+    automation: BTreeMap<String, bool>,
+    #[serde(default)]
     associations: BTreeMap<String, u64>,
     #[serde(default)]
     cleanup: Vec<Cleanup>,
@@ -116,6 +119,7 @@ struct App {
     notice_error: bool,
     stored: Stored,
     refreshed: Option<Instant>,
+    automation_checked: Option<Instant>,
     cooldown: Option<Instant>,
     branch: String,
 }
@@ -138,6 +142,7 @@ impl Default for App {
             notice_error: false,
             stored: Stored::default(),
             refreshed: None,
+            automation_checked: None,
             cooldown: None,
             branch: String::new(),
             assistants: vec![],
@@ -356,6 +361,7 @@ impl App {
             "branch" => self.issue_branch(host, &action)?,
             "issue_assistant" => self.issue_assistant(host, &action)?,
             "assistant_options" => self.assistant_options(&action),
+            "automation_toggle" => self.toggle_automation()?,
             "assistant_refresh" => self.load_assistants(host),
             "merge" => self.merge(host, &action)?,
             "cleanup" => self.check_cleanup(host)?,
@@ -449,6 +455,8 @@ fn run() -> Result<(), String> {
                     .and_then(|v| v["visible"].as_bool())
                     .unwrap_or(false);
                 if !app.repos.is_empty() && !app.cooldown.is_some_and(|t| t > Instant::now()) {
+                    let result = app.automation_tick(&mut connection);
+                    app.report(result);
                     let result = app.check_cleanup(&mut connection);
                     app.report(result);
                     if visible

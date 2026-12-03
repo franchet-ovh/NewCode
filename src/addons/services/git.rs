@@ -104,19 +104,52 @@ pub(super) fn execute(
     runtime: Option<&Runtime>,
     operation: GitOperation,
 ) -> ServiceReply {
+    execute_for_branch(manifest, workspace, runtime, operation, None, None)
+}
+pub(in crate::addons) fn execute_for_branch(
+    manifest: &Manifest,
+    workspace: &Path,
+    runtime: Option<&Runtime>,
+    operation: GitOperation,
+    expected_branch: Option<&str>,
+    fingerprint: Option<&str>,
+) -> ServiceReply {
     let perform = || -> Result<String, String> {
         let _lease = if operation.mutation() {
             Some(crate::repository_jobs::acquire(workspace)?)
         } else {
             None
         };
+        if let Some(expected) = expected_branch {
+            if git(workspace, runtime, &["symbolic-ref", "--short", "HEAD"])?.trim() != expected {
+                return Err("Agent worktree branch changed; publication stopped".into());
+            }
+        }
+        if operation.mutation()
+            && let Some(expected) = fingerprint
+        {
+            if crate::addons::agents::worktree_fingerprint(workspace)? != expected {
+                return Err("Agent worktree changed after validation; re-run coding/checks before publication".into());
+            }
+        }
         let pushing = matches!(&operation, GitOperation::Push { .. });
         match operation {
+            GitOperation::Commit { message } => {
+                if message.trim().is_empty() {
+                    return Err("A commit message is required".into());
+                }
+                git(workspace, runtime, &["add", "--all", "--", "."])?;
+                if git(workspace, runtime, &["status", "--porcelain"])?.is_empty() {
+                    return Ok("No uncommitted changes".into());
+                }
+                git(workspace, runtime, &["commit", "-m", &message])
+            }
             GitOperation::Read { args } => {
                 let allowed = matches!(
                     args.first().map(String::as_str),
                     Some(
-                        "rev-parse"
+                        "rev-list"
+                            | "rev-parse"
                             | "remote"
                             | "log"
                             | "status"
@@ -285,4 +318,32 @@ pub(super) fn execute(
     perform()
         .map(ServiceReply::success)
         .unwrap_or_else(|e| ServiceReply::error("git", e))
+}
+
+/// Cancellable native fetch for background worktree preparation.
+pub(in crate::addons) fn fetch_agent(
+    manifest: &Manifest,
+    workspace: &Path,
+    remote: &str,
+    branch: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    let _lease = crate::repository_jobs::acquire(workspace)?;
+    valid_branch(workspace, None, branch)?;
+    let url = remote_url(workspace, None, remote)?;
+    let secret = git_token(manifest, &url);
+    let args = vec![
+        "fetch".into(),
+        "--".into(),
+        remote.into(),
+        format!("refs/heads/{branch}:refs/remotes/{remote}/{branch}"),
+    ];
+    super::run_cancelled(
+        git_command(workspace, None, &args, secret.as_deref(), Some(&url))?,
+        None,
+        secret.as_deref(),
+        Some(cancel),
+    )
+    .result()
+    .map(|_| ())
 }

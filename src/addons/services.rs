@@ -1,5 +1,5 @@
 //! Host services. Credentials never enter the executable-addon protocol.
-mod git;
+pub(super) mod git;
 use crate::dev_container::Runtime;
 use base64::Engine;
 use focus_addon_sdk::{GitOperation, Manifest, Service, ServiceReply};
@@ -33,7 +33,12 @@ pub(super) fn execute(
 ) -> ServiceReply {
     let started = Instant::now();
     let reply = match service {
-        Service::Assistants | Service::StartAssistant { .. } => {
+        Service::Assistants
+        | Service::StartAssistant { .. }
+        | Service::Agents
+        | Service::StartAgent { .. }
+        | Service::AgentGit { .. }
+        | Service::AgentUpdate { .. } => {
             ServiceReply::error("host", "Assistant requests must be routed by the editor")
         }
         Service::Run {
@@ -188,7 +193,7 @@ fn http(
     request().unwrap_or_else(|error| ServiceReply::error("http", error))
 }
 
-fn scrub(text: &str, secret: Option<&str>) -> String {
+pub(super) fn scrub(text: &str, secret: Option<&str>) -> String {
     let mut text = text.to_owned();
     if let Some(secret) = secret.filter(|s| !s.is_empty()) {
         text = text.replace(secret, "[redacted]");
@@ -202,7 +207,18 @@ fn scrub(text: &str, secret: Option<&str>) -> String {
     text
 }
 
-fn run(mut command: Command, input: Option<String>, secret: Option<&str>) -> ServiceReply {
+fn run(command: Command, input: Option<String>, secret: Option<&str>) -> ServiceReply {
+    run_cancelled(command, input, secret, None)
+}
+pub(super) fn run_cancelled(
+    mut command: Command,
+    input: Option<String>,
+    secret: Option<&str>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> ServiceReply {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+        return ServiceReply::error("cancelled", "Agent cancelled");
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -250,7 +266,10 @@ fn run(mut command: Command, input: Option<String>, secret: Option<&str>) -> Ser
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if start.elapsed() < Duration::from_secs(120) => {
+            Ok(None)
+                if start.elapsed() < Duration::from_secs(120)
+                    && !cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) =>
+            {
                 std::thread::sleep(Duration::from_millis(25))
             }
             _ => {

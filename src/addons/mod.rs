@@ -1,4 +1,5 @@
 //! Installed executable addons. Native UI and credential handling stay in the host.
+mod agents;
 mod assistant;
 mod catalog;
 mod container;
@@ -97,6 +98,7 @@ pub(crate) struct Addons {
     cache: crate::assistant_ui::content::CommonMarkCache,
     manager: manager::Manager,
     assistants: assistant::Broker,
+    agents: agents::Manager,
 }
 impl Default for Addons {
     fn default() -> Self {
@@ -132,6 +134,7 @@ impl Default for Addons {
             cache: Default::default(),
             manager: Default::default(),
             assistants: Default::default(),
+            agents: Default::default(),
         }
     }
 }
@@ -298,6 +301,25 @@ impl Addons {
             self.respond(task, ServiceReply::error("context", "Workspace changed"));
             return;
         }
+        if matches!(
+            &task.call.service,
+            Service::Agents | Service::StartAgent { .. } | Service::AgentUpdate { .. }
+        ) {
+            self.agent_service(task, ctx);
+            return;
+        }
+        let agent_workspace = match &task.call.service {
+            Service::AgentGit { id, operation } => {
+                match self.agents.git_workspace(&task.addon, id, operation) {
+                    Ok(workspace) => Some(workspace),
+                    Err(error) => {
+                        self.respond(task, ServiceReply::error("agent", error));
+                        return;
+                    }
+                }
+            }
+            _ => None,
+        };
         let Some(addon) = self
             .entries
             .iter_mut()
@@ -318,8 +340,31 @@ impl Addons {
         addon.working = true;
         *self.host_tasks.entry(task.addon.clone()).or_default() += 1;
         let manifest = addon.manifest.clone();
-        let workspace = self.context.workspace.clone();
-        let runtime = self.runtime.clone();
+        let isolated = agent_workspace.is_some();
+        let workspace = agent_workspace.or_else(|| self.context.workspace.clone());
+        let runtime = if isolated { None } else { self.runtime.clone() };
+        let expected_branch = match &task.call.service {
+            Service::AgentGit { id, .. } => self
+                .agents
+                .records
+                .get(id)
+                .map(|r| r.request.branch.clone()),
+            _ => None,
+        };
+        let expected_fingerprint = match &task.call.service {
+            Service::AgentGit { id, .. } => self
+                .agents
+                .records
+                .get(id)
+                .and_then(|r| r.tree_fingerprint.clone()),
+            _ => None,
+        };
+        let execution_service = match &task.call.service {
+            Service::AgentGit { operation, .. } => Service::Git {
+                operation: operation.clone(),
+            },
+            service => service.clone(),
+        };
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let generation = self.generation.clone();
@@ -331,12 +376,27 @@ impl Addons {
             let reply = if generation.load(Ordering::SeqCst) != task.call.generation {
                 ServiceReply::error("context", "Workspace changed")
             } else {
-                services::execute(
-                    &manifest,
-                    workspace.as_deref(),
-                    runtime.as_ref(),
-                    task.call.service.clone(),
-                )
+                if let (Some(branch), Some(workspace), Service::Git { operation }) = (
+                    expected_branch.as_ref(),
+                    workspace.as_ref(),
+                    &execution_service,
+                ) {
+                    services::git::execute_for_branch(
+                        &manifest,
+                        workspace,
+                        None,
+                        operation.clone(),
+                        Some(branch),
+                        expected_fingerprint.as_deref(),
+                    )
+                } else {
+                    services::execute(
+                        &manifest,
+                        workspace.as_deref(),
+                        runtime.as_ref(),
+                        execution_service,
+                    )
+                }
             };
             let changed =
                 matches!(&task.call.service, Service::Git { operation } if operation.mutation());
@@ -595,6 +655,7 @@ impl Addons {
             ctx.request_repaint_after(Duration::from_millis(interval));
         }
         self.poll_assistants();
+        self.agents.poll();
         changed
     }
     pub fn checkout_waiting(&self) -> bool {

@@ -526,3 +526,191 @@ fn github_navigation_and_primary_actions_have_semantic_presentation() {
     ));
     assert!(all_widgets(&view.detail).iter().any(|w| matches!(w, Widget::Button { id, style, .. } if id == "branch" && style.role == focus_addon_sdk::ButtonRole::Primary)));
 }
+
+fn agent_record(status: &str) -> focus_addon_sdk::AgentRecord {
+    focus_addon_sdk::AgentRecord {
+        id: "job-42".into(),
+        owner: "github".into(),
+        workspace: "/tmp/source".into(),
+        worktree: "/tmp/worktree".into(),
+        request: focus_addon_sdk::AgentRequest {
+            key: "owner/project#42".into(),
+            assistant: "codex".into(),
+            remote: "origin".into(),
+            branch: "ai/issue-42".into(),
+            session: focus_addon_sdk::AssistantSession {
+                selection: Default::default(),
+                prompt: "issue".into(),
+            },
+            skill: crate::automation::SKILL.into(),
+            metadata: json!({"repo":repo(),"number":42,"title":"Fix startup","base":"main","queued":true}),
+            retry: false,
+        },
+        status: status.into(),
+        message: "completed".into(),
+        session_id: Some("session-42".into()),
+        pr_url: None,
+        tree_fingerprint: None,
+        result: Some(focus_addon_sdk::AgentResult {
+            status: "ready".into(),
+            summary: "Fixed".into(),
+            tests: vec!["cargo test: passed".into()],
+            title: "Fix startup".into(),
+            body: "Fixed the issue".into(),
+        }),
+    }
+}
+fn queued_issue() -> Value {
+    json!({"number":42,"node_id":"issue-id","title":"Fix startup","body":"The container fails","state":"open","labels":[{"name":"ai:ready"}],"html_url":"https://github.com/owner/project/issues/42"})
+}
+
+#[test]
+fn ready_queue_uses_the_existing_issue_action_without_touching_the_checkout() {
+    let mut app = app();
+    assistant_ready(&mut app, "codex");
+    app.branch = "my-work".into();
+    let previous = app.form_key();
+    let mut host = Fake::from(vec![
+        ok(json!([])),
+        ok(json!([queued_issue()])),
+        ok(json!([])),
+        text(""),
+        text(""),
+        ok(json!({"name":"ai/issue-42"})),
+        ok(serde_json::to_value(agent_record("preparing")).unwrap()),
+    ]);
+    app.automation_tick(&mut host).unwrap();
+    assert_eq!(app.branch, "my-work");
+    assert_eq!(app.form_key(), previous);
+    assert!(!host.requests.iter().any(|r| matches!(
+        r,
+        Service::Git {
+            operation: GitOperation::Checkout { .. }
+        }
+    )));
+    let Service::StartAgent { request } = host.requests.last().unwrap() else {
+        panic!("No background agent")
+    };
+    assert_eq!(request.session.selection.mode, "default");
+    assert_eq!(request.session.selection.reasoning.as_deref(), Some("high"));
+    assert_eq!(request.branch, "ai/issue-42");
+    assert!(request.skill.contains("name: solve-issue"));
+    assert!(request.session.prompt.contains("Issue #42"));
+    assert_eq!(request.metadata["queued"], true);
+    let count = host.requests.len();
+    app.automation_tick(&mut host).unwrap();
+    assert_eq!(host.requests.len(), count);
+    let _ = fs::remove_dir_all(&app.context.storage);
+}
+
+#[test]
+fn completed_agent_pushes_before_creating_a_non_draft_pr() {
+    let mut app = app();
+    let record = agent_record("completed");
+    let mut host = Fake::from(vec![
+        ok(json!([record])),
+        text("claimed"),
+        ok(queued_issue()),
+        text("https://github.com/owner/project.git"),
+        ok(json!([])),
+        text("publishing"),
+        text("committed"),
+        text("1"),
+        text("pushed"),
+        ok(json!({"html_url":"https://github.com/owner/project/pull/43"})),
+        text("published"),
+    ]);
+    app.automation_tick(&mut host).unwrap();
+    let push = host
+        .requests
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                Service::AgentGit {
+                    operation: GitOperation::Push { .. },
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let create = host
+        .requests
+        .iter()
+        .position(
+            |r| matches!(r,Service::Run{input:Some(body),..} if body.contains("\"draft\":false")),
+        )
+        .unwrap();
+    assert!(push < create);
+    assert!(
+        matches!(host.requests.last().unwrap(),Service::AgentUpdate{status,pr_url:Some(_),..} if status=="published")
+    );
+}
+
+#[test]
+fn publication_recovery_finds_existing_pr_without_committing_or_pushing_again() {
+    let mut app = app();
+    let record = agent_record("publishing");
+    let mut host = Fake::from(vec![
+        ok(json!([record])),
+        text("claimed"),
+        ok(queued_issue()),
+        text("https://github.com/owner/project.git"),
+        ok(json!([{"html_url":"https://github.com/owner/project/pull/43"}])),
+        text("published"),
+    ]);
+    app.automation_tick(&mut host).unwrap();
+    assert!(!host.requests.iter().any(|r| matches!(
+        r,
+        Service::AgentGit {
+            operation: GitOperation::Commit { .. } | GitOperation::Push { .. },
+            ..
+        }
+    )));
+}
+
+#[test]
+fn removing_ready_label_stops_publication_and_blocked_jobs_are_not_restarted() {
+    let mut app = app();
+    let record = agent_record("completed");
+    let mut issue = queued_issue();
+    issue["labels"] = json!([]);
+    let mut host = Fake::from(vec![
+        ok(json!([record])),
+        text("claimed"),
+        ok(issue),
+        text("blocked"),
+    ]);
+    app.automation_tick(&mut host).unwrap();
+    assert!(
+        matches!(host.requests.last().unwrap(),Service::AgentUpdate{status,message,..} if status=="blocked" && message.contains("label was removed"))
+    );
+    app.automation_checked = None;
+    assistant_ready(&mut app, "codex");
+    let mut host = Fake::from(vec![
+        ok(json!([agent_record("blocked")])),
+        ok(json!([queued_issue()])),
+    ]);
+    app.automation_tick(&mut host).unwrap();
+    assert!(
+        !host
+            .requests
+            .iter()
+            .any(|r| matches!(r, Service::StartAgent { .. }))
+    );
+}
+
+#[test]
+fn isolated_plan_mode_is_rejected_before_creating_a_branch() {
+    let mut app = app();
+    assistant_ready(&mut app, "codex");
+    let mut host = Fake::default();
+    let mut action = assistant_action();
+    action.values.insert("isolated".into(), json!(true));
+    assert!(
+        app.issue_assistant(&mut host, &action)
+            .unwrap_err()
+            .contains("implementation mode")
+    );
+    assert!(host.requests.is_empty());
+}
