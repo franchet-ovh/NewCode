@@ -1,0 +1,100 @@
+name: Publish Linux CI image
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/ci/**'
+      - '.github/workflows/ci-image.yml'
+      - 'scripts/ci/image.py'
+      - 'scripts/install-zig.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: publish-ci-image
+  cancel-in-progress: false
+jobs:
+  build:
+    name: Build native ${{ matrix.arch }} image
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Select recipe version
+        id: image
+        run: echo "tag=$(python3 scripts/ci/image.py tag)" >> "$GITHUB_OUTPUT"
+      - name: Sign in to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_USER: ${{ github.actor }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GH_USER" --password-stdin
+      - name: Build, push, and verify native image
+        env:
+          IMAGE: ${{ steps.image.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          # Send only image inputs, never the source tree, caches, or credentials.
+          context="$RUNNER_TEMP/ci-image-context"
+          mkdir -p "$context" image-refs
+          cp .github/ci/Dockerfile .github/ci/smoke.sh scripts/install-zig.py "$context/"
+          docker buildx create --use
+          docker buildx build --platform "linux/$ARCH" --tag "$IMAGE-$ARCH" \
+            --metadata-file "$RUNNER_TEMP/image-metadata.json" --push "$context"
+          digest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "$RUNNER_TEMP/image-metadata.json")
+          docker run --rm --env HOME=/tmp/github-home "$IMAGE@$digest" focus-ci-smoke
+          printf '%s\n' "$IMAGE@$digest" > "image-refs/$ARCH.txt"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ci-image-${{ matrix.arch }}
+          path: image-refs/*.txt
+          if-no-files-found: error
+          retention-days: 1
+  publish:
+    name: Publish verified multi-architecture image
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: ci-image-*
+          path: image-refs
+          merge-multiple: true
+      - name: Sign in to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_USER: ${{ github.actor }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GH_USER" --password-stdin
+      - name: Publish both architectures together
+        run: |
+          image=$(python3 scripts/ci/image.py tag)
+          test -s image-refs/amd64.txt
+          test -s image-refs/arm64.txt
+          mapfile -t refs < <(cat image-refs/amd64.txt image-refs/arm64.txt)
+          docker buildx imagetools create --tag "$image" "${refs[@]}"
+          {
+            echo "Published Linux CI image: $image"
+            echo 'Make the GHCR package public once to allow anonymous pulls, including fork PRs.'
+            echo 'Consumers resolve this recipe tag to an immutable digest; unavailable images use normal setup.'
+            docker buildx imagetools inspect "$image"
+          } >> "$GITHUB_STEP_SUMMARY"
