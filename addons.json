@@ -8,10 +8,89 @@
         {
           "version": "0.7.3",
           "release": "addon_codex_0.7.3",
-          "status": "planned",
+          "status": "published",
           "protocol": 1,
           "editor_version_req": ">=0.6.1, <0.8.0",
-          "packages": []
+          "packages": [
+            {
+              "id": "codex",
+              "name": "Codex",
+              "description": "",
+              "publisher": "",
+              "version": "0.7.3",
+              "protocol": 1,
+              "target": "aarch64-apple-darwin",
+              "editor_version_req": ">=0.6.1, <0.8.0",
+              "archive": "focus-addon-codex-addon_codex_0.7.3-macos-arm64.tar.gz",
+              "size": 4517545,
+              "sha256": "3b2e4c8e1b6fdf7359befe7c264852bba60796ffc86cc89a4d18082e5e8a9d09"
+            },
+            {
+              "id": "codex",
+              "name": "Codex",
+              "description": "",
+              "publisher": "",
+              "version": "0.7.3",
+              "protocol": 1,
+              "target": "aarch64-unknown-linux-gnu",
+              "editor_version_req": ">=0.6.1, <0.8.0",
+              "archive": "focus-addon-codex-addon_codex_0.7.3-linux-arm64.tar.gz",
+              "size": 4887086,
+              "sha256": "6cbe761cca8f3520722582994348d61aab03527507b6a00c8434e5db1d26a75e"
+            },
+            {
+              "id": "codex",
+              "name": "Codex",
+              "description": "",
+              "publisher": "",
+              "version": "0.7.3",
+              "protocol": 1,
+              "target": "aarch64-unknown-linux-musl",
+              "editor_version_req": ">=0.6.1, <0.8.0",
+              "archive": "focus-addon-codex-addon_codex_0.7.3-linux-musl-arm64.tar.gz",
+              "size": 4897289,
+              "sha256": "bf16e911e428892488b8943e52a3f57022cebe53d8354b4fe67febe84dd95bd4"
+            },
+            {
+              "id": "codex",
+              "name": "Codex",
+              "description": "",
+              "publisher": "",
+              "version": "0.7.3",
+              "protocol": 1,
+              "target": "x86_64-apple-darwin",
+              "editor_version_req": ">=0.6.1, <0.8.0",
+              "archive": "focus-addon-codex-addon_codex_0.7.3-macos-amd64.tar.gz",
+              "size": 4827306,
+              "sha256": "1b9939db50190b91ee51b911e287331e604ee3f27a316f0100f295f7ab5900ba"
+            },
+            {
+              "id": "codex",
+              "name": "Codex",
+              "description": "",
+              "publisher": "",
+              "version": "0.7.3",
+              "protocol": 1,
+              "target": "x86_64-unknown-linux-gnu",
+              "editor_version_req": ">=0.6.1, <0.8.0",
+              "archive": "focus-addon-codex-addon_codex_0.7.3-linux-amd64.tar.gz",
+              "size": 5107739,
+              "sha256": "aa886ef41816f4366c8a4fdae8fe73fc0b1c29e453684570fe4e1cb8ac152586"
+            },
+            {
+              "id": "codex",
+              "name": "Codex",
+              "description": "",
+              "publisher": "",
+              "version": "0.7.3",
+              "protocol": 1,
+              "target": "x86_64-unknown-linux-musl",
+              "editor_version_req": ">=0.6.1, <0.8.0",
+              "archive": "focus-addon-codex-addon_codex_0.7.3-linux-musl-amd64.tar.gz",
+              "size": 5291813,
+              "sha256": "fe3e7f6b1247026b5fd11f8cdf074ae8df606d78a80a0857d0ce76221aed93ed"
+            }
+          ]
         },
         {
           "version": "0.7.2",
