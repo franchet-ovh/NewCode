@@ -9,6 +9,10 @@ pub(crate) fn addons() -> io::Result<PathBuf> {
     Ok(data_root()?.join("addons"))
 }
 
+pub(crate) fn agents() -> io::Result<PathBuf> {
+    Ok(data_root()?.join("agents"))
+}
+
 /// Stable identity shared by absolute, relative, and symlinked workspace paths.
 pub(crate) fn workspace_path(path: &std::path::Path) -> io::Result<PathBuf> {
     path.canonicalize()

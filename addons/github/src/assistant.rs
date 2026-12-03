@@ -102,7 +102,8 @@ impl App {
             .capabilities
             .as_ref()
             .ok_or("Connect or update the selected assistant to load AI options")?;
-        if !caps.ready {
+        let isolated = action.checked("isolated");
+        if !caps.ready && !isolated {
             return Err(format!("{} is not ready: {}", selected.name, caps.status));
         }
         let mut selection = self.assistant_selection.clone();
@@ -117,6 +118,12 @@ impl App {
             selection.reasoning = (!reasoning.is_empty()).then_some(reasoning);
         }
         caps.validate(&selection)?;
+        if isolated && selection.mode == "plan" {
+            return Err(
+                "Select an implementation mode instead of Plan for an unattended issue agent"
+                    .into(),
+            );
+        }
         let Detail::Item { value, pull: false } = &self.detail else {
             return Err("Select an issue first".into());
         };
@@ -132,6 +139,39 @@ impl App {
                 value["body"].as_str().unwrap_or("No description provided.")
             ),
         };
+        if isolated {
+            if self.assistant != "codex" {
+                return Err("Isolated issue automation currently requires Codex".into());
+            }
+            let Detail::Item { value, pull: false } = &self.detail else {
+                return Err("Select an issue first".into());
+            };
+            let repo = self.repo()?;
+            let number = value["number"].as_u64().ok_or("Invalid issue number")?;
+            let metadata = serde_json::json!({"repo":repo,"number":number,"title":string(value,"title"),"base":action.text("base"),"url":string(value,"html_url"),"queued":action.checked("queued")});
+            self.prepare_issue_branch(host, action, false)?;
+            let request = focus_addon_sdk::AgentRequest {
+                key: format!("{}#{number}", repo.slug()),
+                assistant: self.assistant.clone(),
+                remote: repo.remote,
+                branch: action.text("branch"),
+                session,
+                skill: crate::automation::SKILL.into(),
+                metadata,
+                retry: false,
+            };
+            let text = host
+                .service(self.context.generation, Service::StartAgent { request })?
+                .result()?;
+            let record: focus_addon_sdk::AgentRecord =
+                serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            self.notice = format!(
+                "Issue agent {}. Worktree: {}. See Agents for progress.",
+                record.status,
+                record.worktree.display()
+            );
+            return Ok(());
+        }
         self.issue_branch(host, action)?;
         host.service(
             self.context.generation,
@@ -192,6 +232,11 @@ impl App {
                 )));
             }
         }
+        widgets.push(W::Checkbox {
+            id: "isolated".into(),
+            label: "Run unattended in an isolated worktree (Codex)".into(),
+            checked: false,
+        });
         widgets.push(W::button("assistant_refresh", "Reload AI options"));
         widgets.push(W::Button {
             style: focus_addon_sdk::ButtonStyle {

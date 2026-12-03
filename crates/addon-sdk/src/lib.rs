@@ -10,6 +10,9 @@ use std::{
 mod index;
 pub use index::*;
 
+mod agent;
+pub use agent::*;
+
 mod assistant;
 pub use assistant::*;
 pub mod language;
@@ -21,6 +24,8 @@ pub const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 pub struct Manifest {
     #[serde(default)]
     pub execution: Execution,
+    #[serde(default)]
+    pub background_agents: bool,
     #[serde(default)]
     pub languages: Vec<language::Language>,
     pub id: String,
@@ -444,6 +449,21 @@ impl Action {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Service {
+    /// Editor-owned isolated issue jobs; credentials stay in host services.
+    Agents,
+    StartAgent {
+        request: AgentRequest,
+    },
+    AgentGit {
+        id: String,
+        operation: GitOperation,
+    },
+    AgentUpdate {
+        id: String,
+        status: String,
+        message: String,
+        pr_url: Option<String>,
+    },
     /// Installed assistant addons and the capabilities reported by their backends.
     Assistants,
     /// Start a fresh session in another addon using its advertised options.
@@ -472,6 +492,9 @@ pub enum Service {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum GitOperation {
+    Commit {
+        message: String,
+    },
     Read {
         args: Vec<String>,
     },

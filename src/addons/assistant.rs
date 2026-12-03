@@ -6,7 +6,7 @@ use std::time::Instant;
 
 #[derive(Default)]
 pub(super) struct Broker {
-    capabilities: BTreeMap<String, (u64, u64, AssistantCapabilities)>,
+    pub(super) capabilities: BTreeMap<String, (u64, u64, AssistantCapabilities)>,
     pending: BTreeMap<u64, Pending>,
     next_id: u64,
     published: String,

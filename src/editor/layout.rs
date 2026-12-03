@@ -293,6 +293,16 @@ impl EditorApp {
                     {
                         self.sidebar_mode = SidebarMode::Git;
                     }
+                    if theme::nav_button(
+                        ui,
+                        Icon::Spark,
+                        self.sidebar_mode == SidebarMode::Agents,
+                        "Agents",
+                    )
+                    .clicked()
+                    {
+                        self.sidebar_mode = SidebarMode::Agents;
+                    }
                     let addons_button = theme::nav_button(
                         ui,
                         Icon::Addons,

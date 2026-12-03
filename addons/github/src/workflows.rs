@@ -155,6 +155,14 @@ impl App {
         host: &mut impl Host,
         action: &Action,
     ) -> Result<(), String> {
+        self.prepare_issue_branch(host, action, true)
+    }
+    pub(crate) fn prepare_issue_branch(
+        &mut self,
+        host: &mut impl Host,
+        action: &Action,
+        checkout: bool,
+    ) -> Result<(), String> {
         let repo = self.repo()?;
         let Detail::Item { value, pull: false } = &self.detail else {
             return Err("Select an issue first".into());
@@ -208,6 +216,9 @@ impl App {
             .associations
             .insert(self.association(&repo, &name), number);
         self.store()?;
+        if !checkout {
+            return Ok(());
+        }
         git(
             host,
             self.context.generation,
