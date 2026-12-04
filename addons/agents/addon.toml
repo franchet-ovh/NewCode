@@ -1,7 +1,7 @@
 id = "agents"
 name = "Agents"
 category = "IA Tools"
-version = "0.7.4"
+version = "0.8.0"
 editor_version_req = ">=0.7.4, <0.8.0"
 protocol = 1
 execution = "host"

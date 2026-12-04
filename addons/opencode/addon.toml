@@ -3,7 +3,7 @@ category = "IA Harness"
 execution = "workspace"
 id = "opencode"
 name = "OpenCode"
-version = "0.7.4"
+version = "0.8.0"
 editor_version_req = ">=0.6.1, <0.8.0"
 protocol = 1
 executable = "focus-addon-opencode"
