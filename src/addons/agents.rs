@@ -115,6 +115,76 @@ fn save(root: &Path, record: &AgentRecord) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     Ok(())
 }
+
+fn remove_published(root: &Path, id: &str, workspace: Option<&Path>) -> Result<(), String> {
+    let _lease = Lease::acquire(root, id, false)?;
+    let directory = root.join("jobs").join(id);
+    let record: AgentRecord =
+        serde_json::from_slice(&fs::read(directory.join("job.json")).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    if record.id != id || record.status != "published" {
+        return Err("Only published jobs can be removed".into());
+    }
+    if id.len() != 64
+        || !id.bytes().all(|b| b.is_ascii_hexdigit())
+        || record.worktree != root.join("worktrees").join(id)
+        || record
+            .worktree
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        || root
+            .join("worktrees")
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err("Invalid agent worktree path".into());
+    }
+    // Git and the editor registry use canonical paths (notably /private/var on macOS).
+    // Resolve the root rather than the worktree so retries also work after removal.
+    let worktree = root
+        .canonicalize()
+        .map_err(|e| e.to_string())?
+        .join("worktrees")
+        .join(id);
+    if workspace.is_some_and(|path| path.starts_with(&worktree))
+        || crate::browser::registry::records()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|editor| {
+                editor
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|path| path.starts_with(&worktree))
+            })
+    {
+        return Err("Close editors using this worktree before removing the job; save any unsaved changes first".into());
+    }
+    let _repository = crate::repository_jobs::acquire(&record.workspace)?;
+    let _worktree = if worktree.exists() {
+        Some(crate::repository_jobs::acquire(&worktree)?)
+    } else {
+        None
+    };
+    let git = |args: &[&str]| -> Result<String, String> {
+        let mut command = Command::new("git");
+        command.current_dir(&record.workspace).args(args);
+        services::run_cancelled(command, None, None, None).result()
+    };
+    let path = worktree.to_str().ok_or("Unsupported worktree path")?;
+    let registered = git(&["worktree", "list", "--porcelain", "-z"])?
+        .split('\0')
+        .any(|field| field.strip_prefix("worktree ") == Some(path));
+    if registered {
+        // Never force removal: Git protects local changes and locked worktrees.
+        git(&["worktree", "remove", "--", path])?;
+    } else if worktree.exists() {
+        return Err("The job path is no longer a registered Git worktree; inspect it before removing this job".into());
+    }
+    crate::workspaces::forget(&worktree).map_err(|e| e.to_string())?;
+    fs::remove_dir_all(directory).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 struct Running {
     cancel: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -131,6 +201,8 @@ pub(super) struct Manager {
     refreshed: Option<Instant>,
     notes: BTreeMap<String, String>,
     show_finished: bool,
+    pending_remove: Option<String>,
+    removing: BTreeMap<String, mpsc::Receiver<Result<(), String>>>,
 }
 impl Manager {
     fn load(&mut self) -> Result<PathBuf, String> {
@@ -190,23 +262,49 @@ impl Manager {
         if self.root.is_none() {
             return;
         }
+        self.removing
+            .retain(|id, receiver| match receiver.try_recv() {
+                Ok(Ok(())) => {
+                    self.records.remove(id);
+                    self.notes.remove(id);
+                    self.error = None;
+                    false
+                }
+                Ok(Err(error)) => {
+                    self.error = Some(services::scrub(&error, None));
+                    false
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.error = Some("Job removal stopped unexpectedly; retry removal".into());
+                    false
+                }
+                Err(mpsc::TryRecvError::Empty) => true,
+            });
         if self
             .refreshed
             .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
         {
             if let Some(root) = &self.root {
-                for record in self.records.values_mut().filter(|r| {
-                    !self.running.contains_key(&r.id) && !self.publishing.contains_key(&r.id)
-                }) {
-                    if let Ok(bytes) = fs::read(root.join("jobs").join(&record.id).join("job.json"))
+                self.records.retain(|id, record| {
+                    if self.running.contains_key(id)
+                        || self.publishing.contains_key(id)
+                        || self.removing.contains_key(id)
                     {
-                        if let Ok(fresh) = serde_json::from_slice::<AgentRecord>(&bytes) {
-                            if fresh.id == record.id {
-                                *record = fresh;
+                        return true;
+                    }
+                    match fs::read(root.join("jobs").join(id).join("job.json")) {
+                        Ok(bytes) => {
+                            if let Ok(fresh) = serde_json::from_slice::<AgentRecord>(&bytes) {
+                                if fresh.id == record.id {
+                                    *record = fresh;
+                                }
                             }
                         }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+                        Err(_) => (),
                     }
-                }
+                    true
+                });
             }
             self.refreshed = Some(Instant::now());
         }
@@ -314,6 +412,28 @@ impl Manager {
         if let Some(running) = self.running.get(id) {
             running.cancel.store(true, Ordering::SeqCst);
         }
+    }
+    fn remove(
+        &mut self,
+        id: String,
+        workspace: Option<PathBuf>,
+        ctx: egui::Context,
+    ) -> Result<(), String> {
+        if self.removing.contains_key(&id)
+            || self.running.contains_key(&id)
+            || self.publishing.contains_key(&id)
+        {
+            return Err("Another operation is using this job".into());
+        }
+        let root = self.load()?;
+        let (sender, receiver) = mpsc::channel();
+        self.removing.insert(id.clone(), receiver);
+        thread::spawn(move || {
+            let result = remove_published(&root, &id, workspace.as_deref());
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+        Ok(())
     }
     pub fn update(
         &mut self,
@@ -741,8 +861,15 @@ impl Addons {
                 ui.label("Worktree:"); ui.monospace(record.worktree.display().to_string());
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Copy path").clicked() { ui.ctx().copy_text(record.worktree.display().to_string()); }
-                    if ui.add_enabled(record.worktree.is_dir(), egui::Button::new("Open worktree")).clicked() { open = Some(record.worktree.clone()); }
+                    if ui.add_enabled(!self.agents.removing.contains_key(&record.id) && record.worktree.is_dir(), egui::Button::new("Open worktree")).clicked() { open = Some(record.worktree.clone()); }
                     if active(&record.status) && self.agents.running.contains_key(&record.id) && ui.button("Stop").clicked() { cancel = Some(record.id.clone()); }
+                    if record.status == "published" {
+                        if self.agents.removing.contains_key(&record.id) {
+                            ui.spinner(); ui.label("Removing job…");
+                        } else if ui.button("Remove job").clicked() {
+                            self.agents.pending_remove = Some(record.id.clone());
+                        }
+                    }
                 });
                 if active(&record.status) && !self.agents.running.contains_key(&record.id) { ui.label("Running in another editor instance"); }
                 if matches!(record.status.as_str(), "blocked" | "needs_input" | "interrupted" | "cancelled") {
@@ -769,6 +896,34 @@ impl Addons {
         });
         if let Some(id) = cancel {
             self.agents.cancel(&id);
+        }
+        if let Some(id) = self.agents.pending_remove.clone() {
+            let mut confirm = false;
+            let mut dismiss = false;
+            egui::Modal::new(egui::Id::new("remove_agent_job")).show(ui.ctx(), |ui| {
+                ui.heading("Remove published job?");
+                if let Some(record) = self.agents.records.get(&id) {
+                    ui.label(record.request.metadata["title"].as_str().unwrap_or(&record.request.key));
+                    ui.monospace(record.worktree.display().to_string());
+                }
+                ui.label("Remove the local job history, worktree, and saved workspace entry. The pull request and branch are kept. Close editors using the worktree first; local changes must be saved elsewhere or committed before removal.");
+                ui.horizontal(|ui| {
+                    confirm = ui.button("Remove job and worktree").clicked();
+                    dismiss = ui.button("Cancel").clicked();
+                });
+            });
+            if confirm || dismiss {
+                self.agents.pending_remove = None;
+            }
+            if confirm {
+                if let Err(error) =
+                    self.agents
+                        .remove(id, self.context.workspace.clone(), ui.ctx().clone())
+                {
+                    self.agents.error = Some(error);
+                }
+                ui.ctx().request_repaint();
+            }
         }
         if let Some(record) = retry {
             let result = (|| -> Result<(), String> {
@@ -871,7 +1026,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
         let mut manager = Manager::default();
-        manager.load_from(temp.path().join("agents")).unwrap();
+        manager
+            .load_from(temp.path().canonicalize().unwrap().join("agents"))
+            .unwrap();
         let manifest = Manifest {
             id: "github".into(),
             ..Default::default()
@@ -906,6 +1063,275 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(25));
         }
+    }
+    fn isolated_removal_test(name: &str) -> bool {
+        if std::env::var_os("FOCUS_REMOVAL_TEST").is_some() {
+            return false;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("addons::agents::tests::{name}"),
+                "--nocapture",
+            ])
+            .env("FOCUS_REMOVAL_TEST", "1")
+            .env("FOCUS_TEST_DATA_HOME", root.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+    fn publish_fixture(manager: &mut Manager, id: &str) -> AgentRecord {
+        let record = wait(manager, id);
+        assert_eq!(record.status, "completed", "{}", record.message);
+        let until = Instant::now() + Duration::from_secs(5);
+        while manager.running.contains_key(id) {
+            assert!(Instant::now() < until);
+            manager.poll();
+            thread::sleep(Duration::from_millis(10));
+        }
+        manager
+            .update(
+                "github",
+                id,
+                "published".into(),
+                "Published".into(),
+                Some("https://example.test/pr/1".into()),
+            )
+            .unwrap();
+        manager.records[id].clone()
+    }
+    fn wait_for_removal(manager: &mut Manager, id: &str) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while manager.removing.contains_key(id) {
+            assert!(Instant::now() < until, "Removal did not finish");
+            manager.poll();
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[test]
+    fn published_job_removal_cleans_worktree_and_saved_workspace() {
+        if isolated_removal_test("published_job_removal_cleans_worktree_and_saved_workspace") {
+            return;
+        }
+        let (_temp, repo, worker, mut manager, manifest, request) = fixture();
+        let record = manager
+            .start(
+                "github".into(),
+                repo.clone(),
+                manifest,
+                worker,
+                request,
+                egui::Context::default(),
+            )
+            .unwrap();
+        let record = publish_fixture(&mut manager, &record.id);
+        let root = manager.root.clone().unwrap();
+        let other_workspace = crate::workspaces::remember(&repo).unwrap();
+        let workspace = crate::workspaces::remember(&record.worktree).unwrap();
+        let storage = crate::app_paths::workspace_dir(&record.worktree).unwrap();
+        let settings = crate::settings::Settings {
+            workspace: Some(workspace.path.clone()),
+            addon_state: [("github".into(), serde_json::json!({"keep": true}))].into(),
+            ..Default::default()
+        };
+        crate::settings::write_workspace(&storage.join("settings.toml"), &settings).unwrap();
+        let saved_settings = fs::read(storage.join("settings.toml")).unwrap();
+        // Legacy entries must not be reimported from settings after removal.
+        fs::remove_file(storage.join("workspace.json")).unwrap();
+        assert!(crate::workspaces::list().unwrap().contains(&workspace));
+        fs::write(repo.join("file"), "keep foreground changes").unwrap();
+        let mut other_editor = Manager::default();
+        other_editor.load_from(root.clone()).unwrap();
+        manager
+            .notes
+            .insert(record.id.clone(), "old instructions".into());
+        manager
+            .remove(
+                record.id.clone(),
+                Some(repo.clone()),
+                egui::Context::default(),
+            )
+            .unwrap();
+        wait_for_removal(&mut manager, &record.id);
+        assert!(manager.error.is_none(), "{:?}", manager.error);
+        assert!(!manager.records.contains_key(&record.id));
+        assert!(!manager.notes.contains_key(&record.id));
+        assert!(!root.join("jobs").join(&record.id).exists());
+        assert!(!record.worktree.exists());
+        assert!(
+            !command(&repo, &["worktree", "list", "--porcelain"])
+                .unwrap()
+                .contains(record.worktree.to_str().unwrap())
+        );
+        assert!(
+            command(
+                &repo,
+                &[
+                    "show-ref",
+                    "--verify",
+                    &format!("refs/heads/{}", record.request.branch)
+                ]
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("file")).unwrap(),
+            "keep foreground changes"
+        );
+        assert_eq!(crate::workspaces::list().unwrap(), vec![other_workspace]);
+        assert_eq!(
+            fs::read(storage.join("settings.toml")).unwrap(),
+            saved_settings
+        );
+        other_editor.refreshed = None;
+        other_editor.poll();
+        assert!(!other_editor.records.contains_key(&record.id));
+        let mut restarted = Manager::default();
+        restarted.load_from(root).unwrap();
+        assert!(restarted.records.is_empty());
+        assert!(!crate::workspaces::list().unwrap().contains(&workspace));
+        // Explicitly opening the same path again restores its saved preferences.
+        fs::create_dir(&record.worktree).unwrap();
+        assert_eq!(
+            crate::workspaces::remember(&record.worktree).unwrap(),
+            workspace
+        );
+        assert!(crate::workspaces::list().unwrap().contains(&workspace));
+    }
+    #[test]
+    fn published_job_removal_preserves_busy_open_and_modified_worktrees() {
+        if isolated_removal_test("published_job_removal_preserves_busy_open_and_modified_worktrees")
+        {
+            return;
+        }
+        let (_temp, repo, worker, mut manager, manifest, request) = fixture();
+        let record = manager
+            .start(
+                "github".into(),
+                repo.clone(),
+                manifest,
+                worker,
+                request,
+                egui::Context::default(),
+            )
+            .unwrap();
+        let record = publish_fixture(&mut manager, &record.id);
+        let root = manager.root.clone().unwrap();
+        let job = root.join("jobs").join(&record.id).join("job.json");
+        let lease = Lease::acquire(&root, &record.id, false).unwrap();
+        assert!(remove_published(&root, &record.id, None).is_err());
+        drop(lease);
+        let mut fresh = record.clone();
+        fresh.status = "publishing".into();
+        save(&root, &fresh).unwrap();
+        assert!(
+            remove_published(&root, &record.id, None)
+                .unwrap_err()
+                .contains("Only published")
+        );
+        fresh.status = "published".into();
+        fresh.worktree = repo.clone();
+        save(&root, &fresh).unwrap();
+        assert!(
+            remove_published(&root, &record.id, None)
+                .unwrap_err()
+                .contains("Invalid agent worktree")
+        );
+        save(&root, &record).unwrap();
+        let moved = root.join("retained-worktree");
+        fs::rename(&record.worktree, &moved).unwrap();
+        std::os::unix::fs::symlink(&repo, &record.worktree).unwrap();
+        assert!(
+            remove_published(&root, &record.id, None)
+                .unwrap_err()
+                .contains("Invalid agent worktree")
+        );
+        assert_eq!(fs::read_to_string(repo.join("file")).unwrap(), "base");
+        fs::remove_file(&record.worktree).unwrap();
+        fs::rename(moved, &record.worktree).unwrap();
+        assert!(
+            remove_published(&root, &record.id, Some(&record.worktree))
+                .unwrap_err()
+                .contains("Close editors")
+        );
+        let registration = crate::browser::registry::Registration::new(
+            "http://127.0.0.1:12345".into(),
+            "fixture-token".into(),
+            "native",
+            Some(record.worktree.clone()),
+        )
+        .unwrap();
+        assert!(
+            remove_published(&root, &record.id, None)
+                .unwrap_err()
+                .contains("Close editors")
+        );
+        drop(registration);
+        let git_lease = crate::repository_jobs::acquire(&record.worktree).unwrap();
+        assert!(remove_published(&root, &record.id, None).is_err());
+        drop(git_lease);
+        fs::write(record.worktree.join("file"), "keep edits").unwrap();
+        manager
+            .remove(record.id.clone(), None, egui::Context::default())
+            .unwrap();
+        wait_for_removal(&mut manager, &record.id);
+        assert!(manager.error.is_some());
+        assert!(manager.records.contains_key(&record.id));
+        assert!(job.exists());
+        assert_eq!(
+            fs::read_to_string(record.worktree.join("file")).unwrap(),
+            "keep edits"
+        );
+        fs::write(record.worktree.join("file"), "base").unwrap();
+        fs::write(record.worktree.join("untracked"), "keep untracked").unwrap();
+        assert!(remove_published(&root, &record.id, None).is_err());
+        assert!(record.worktree.join("untracked").exists());
+        fs::remove_file(record.worktree.join("untracked")).unwrap();
+        command(
+            &repo,
+            &["worktree", "lock", record.worktree.to_str().unwrap()],
+        )
+        .unwrap();
+        assert!(remove_published(&root, &record.id, None).is_err());
+        assert!(job.exists());
+        command(
+            &repo,
+            &["worktree", "unlock", record.worktree.to_str().unwrap()],
+        )
+        .unwrap();
+        // Cleanup can be retried if the worktree was already removed externally.
+        command(
+            &repo,
+            &["worktree", "remove", record.worktree.to_str().unwrap()],
+        )
+        .unwrap();
+        fs::create_dir(&record.worktree).unwrap();
+        fs::write(record.worktree.join("keep"), "unrelated directory").unwrap();
+        assert!(
+            remove_published(&root, &record.id, None)
+                .unwrap_err()
+                .contains("no longer a registered")
+        );
+        assert_eq!(
+            fs::read_to_string(record.worktree.join("keep")).unwrap(),
+            "unrelated directory"
+        );
+        fs::remove_file(record.worktree.join("keep")).unwrap();
+        fs::remove_dir(&record.worktree).unwrap();
+        manager
+            .remove(record.id.clone(), None, egui::Context::default())
+            .unwrap();
+        wait_for_removal(&mut manager, &record.id);
+        assert!(manager.error.is_none(), "{:?}", manager.error);
+        assert!(!job.exists());
+        assert!(!manager.records.contains_key(&record.id));
     }
     #[test]
     fn isolated_jobs_preserve_checkout_and_deduplicate_and_resume() {
