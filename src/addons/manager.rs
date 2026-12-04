@@ -21,7 +21,7 @@ pub(super) struct Manager {
     pub detail_visible: bool,
     installed: bool,
     query: String,
-    selected: Option<String>,
+    pub(super) selected: Option<String>,
     release: String,
     catalog: Option<Catalog>,
     receipts: BTreeMap<String, Receipt>,
@@ -38,6 +38,7 @@ pub(super) struct Manager {
     update_checked: Option<std::time::Instant>,
     update_pending: Option<mpsc::Receiver<Result<Catalog, String>>>,
     update_catalog: Option<Catalog>,
+    agent_install: bool,
 }
 impl Default for Manager {
     fn default() -> Self {
@@ -63,6 +64,7 @@ impl Default for Manager {
             update_checked: None,
             update_pending: None,
             update_catalog: None,
+            agent_install: false,
         }
     }
 }
@@ -133,7 +135,9 @@ impl Addons {
     }
 
     pub fn settings_saved(&mut self, result: Result<(), String>) {
-        if let Some(draft) = &mut self.manager.settings {
+        if self.manager.selected.as_deref() == Some("agents") {
+            self.manager.error = result.err();
+        } else if let Some(draft) = &mut self.manager.settings {
             draft.saved(result);
         }
     }
@@ -254,6 +258,8 @@ mod tests {
 
     fn package() -> Package {
         Package {
+            category: String::new(),
+            background_agents: false,
             id: "fixture".into(),
             name: "Fixture".into(),
             description: String::new(),
@@ -670,6 +676,14 @@ impl Addons {
                 });
             }
             Action::Enable(id, enabled) => {
+                if id == "agents"
+                    && !enabled
+                    && self.host_tasks.get("agents").copied().unwrap_or(0) > 0
+                {
+                    self.manager.error =
+                        Some("Wait for the current agent Git operation to finish".into());
+                    return;
+                }
                 enabled_settings.insert(id.clone(), enabled);
                 if let Some(addon) = self.entries.iter_mut().find(|a| a.manifest.id == id) {
                     addon.enabled = enabled;
@@ -686,6 +700,11 @@ impl Addons {
                 }
             }
             Action::Restart(id) => {
+                if id == "agents" && self.host_tasks.get("agents").copied().unwrap_or(0) > 0 {
+                    self.manager.error =
+                        Some("Wait for the current agent Git operation to finish".into());
+                    return;
+                }
                 if let Some(addon) = self.entries.iter_mut().find(|a| a.manifest.id == id) {
                     if let Some(process) = addon.process.take() {
                         self.retiring.insert(id.clone(), process.retire());
@@ -707,6 +726,9 @@ impl Addons {
         }
     }
     fn stop_managed(&mut self, id: &str) -> Result<(), String> {
+        if id == "agents" && self.host_tasks.get(id).copied().unwrap_or(0) > 0 {
+            return Err("Wait for the current agent Git operation to finish".into());
+        }
         if let Some(addon) = self.entries.iter_mut().find(|a| a.manifest.id == id) {
             if addon.working {
                 return Err("Wait for this addon's current operation to finish before changing its installation".into());
@@ -825,6 +847,7 @@ impl Addons {
                     self.manager.changing = None;
                     self.manager.pending = None;
                     let id = manifest.id.clone();
+                    let is_harness = manifest.category == "IA Harness";
                     if let Ok(root) = crate::app_paths::data_root() {
                         let storage = match self.addon_storage(&id) {
                             Ok(storage) => storage,
@@ -864,7 +887,12 @@ impl Addons {
                             .sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
                     }
                     self.manager.receipts.insert(id.clone(), receipt);
-                    self.manager.selected = Some(id);
+                    if self.manager.agent_install && is_harness {
+                        self.manager.selected = Some("agents".into());
+                        self.manager.agent_install = false;
+                    } else {
+                        self.manager.selected = Some(id);
+                    }
                     self.manager.detail_visible = true;
                     self.manager.installed = true;
                     self.manager.progress = "Addon installed".into();
@@ -1057,7 +1085,11 @@ impl Addons {
         if !self.manager.detail_visible {
             return false;
         }
-        let mut action = None;
+        let mut action = if self.manager.selected.as_deref() == Some("agents") {
+            self.agents_setup(ui)
+        } else {
+            None
+        };
         let mut back = false;
         let manager_busy = self.manager_busy();
         egui::ScrollArea::vertical()
@@ -1316,5 +1348,60 @@ impl Addons {
                 Err(e) => self.manager.error = Some(e.to_string()),
             }
         }
+    }
+}
+
+impl Addons {
+    fn agents_setup(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        let mut action = None;
+        let Some(agents) = self.entries.iter().find(|a| a.manifest.id == "agents") else {
+            return None;
+        };
+        let current = agents.seed["harness"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let mut selected = current.clone();
+        theme::card(ui, |ui| {
+            ui.strong("Agents · IA Harness");
+            if self.context.workspace.is_none() {
+                ui.label("Open a workspace to select its harness. Installation is shared across workspaces.");
+                return;
+            }
+            ui.label("Choose the harness for new background jobs in this workspace. Existing jobs keep their harness when retried.");
+            ui.add_enabled_ui(!self.manager_busy(), |ui| {
+                egui::ComboBox::from_id_salt("agents_harness")
+                    .selected_text(if selected.is_empty() { "Select an IA Harness" } else { &selected })
+                    .show_ui(ui, |ui| {
+                        for entry in self.entries.iter().filter(|a| a.manifest.category == "IA Harness") {
+                            let label = format!("{}{}", entry.manifest.name, if !entry.manifest.background_agents { " (update required for background jobs)" } else if !entry.enabled { " (disabled)" } else { "" });
+                            ui.add_enabled_ui(entry.manifest.background_agents, |ui| { ui.selectable_value(&mut selected, entry.manifest.id.clone(), label); });
+                        }
+                    });
+                if selected != current {
+                    self.manager.settings_update = Some(settings::SettingsUpdate { addon: "agents".into(), values: BTreeMap::from([("harness".into(), selected.clone())]) });
+                }
+                if let Some(entry) = self.entries.iter().find(|a| a.manifest.id == selected) {
+                    if !entry.enabled && ui.button(format!("Enable {}", entry.manifest.name)).clicked() { action = Some(Action::Enable(selected.clone(), true)); }
+                    if let Some(error) = &entry.error { ui.label(error); }
+                    ui.label("Authenticate and connect the harness in its own panel before dispatching jobs.");
+                } else if !current.is_empty() { ui.label("The selected harness is no longer installed. Reinstall it or choose another harness."); }
+                if !self.entries.iter().any(|a| a.manifest.category == "IA Harness" && a.manifest.background_agents) {
+                    ui.label("No compatible IA Harness is installed. Install one to run Agents.");
+                    if let Some(catalog) = &self.manager.catalog {
+                        for package in available(catalog).into_iter().filter(|p| p.category == "IA Harness" || p.category.is_empty() && matches!(p.id.as_str(), "codex" | "opencode")) {
+                            if ui.button(format!("Install {}", package.name)).clicked() {
+                                self.manager.agent_install = true;
+                                let release = package.source_release.clone().unwrap_or_else(|| catalog.release.clone());
+                                action = Some(Action::Install(package, release));
+                            }
+                        }
+                    }
+                    if ui.button("Refresh harness catalog").clicked() { self.manager.agent_install = true; action = Some(Action::Fetch); }
+                    if ui.button("Install local harness…").clicked() { self.manager.agent_install = true; action = Some(Action::Local); }
+                }
+            });
+        });
+        action
     }
 }

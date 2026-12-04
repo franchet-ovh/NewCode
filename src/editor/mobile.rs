@@ -19,7 +19,6 @@ pub(super) enum MobilePanel {
     Logs,
     Problems,
     Manager,
-    Agents,
     LeftAddon(String),
     RightAddon(String),
 }
@@ -53,7 +52,6 @@ impl EditorApp {
         match &panel {
             MobilePanel::Explorer => self.sidebar_mode = SidebarMode::Explorer,
             MobilePanel::Search => self.sidebar_mode = SidebarMode::Search,
-            MobilePanel::Agents => self.sidebar_mode = SidebarMode::Agents,
             MobilePanel::Git => self.sidebar_mode = SidebarMode::Git,
             MobilePanel::Manager => {
                 self.sidebar_mode = SidebarMode::AddonManager;
@@ -136,7 +134,6 @@ impl EditorApp {
             MobilePanel::Logs => "Logs",
             MobilePanel::Problems => "Problems",
             MobilePanel::Manager => "Addon Manager",
-            MobilePanel::Agents => "Agents",
             MobilePanel::LeftAddon(id) | MobilePanel::RightAddon(id) => addons
                 .iter()
                 .find(|(available, _, _)| available == id)
@@ -204,9 +201,7 @@ impl EditorApp {
             .show(root, |ui| {
                 ui.add_enabled_ui(!self.mobile.drawer_open, |ui| match panel {
                     MobilePanel::Editor => self.document_content(ui, opened_find, false),
-                    MobilePanel::Explorer | MobilePanel::Search | MobilePanel::Agents => {
-                        self.sidebar_content(ui)
-                    }
+                    MobilePanel::Explorer | MobilePanel::Search => self.sidebar_content(ui),
                     MobilePanel::Git => {
                         egui::Frame::new().inner_margin(8).show(ui, |ui| {
                             self.sidebar_content(ui);
@@ -325,7 +320,6 @@ impl EditorApp {
                             (MobilePanel::Explorer, "Explorer".to_owned()),
                             (MobilePanel::Search, "Search".to_owned()),
                             (MobilePanel::Git, "Source Control".to_owned()),
-                            (MobilePanel::Agents, "Agents".to_owned()),
                             (MobilePanel::Terminal, "Terminal".to_owned()),
                             (MobilePanel::Logs, "Logs".to_owned()),
                             (MobilePanel::Problems, "Problems".to_owned()),

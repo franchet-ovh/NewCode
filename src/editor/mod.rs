@@ -48,7 +48,6 @@ enum SidebarMode {
     Git,
     Addon,
     AddonManager,
-    Agents,
 }
 
 pub(crate) struct EditorApp {

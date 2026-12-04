@@ -303,16 +303,6 @@ impl EditorApp {
                         self.addons.open_manager();
                         self.addons.take_manager_request();
                     }
-                    if theme::nav_button(
-                        ui,
-                        Icon::Spark,
-                        self.sidebar_mode == SidebarMode::Agents,
-                        "Agents",
-                    )
-                    .clicked()
-                    {
-                        self.sidebar_mode = SidebarMode::Agents;
-                    }
                     if self
                         .addons
                         .activity(ui, self.sidebar_mode == SidebarMode::Addon)

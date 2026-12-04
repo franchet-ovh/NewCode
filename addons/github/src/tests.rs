@@ -7,17 +7,25 @@ use std::collections::VecDeque;
 struct Fake {
     replies: VecDeque<ServiceReply>,
     requests: Vec<Service>,
+    harness: Option<String>,
 }
 impl Fake {
     fn from(replies: Vec<ServiceReply>) -> Self {
         Self {
             replies: replies.into(),
             requests: vec![],
+            harness: None,
         }
     }
 }
 impl Host for Fake {
     fn service(&mut self, _: u64, service: Service) -> Result<ServiceReply, String> {
+        if matches!(service, Service::AgentHarness) {
+            self.requests.push(service);
+            return Ok(ServiceReply::success(
+                self.harness.as_deref().unwrap_or("codex"),
+            ));
+        }
         self.requests.push(service);
         Ok(self.replies.pop_front().expect("Unexpected service call"))
     }
@@ -594,7 +602,7 @@ fn ready_queue_plans_without_creating_a_branch_or_worktree() {
     assert!(request.branch.is_empty());
     assert_eq!(request.key, "owner/project#42:plan");
     assert!(request.skill.contains("planning-only"));
-    assert!(request.session.prompt.contains("Live Codex capabilities"));
+    assert!(request.session.prompt.contains("Live harness capabilities"));
     assert_eq!(request.metadata["phase"], "plan");
     let count = host.requests.len();
     app.automation_tick(&mut host).unwrap();
@@ -1184,4 +1192,42 @@ fn a_noop_repair_stops_before_pushing_and_retains_its_pr_link() {
             ..
         }
     )));
+}
+
+#[test]
+fn ready_queue_plans_with_the_configured_opencode_harness() {
+    let mut app = app();
+    assistant_ready(&mut app, "opencode");
+    app.branch = "my-work".into();
+    let previous = app.form_key();
+    let mut host = Fake::from(vec![
+        ok(json!([])),
+        ok(json!([])),
+        ok(json!([queued_issue()])),
+        ok(json!([])),
+        ok(json!({})),
+    ]);
+    host.harness = Some("opencode".into());
+    app.automation_tick(&mut host).unwrap();
+    assert_eq!(app.branch, "my-work");
+    assert_eq!(app.form_key(), previous);
+    assert!(
+        !host
+            .requests
+            .iter()
+            .any(|r| matches!(r, Service::Git { .. }))
+    );
+    let Service::StartAgent { request } = host.requests.last().unwrap() else {
+        panic!("No background agent")
+    };
+    assert_eq!(request.assistant, "opencode");
+    assert_eq!(request.session.selection.mode, "plan");
+    assert!(request.branch.is_empty());
+    assert_eq!(request.key, "owner/project#42:plan");
+    assert!(request.skill.contains("planning-only"));
+    assert!(request.session.prompt.contains("Live harness capabilities"));
+    assert_eq!(request.metadata["phase"], "plan");
+    let count = host.requests.len();
+    app.automation_tick(&mut host).unwrap();
+    assert_eq!(host.requests.len(), count);
 }

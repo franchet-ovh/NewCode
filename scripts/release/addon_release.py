@@ -140,6 +140,7 @@ def package_addons(binary_directory, destination, tag, target, root=Path("."), s
         if path.stat().st_size > 256 * 1024 * 1024:
             raise ValueError("Addon archive exceeds manager size limit")
         packages.append({"id": manifest["id"], "name": manifest["name"],
+                         "category": manifest["category"], "background_agents": manifest.get("background_agents", False),
                          "description": manifest.get("description", ""), "publisher": manifest.get("publisher", ""),
                          "version": manifest["version"], "protocol": manifest["protocol"], "target": target,
                          "editor_version_req": manifest.get("editor_version_req"),

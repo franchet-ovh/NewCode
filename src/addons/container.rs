@@ -133,6 +133,8 @@ pub(super) fn import(source: &Path) -> Result<Option<String>, String> {
     fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
     let _lease = packages::Lease::acquire(&directory, "package", false)?;
     let package = Package {
+        category: String::new(),
+        background_agents: false,
         id: manifest.id.clone(),
         name: manifest.name.clone(),
         description: manifest.description.clone(),

@@ -1,6 +1,6 @@
 ---
 name: solve-issue
-description: Analyze an issue read-only and recommend an implementation plan and Codex settings.
+description: Analyze an issue read-only and recommend an implementation plan and harness settings.
 ---
 
 Read AGENTS.md and relevant repository guidance. Inspect only the supplied issue's code. This is a planning-only session: do not modify files, create a worktree or branch, commit, push, publish, or change GitHub state. The host publishes the plan; implementation waits for ai:validated.

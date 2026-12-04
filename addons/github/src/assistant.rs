@@ -140,8 +140,13 @@ impl App {
             ),
         };
         if isolated {
-            if self.assistant != "codex" {
-                return Err("Isolated issue automation currently requires Codex".into());
+            let harness = host
+                .service(self.context.generation, Service::AgentHarness)?
+                .result()?;
+            if self.assistant != harness {
+                return Err(format!(
+                    "Select {harness}, the configured Agents harness, before starting an isolated job"
+                ));
             }
             let Detail::Item { value, pull: false } = &self.detail else {
                 return Err("Select an issue first".into());
@@ -240,7 +245,7 @@ impl App {
         }
         widgets.push(W::Checkbox {
             id: "isolated".into(),
-            label: "Run unattended in an isolated worktree (Codex)".into(),
+            label: "Run unattended in an isolated worktree (Agents)".into(),
             checked: false,
         });
         widgets.push(W::button("assistant_refresh", "Reload AI options"));

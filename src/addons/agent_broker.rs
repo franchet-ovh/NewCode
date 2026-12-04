@@ -1,0 +1,384 @@
+//! Routing only. Agent state, orchestration, and publication leases belong to the addon.
+mod removal;
+use super::*;
+use focus_addon_sdk::{AgentCall, AgentEnvironment, AgentGitContext, AgentHarness};
+pub(super) use removal::remove_published;
+use std::time::Instant;
+#[derive(Default)]
+pub(super) struct Broker {
+    next: u64,
+    pending: BTreeMap<u64, Pending>,
+    pub(super) published: String,
+    pub open: Option<PathBuf>,
+    pub fetch: Option<(u64, u64, Arc<std::sync::atomic::AtomicBool>)>,
+}
+struct Pending {
+    task: Task,
+    incarnation: u64,
+    started: Instant,
+}
+impl Addons {
+    pub fn take_open_workspace(&mut self) -> Option<PathBuf> {
+        self.agent_broker.open.take()
+    }
+    fn agent_environment(&self) -> Result<AgentEnvironment, String> {
+        Ok(AgentEnvironment {
+            root: crate::app_paths::agents().map_err(|e| e.to_string())?,
+            selected: self
+                .entries
+                .iter()
+                .find(|a| a.manifest.id == "agents")
+                .and_then(|a| a.seed["harness"].as_str())
+                .unwrap_or_default()
+                .into(),
+            harnesses: self
+                .entries
+                .iter()
+                .filter(|a| a.manifest.category == "IA Harness")
+                .map(|a| AgentHarness {
+                    manifest: a.manifest.clone(),
+                    executable: a.directory.join(&a.manifest.executable),
+                    enabled: a.enabled
+                        && a.error.is_none()
+                        && !self.installation_pending(&a.manifest.id),
+                    state: a.seed.clone(),
+                    capabilities: self
+                        .assistants
+                        .capabilities
+                        .get(&a.manifest.id)
+                        .filter(|(incarnation, generation, _)| {
+                            *incarnation == a.incarnation
+                                && *generation == self.context.generation
+                                && a.process.is_some()
+                        })
+                        .map(|(_, _, caps)| caps.clone()),
+                })
+                .collect(),
+            sources: self
+                .entries
+                .iter()
+                .filter(|a| a.enabled)
+                .map(|a| a.manifest.clone())
+                .collect(),
+        })
+    }
+    pub(super) fn agent_service(&mut self, task: Task, ctx: &egui::Context) {
+        let result = (|| -> Result<(), String> {
+            if !self.entries.iter().any(|a| {
+                a.manifest.id == task.addon
+                    && a.incarnation == task.process_generation
+                    && a.process.is_some()
+            }) {
+                return Err("Source addon is no longer available".into());
+            }
+            if !self
+                .entries
+                .iter()
+                .any(|a| a.manifest.id == "agents" && a.enabled && a.error.is_none())
+                || self.installation_pending("agents")
+            {
+                return Err("Install and enable Agents in Addons first".into());
+            }
+            if self
+                .entries
+                .iter()
+                .any(|a| a.manifest.id == "agents" && a.process.is_none())
+            {
+                let active = self.active.clone();
+                let detail = self.detail;
+                self.activate("agents".into(), ctx);
+                self.active = active;
+                self.detail = detail;
+            }
+            let environment = self.agent_environment()?;
+            let target = self
+                .entries
+                .iter()
+                .find(|a| a.manifest.id == "agents")
+                .unwrap();
+            let process = target
+                .process
+                .as_ref()
+                .ok_or("Agents could not start; restart it in Addons")?;
+            self.agent_broker.next += 1;
+            let id = self.agent_broker.next;
+            process.send(Message::request(
+                id,
+                "agents.call",
+                AgentCall {
+                    owner: task.addon.clone(),
+                    workspace: self.context.workspace.clone(),
+                    service: task.call.service.clone(),
+                    environment,
+                },
+            ))?;
+            self.agent_broker.pending.insert(
+                id,
+                Pending {
+                    task: Task {
+                        addon: task.addon.clone(),
+                        process_generation: task.process_generation,
+                        request: task.request,
+                        call: task.call.clone(),
+                    },
+                    incarnation: target.incarnation,
+                    started: Instant::now(),
+                },
+            );
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.respond(task, ServiceReply::error("agent", error));
+        }
+    }
+    pub(super) fn agent_event(
+        &mut self,
+        addon: &str,
+        incarnation: u64,
+        message: &Message,
+        ctx: &egui::Context,
+    ) -> bool {
+        if addon != "agents" {
+            return false;
+        }
+        let Some(id) = message.id else { return false };
+        if !self
+            .agent_broker
+            .pending
+            .get(&id)
+            .is_some_and(|p| p.incarnation == incarnation)
+        {
+            return false;
+        }
+        let pending = self.agent_broker.pending.remove(&id).unwrap();
+        if pending.task.call.generation != self.context.generation {
+            self.respond(
+                pending.task,
+                ServiceReply::error("context", "Workspace changed"),
+            );
+            return true;
+        }
+        let reply: ServiceReply = message
+            .result
+            .clone()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_else(|| ServiceReply::error("agent", "Invalid Agents response"));
+        if let Service::AgentGit { operation, .. } = &pending.task.call.service {
+            if reply.ok {
+                match serde_json::from_str::<AgentGitContext>(&reply.output) {
+                    Ok(scope) => {
+                        let manifest = self
+                            .entries
+                            .iter()
+                            .find(|a| a.manifest.id == pending.task.addon)
+                            .map(|a| a.manifest.clone());
+                        if let Some(manifest) = manifest {
+                            *self.host_tasks.entry("agents".into()).or_default() += 1;
+                            *self
+                                .host_tasks
+                                .entry(pending.task.addon.clone())
+                                .or_default() += 1;
+                            let tx = self.tx.clone();
+                            let ctx = ctx.clone();
+                            let operation = operation.clone();
+                            let generation = self.generation.clone();
+                            std::thread::spawn(move || {
+                                let reply = if generation.load(Ordering::SeqCst)
+                                    != pending.task.call.generation
+                                {
+                                    ServiceReply::error("context", "Workspace changed")
+                                } else {
+                                    services::git::execute_for_branch(
+                                        &manifest,
+                                        &scope.workspace,
+                                        None,
+                                        operation,
+                                        Some(&scope.branch),
+                                        scope.fingerprint.as_deref(),
+                                    )
+                                };
+                                let _ = tx.send(Completion {
+                                    task: pending.task,
+                                    reply,
+                                    changed: false,
+                                });
+                                ctx.request_repaint();
+                            });
+                            return true;
+                        }
+                    }
+                    Err(_) => {
+                        self.respond(
+                            pending.task,
+                            ServiceReply::error("agent", "Invalid publication scope"),
+                        );
+                        return true;
+                    }
+                }
+            }
+        }
+        self.respond(pending.task, reply);
+        true
+    }
+    pub(super) fn poll_agents(&mut self) {
+        if let Some((incarnation, _, cancel)) = &self.agent_broker.fetch {
+            if !self.entries.iter().any(|a| {
+                a.manifest.id == "agents" && a.incarnation == *incarnation && a.process.is_some()
+            }) {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        }
+        let failed: Vec<_> = self
+            .agent_broker
+            .pending
+            .iter()
+            .filter(|(_, p)| {
+                p.started.elapsed() > Duration::from_secs(30)
+                    || !self.entries.iter().any(|a| {
+                        a.manifest.id == "agents"
+                            && a.enabled
+                            && a.incarnation == p.incarnation
+                            && a.process.is_some()
+                    })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in failed {
+            let p = self.agent_broker.pending.remove(&id).unwrap();
+            self.respond(
+                p.task,
+                ServiceReply::error(
+                    "agent",
+                    "Agents stopped or timed out; inspect retained jobs before retrying",
+                ),
+            );
+        }
+        if let Ok(environment) = self.agent_environment() {
+            let published = serde_json::to_string(&environment).unwrap_or_default();
+            if published != self.agent_broker.published {
+                if let Some(process) = self
+                    .entries
+                    .iter()
+                    .find(|a| a.manifest.id == "agents" && a.enabled)
+                    .and_then(|a| a.process.as_ref())
+                {
+                    if process
+                        .send(Message::notification("agents.environment", &environment))
+                        .is_ok()
+                    {
+                        self.agent_broker.published = published;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn addon(id: &str, category: &str, enabled: bool) -> Addon {
+        Addon {
+            manifest: Manifest {
+                id: id.into(),
+                name: id.into(),
+                category: category.into(),
+                background_agents: true,
+                executable: "worker".into(),
+                ..Default::default()
+            },
+            directory: "/installed".into(),
+            storage: "/storage".into(),
+            enabled,
+            process: None,
+            error: None,
+            view: Default::default(),
+            values: Default::default(),
+            icon: None,
+            working: false,
+            incarnation: 2,
+            surface: Default::default(),
+            seed: Default::default(),
+            status: String::new(),
+        }
+    }
+    #[test]
+    fn only_explicit_background_preparation_survives_workspace_generations() {
+        let mut task = Task {
+            addon: "agents".into(),
+            process_generation: 1,
+            request: 1,
+            call: ServiceCall {
+                generation: 1,
+                service: Service::AgentFetch {
+                    owner: "github".into(),
+                    workspace: "/original/workspace".into(),
+                    remote: "origin".into(),
+                    branch: "job".into(),
+                },
+            },
+        };
+        assert!(task.background());
+        task.addon = "github".into();
+        assert!(!task.background());
+        task.addon = "agents".into();
+        task.call.service = Service::OpenWorkspace {
+            path: "/new".into(),
+        };
+        assert!(!task.background());
+    }
+    #[test]
+    fn discovery_uses_category_and_preserves_disabled_harnesses_and_selection() {
+        let mut host = Addons::default();
+        let mut agents = addon("agents", "IA Tools", true);
+        agents.seed = serde_json::json!({"harness":"custom-harness"});
+        host.entries = vec![
+            agents,
+            addon("custom-harness", "IA Harness", false),
+            addon("other", "Other", true),
+        ];
+        let env = host.agent_environment().unwrap();
+        assert_eq!(env.selected, "custom-harness");
+        assert_eq!(env.harnesses.len(), 1);
+        assert!(!env.harnesses[0].enabled);
+        assert_eq!(
+            env.harnesses[0].executable,
+            PathBuf::from("/installed/worker")
+        );
+        assert!(!env.sources.iter().any(|m| m.id == "custom-harness"));
+    }
+    #[test]
+    fn replies_from_old_processes_are_ignored_and_stale_workspaces_cannot_publish() {
+        let mut host = Addons::default();
+        host.context.generation = 8;
+        let task = Task {
+            addon: "github".into(),
+            process_generation: 1,
+            request: 42,
+            call: ServiceCall {
+                generation: 7,
+                service: Service::AgentGit {
+                    id: "job".into(),
+                    operation: focus_addon_sdk::GitOperation::Commit {
+                        message: "publish".into(),
+                    },
+                },
+            },
+        };
+        host.agent_broker.pending.insert(
+            1,
+            Pending {
+                task,
+                incarnation: 2,
+                started: Instant::now(),
+            },
+        );
+        let reply = Message::response(1, ServiceReply::success("invalid publication scope"));
+        let ctx = egui::Context::default();
+        assert!(!host.agent_event("agents", 1, &reply, &ctx));
+        assert_eq!(host.agent_broker.pending.len(), 1);
+        assert!(host.agent_event("agents", 2, &reply, &ctx));
+        assert!(host.agent_broker.pending.is_empty());
+        assert!(host.host_tasks.is_empty());
+    }
+}

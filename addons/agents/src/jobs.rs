@@ -1,10 +1,10 @@
-//! Editor-owned background jobs. Providers implement the worker protocol in their addon.
-use super::{Addons, Task, packages::Lease, services};
-use eframe::egui;
+//! Addon-owned background jobs. Providers implement the worker protocol in their addon.
+use egui;
 use focus_addon_sdk::{
     AgentRecord, AgentRequest, AgentWorkerEvent, AgentWorkerInput, GitOperation, Manifest, Service,
-    ServiceReply,
 };
+use focus_addon_support::agent::{self as services, Lease, Worker, worktree_fingerprint};
+use focus_addon_support::host::Host;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -21,74 +21,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Hash the files Git would publish, without following symlinks or staging changes.
-pub(in crate::addons) fn worktree_fingerprint(workspace: &Path) -> Result<String, String> {
-    use std::{
-        io::Read,
-        os::unix::{ffi::OsStrExt, fs::PermissionsExt},
-    };
-    let output = Command::new("git")
-        .current_dir(workspace)
-        .args([
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err("Cannot inspect files before publication".into());
-    }
-    let mut names: Vec<_> = output
-        .stdout
-        .split(|b| *b == 0)
-        .filter(|n| !n.is_empty())
-        .collect();
-    names.sort();
-    names.dedup();
-    let mut hash = Sha256::new();
-    for name in names {
-        hash.update((name.len() as u64).to_le_bytes());
-        hash.update(name);
-        let path = workspace.join(std::ffi::OsStr::from_bytes(name));
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) => {
-                hash.update(metadata.permissions().mode().to_le_bytes());
-                if metadata.file_type().is_symlink() {
-                    hash.update(b"link");
-                    hash.update(
-                        fs::read_link(path)
-                            .map_err(|e| e.to_string())?
-                            .as_os_str()
-                            .as_bytes(),
-                    );
-                } else if metadata.is_file() {
-                    hash.update(b"file");
-                    hash.update(metadata.len().to_le_bytes());
-                    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
-                    let mut buffer = [0; 65536];
-                    loop {
-                        let count = file.read(&mut buffer).map_err(|e| e.to_string())?;
-                        if count == 0 {
-                            break;
-                        }
-                        hash.update(&buffer[..count]);
-                    }
-                } else {
-                    return Err(
-                        "Agent worktree contains an unsupported directory/submodule entry".into(),
-                    );
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => hash.update(b"deleted"),
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
-}
-
 fn active(status: &str) -> bool {
     matches!(status, "preparing" | "running")
 }
@@ -104,7 +36,7 @@ fn command(directory: &Path, args: &[&str]) -> Result<String, String> {
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().into())
 }
-fn save(root: &Path, record: &AgentRecord) -> Result<(), String> {
+pub fn save(root: &Path, record: &AgentRecord) -> Result<(), String> {
     let directory = root.join("jobs").join(&record.id);
     fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
     let mut temporary = tempfile::NamedTempFile::new_in(&directory).map_err(|e| e.to_string())?;
@@ -116,102 +48,35 @@ fn save(root: &Path, record: &AgentRecord) -> Result<(), String> {
     Ok(())
 }
 
-fn remove_published(root: &Path, id: &str, workspace: Option<&Path>) -> Result<(), String> {
-    let _lease = Lease::acquire(root, id, false)?;
-    let directory = root.join("jobs").join(id);
-    let record: AgentRecord =
-        serde_json::from_slice(&fs::read(directory.join("job.json")).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-    if record.id != id || record.status != "published" {
-        return Err("Only published jobs can be removed".into());
-    }
-    if id.len() != 64
-        || !id.bytes().all(|b| b.is_ascii_hexdigit())
-        || record.worktree != root.join("worktrees").join(id)
-        || record
-            .worktree
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink())
-        || root
-            .join("worktrees")
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return Err("Invalid agent worktree path".into());
-    }
-    // Git and the editor registry use canonical paths (notably /private/var on macOS).
-    // Resolve the root rather than the worktree so retries also work after removal.
-    let worktree = root
-        .canonicalize()
-        .map_err(|e| e.to_string())?
-        .join("worktrees")
-        .join(id);
-    if workspace.is_some_and(|path| path.starts_with(&worktree))
-        || crate::browser::registry::records()
-            .map_err(|e| e.to_string())?
-            .iter()
-            .any(|editor| {
-                editor
-                    .workspace
-                    .as_ref()
-                    .is_some_and(|path| path.starts_with(&worktree))
-            })
-    {
-        return Err("Close editors using this worktree before removing the job; save any unsaved changes first".into());
-    }
-    let _repository = crate::repository_jobs::acquire(&record.workspace)?;
-    let _worktree = if worktree.exists() {
-        Some(crate::repository_jobs::acquire(&worktree)?)
-    } else {
-        None
-    };
-    let git = |args: &[&str]| -> Result<String, String> {
-        let mut command = Command::new("git");
-        command.current_dir(&record.workspace).args(args);
-        services::run_cancelled(command, None, None, None).result()
-    };
-    let path = worktree.to_str().ok_or("Unsupported worktree path")?;
-    let registered = git(&["worktree", "list", "--porcelain", "-z"])?
-        .split('\0')
-        .any(|field| field.strip_prefix("worktree ") == Some(path));
-    if registered {
-        // Never force removal: Git protects local changes and locked worktrees.
-        git(&["worktree", "remove", "--", path])?;
-    } else if worktree.exists() {
-        return Err("The job path is no longer a registered Git worktree; inspect it before removing this job".into());
-    }
-    crate::workspaces::forget(&worktree).map_err(|e| e.to_string())?;
-    fs::remove_dir_all(directory).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
 struct Running {
     cancel: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 #[derive(Default)]
-pub(super) struct Manager {
-    root: Option<PathBuf>,
+pub(crate) struct Manager {
+    pub root: Option<PathBuf>,
+    pub host: Option<Host>,
+    pub environment: focus_addon_sdk::AgentEnvironment,
     pub records: BTreeMap<String, AgentRecord>,
     running: BTreeMap<String, Running>,
     events: Option<mpsc::Receiver<AgentRecord>>,
     sender: Option<mpsc::Sender<AgentRecord>>,
-    error: Option<String>,
     publishing: BTreeMap<String, Lease>,
     refreshed: Option<Instant>,
-    notes: BTreeMap<String, String>,
-    show_finished: bool,
-    pending_remove: Option<String>,
-    removing: BTreeMap<String, mpsc::Receiver<Result<(), String>>>,
+    pub error: Option<String>,
+    removing: BTreeMap<String, mpsc::Receiver<focus_addon_sdk::ServiceReply>>,
 }
 impl Manager {
-    fn load(&mut self) -> Result<PathBuf, String> {
+    pub fn owns(&self, id: &str) -> bool {
+        self.running.contains_key(id)
+    }
+    pub fn load(&mut self) -> Result<PathBuf, String> {
         if let Some(root) = &self.root {
             return Ok(root.clone());
         }
-        self.load_from(crate::app_paths::agents().map_err(|e| e.to_string())?)
+        Err("Agents storage is not configured by the host".into())
     }
-    fn load_from(&mut self, root: PathBuf) -> Result<PathBuf, String> {
+    pub fn load_from(&mut self, root: PathBuf) -> Result<PathBuf, String> {
         fs::create_dir_all(root.join("jobs")).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
@@ -264,14 +129,13 @@ impl Manager {
         }
         self.removing
             .retain(|id, receiver| match receiver.try_recv() {
-                Ok(Ok(())) => {
+                Ok(reply) if reply.ok => {
                     self.records.remove(id);
-                    self.notes.remove(id);
                     self.error = None;
                     false
                 }
-                Ok(Err(error)) => {
-                    self.error = Some(services::scrub(&error, None));
+                Ok(reply) => {
+                    self.error = Some(services::scrub(&reply.output, None));
                     false
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -324,7 +188,7 @@ impl Manager {
             }
         });
     }
-    fn start(
+    pub fn start(
         &mut self,
         owner: String,
         workspace: PathBuf,
@@ -412,6 +276,14 @@ impl Manager {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
         let sender = self.sender.as_ref().unwrap().clone();
+        let host = self.host.clone();
+        let settings = self
+            .environment
+            .harnesses
+            .iter()
+            .find(|h| h.manifest.id == job.request.assistant)
+            .map(|h| h.state.clone())
+            .unwrap_or_default();
         let thread = thread::spawn(move || {
             let _lease = lease;
             let _queue_lease = queue_lease;
@@ -420,7 +292,16 @@ impl Manager {
                 let _ = sender.send(record.clone());
                 ctx.request_repaint();
             };
-            let result = run(&root, &mut job, &manifest, &executable, &cancelled, &update);
+            let result = run(
+                &root,
+                &mut job,
+                &manifest,
+                &executable,
+                &cancelled,
+                &update,
+                host.as_ref(),
+                settings,
+            );
             if let Err(error) = result {
                 job.status = if cancelled.load(Ordering::SeqCst) {
                     "cancelled"
@@ -446,26 +327,19 @@ impl Manager {
             running.cancel.store(true, Ordering::SeqCst);
         }
     }
-    fn remove(
-        &mut self,
-        id: String,
-        workspace: Option<PathBuf>,
-        ctx: egui::Context,
-    ) -> Result<(), String> {
+    pub fn is_removing(&self, id: &str) -> bool {
+        self.removing.contains_key(id)
+    }
+    pub fn remove(&mut self, id: String) -> Result<(), String> {
         if self.removing.contains_key(&id)
             || self.running.contains_key(&id)
             || self.publishing.contains_key(&id)
         {
             return Err("Another operation is using this job".into());
         }
-        let root = self.load()?;
-        let (sender, receiver) = mpsc::channel();
-        self.removing.insert(id.clone(), receiver);
-        thread::spawn(move || {
-            let result = remove_published(&root, &id, workspace.as_deref());
-            let _ = sender.send(result);
-            ctx.request_repaint();
-        });
+        let host = self.host.as_ref().ok_or("Host service is unavailable")?;
+        let receiver = host.request(Service::RemoveAgentJob { id: id.clone() });
+        self.removing.insert(id, receiver);
         Ok(())
     }
     pub fn update(
@@ -567,30 +441,6 @@ impl Drop for Manager {
     }
 }
 
-/// Always reap the worker and any children inheriting its process group, including on early errors.
-struct Worker(std::process::Child);
-impl std::ops::Deref for Worker {
-    type Target = std::process::Child;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-impl std::ops::DerefMut for Worker {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-impl Drop for Worker {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(-(self.0.id() as i32), libc::SIGKILL);
-        }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 fn scrub_result(mut result: focus_addon_sdk::AgentResult) -> focus_addon_sdk::AgentResult {
     result.summary = services::scrub(&result.summary, None);
     result.title = services::scrub(&result.title, None);
@@ -610,6 +460,8 @@ fn run(
     executable: &Path,
     cancel: &AtomicBool,
     update: &impl Fn(&AgentRecord),
+    host: Option<&Host>,
+    settings: serde_json::Value,
 ) -> Result<(), String> {
     if cancel.load(Ordering::SeqCst) {
         return Err("Cancelled".into());
@@ -626,7 +478,8 @@ fn run(
     if !planning {
         git(&record.workspace, &["check-ref-format", "--branch", branch])?;
         if let Some(base) = record.request.metadata["base"].as_str() {
-            services::git::fetch_agent(
+            fetch(
+                host,
                 manifest,
                 &record.workspace,
                 &record.request.remote,
@@ -634,7 +487,8 @@ fn run(
                 cancel,
             )?;
         }
-        services::git::fetch_agent(
+        fetch(
+            host,
             manifest,
             &record.workspace,
             &record.request.remote,
@@ -643,7 +497,7 @@ fn run(
         )?;
         if !record.worktree.exists() {
             fs::create_dir_all(record.worktree.parent().unwrap()).map_err(|e| e.to_string())?;
-            let _repository = crate::repository_jobs::acquire(&record.workspace)?;
+            let _repository = Lease::acquire(root, "repository", false)?;
             let reference = format!("{}/{}", record.request.remote, branch);
             let path = record
                 .worktree
@@ -668,7 +522,7 @@ fn run(
         if record.request.metadata["repair"].as_bool() == Some(true)
             && record.request.metadata["repair_prepared"].as_bool() != Some(true)
         {
-            let _repository = crate::repository_jobs::acquire(&record.worktree)?;
+            let _repository = Lease::acquire(root, "repository", false)?;
             let expected = record.request.metadata["expected_head"]
                 .as_str()
                 .ok_or("Missing repair head")?;
@@ -733,6 +587,7 @@ fn run(
         }
     }
     let input = AgentWorkerInput {
+        settings,
         resume: record.session_id.clone(),
         directory: directory.clone(),
         writable_roots: roots,
@@ -746,23 +601,7 @@ fn run(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setpgid(0, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-    let mut child = Worker(
-        command
-            .spawn()
-            .map_err(|e| format!("Cannot start assistant worker: {e}"))?,
-    );
+    let mut child = Worker::spawn(command)?;
     let mut stdin = child.stdin.take().ok_or("Worker input unavailable")?;
     serde_json::to_writer(&mut stdin, &input).map_err(|e| e.to_string())?;
     stdin.write_all(b"\n").map_err(|e| e.to_string())?;
@@ -799,7 +638,7 @@ fn run(
                 record.session_id = Some(session);
             }
             if let Some(result) = event.result {
-                record.result = Some(scrub_result(result));
+                record.result = Some(scrub_result(services::validate(result)?));
             }
             update(record);
         }
@@ -828,7 +667,7 @@ fn run(
                     record.session_id = Some(session);
                 }
                 if let Some(result) = event.result {
-                    record.result = Some(scrub_result(result));
+                    record.result = Some(scrub_result(services::validate(result)?));
                 }
             }
             if !status.success() {
@@ -856,247 +695,6 @@ fn run(
             return Ok(());
         }
         thread::sleep(Duration::from_millis(100));
-    }
-}
-
-impl Addons {
-    pub(super) fn agent_service(&mut self, task: Task, ctx: &egui::Context) {
-        let result = (|| -> Result<String, String> {
-            let source = self
-                .entries
-                .iter()
-                .find(|a| a.manifest.id == task.addon && a.incarnation == task.process_generation)
-                .ok_or("Addon is no longer available")?;
-            match task.call.service.clone() {
-                Service::Agents => {
-                    self.agents.load()?;
-                    self.agents.poll();
-                    serde_json::to_string(&self.agents.records.values().collect::<Vec<_>>())
-                        .map_err(|e| e.to_string())
-                }
-                Service::StartAgent { request } => {
-                    let provider = self
-                        .entries
-                        .iter()
-                        .find(|a| {
-                            a.manifest.id == request.assistant
-                                && a.enabled
-                                && a.manifest.background_agents
-                        })
-                        .ok_or(
-                            "Enable an assistant addon with background worker support (Codex)",
-                        )?;
-                    let executable = provider.directory.join(&provider.manifest.executable);
-                    let workspace = self
-                        .context
-                        .workspace
-                        .clone()
-                        .ok_or("Open a workspace first")?;
-                    serde_json::to_string(&self.agents.start(
-                        task.addon.clone(),
-                        workspace,
-                        source.manifest.clone(),
-                        executable,
-                        request,
-                        ctx.clone(),
-                    )?)
-                    .map_err(|e| e.to_string())
-                }
-                Service::AgentUpdate {
-                    id,
-                    status,
-                    message,
-                    pr_url,
-                } => {
-                    self.agents
-                        .update(&task.addon, &id, status, message, pr_url)?;
-                    Ok("Updated".into())
-                }
-                _ => Err("Unsupported agent service".into()),
-            }
-        })();
-        self.respond(
-            task,
-            result
-                .map(ServiceReply::success)
-                .unwrap_or_else(|e| ServiceReply::error("agent", e)),
-        );
-    }
-    /// All jobs launched by this editor plus retained jobs, across workspace changes.
-    pub fn agents_ui(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
-        if let Err(error) = self.agents.load() {
-            self.agents.error = Some(error);
-        }
-        self.agents.poll();
-        ui.heading("Agents");
-        if let Some(error) = &self.agents.error {
-            ui.label(error);
-        }
-        ui.label("Host worktree agents · one at a time");
-        ui.checkbox(&mut self.agents.show_finished, "Show finished jobs");
-        let mut open = None;
-        let mut cancel = None;
-        let mut retry = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let mut records:Vec<_>=self.agents.records.values().filter(|r| self.agents.show_finished || !matches!(r.status.as_str(), "published" | "merged")).collect();
-            records.sort_by_key(|r| !active(&r.status));
-            for record in records {
-                ui.separator();
-                ui.strong(record.request.metadata["title"].as_str().unwrap_or(&record.request.key));
-                ui.label(format!("{} · {}", record.request.assistant, record.status));
-                ui.label(&record.message);
-                ui.label(format!("Branch: {}", record.request.branch));
-                if record.request.session.selection.mode == "plan" { ui.label("Planning · no worktree"); } else { ui.label("Worktree:"); ui.monospace(record.worktree.display().to_string()); }
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Copy path").clicked() { ui.ctx().copy_text(record.worktree.display().to_string()); }
-                    if ui.add_enabled(!self.agents.removing.contains_key(&record.id) && record.worktree.is_dir(), egui::Button::new("Open worktree")).clicked() { open = Some(record.worktree.clone()); }
-                    if active(&record.status) && self.agents.running.contains_key(&record.id) && ui.button("Stop").clicked() { cancel = Some(record.id.clone()); }
-                    if record.status == "published" {
-                        if self.agents.removing.contains_key(&record.id) {
-                            ui.spinner(); ui.label("Removing job…");
-                        } else if ui.button("Remove job").clicked() {
-                            self.agents.pending_remove = Some(record.id.clone());
-                        }
-                    }
-                });
-                if active(&record.status) && !self.agents.running.contains_key(&record.id) { ui.label("Running in another editor instance"); }
-                if matches!(record.status.as_str(), "blocked" | "needs_input" | "interrupted" | "cancelled") {
-                    if record.result.as_ref().is_none_or(|r| r.status != "ready") {
-                        ui.label("Additional instructions for retry (optional)");
-                        ui.text_edit_multiline(self.agents.notes.entry(record.id.clone()).or_default());
-                    }
-                    if ui.button("Retry / resume").clicked() { retry = Some(record.clone()); }
-                    if record.result.as_ref().is_some_and(|r|r.status=="ready") && ui.button("Re-run coding and checks").clicked() {
-                        let mut record=record.clone();record.result=None;record.request.session.prompt.push_str("\n\nRevalidate the current worktree and rerun relevant checks before returning ready.");retry=Some(record);
-                    }
-                }
-                if let Some(session) = &record.session_id { ui.label(format!("Session: {session}")); }
-                if let Some(url) = &record.pr_url { ui.hyperlink_to("Open pull request", url); }
-                if let Some(result) = &record.result { ui.collapsing("Result and validation", |ui| { ui.label(&result.summary); for test in &result.tests { ui.label(test); } }); }
-            }
-            ui.separator(); ui.strong("Foreground assistants");
-            for addon in &self.entries {
-                if let Some((_, _, caps)) = self.assistants.capabilities.get(&addon.manifest.id) {
-                    ui.label(format!("{} · {}", addon.manifest.name, caps.status));
-                }
-            }
-            if self.agents.records.is_empty() { ui.label("Label an issue ai:ready in an enabled GitHub queue, or start an isolated issue agent from its details."); }
-        });
-        if let Some(id) = cancel {
-            self.agents.cancel(&id);
-        }
-        if let Some(id) = self.agents.pending_remove.clone() {
-            let mut confirm = false;
-            let mut dismiss = false;
-            egui::Modal::new(egui::Id::new("remove_agent_job")).show(ui.ctx(), |ui| {
-                ui.heading("Remove published job?");
-                if let Some(record) = self.agents.records.get(&id) {
-                    ui.label(record.request.metadata["title"].as_str().unwrap_or(&record.request.key));
-                    ui.monospace(record.worktree.display().to_string());
-                }
-                ui.label("Remove the local job history, worktree, and saved workspace entry. The pull request and branch are kept. Close editors using the worktree first; local changes must be saved elsewhere or committed before removal.");
-                ui.horizontal(|ui| {
-                    confirm = ui.button("Remove job and worktree").clicked();
-                    dismiss = ui.button("Cancel").clicked();
-                });
-            });
-            if confirm || dismiss {
-                self.agents.pending_remove = None;
-            }
-            if confirm {
-                if let Err(error) =
-                    self.agents
-                        .remove(id, self.context.workspace.clone(), ui.ctx().clone())
-                {
-                    self.agents.error = Some(error);
-                }
-                ui.ctx().request_repaint();
-            }
-        }
-        if let Some(record) = retry {
-            let result = (|| -> Result<(), String> {
-                if record.result.as_ref().is_some_and(|r| r.status == "ready") {
-                    let root = self.agents.load()?;
-                    let lease = Lease::acquire(&root, &record.id, false)?;
-                    let mut record: AgentRecord = serde_json::from_slice(
-                        &fs::read(root.join("jobs").join(&record.id).join("job.json"))
-                            .map_err(|e| e.to_string())?,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    if matches!(
-                        record.status.as_str(),
-                        "published"
-                            | "publishing"
-                            | "running"
-                            | "preparing"
-                            | "planned"
-                            | "merged"
-                            | "merging"
-                    ) {
-                        return Err("This job was claimed or published by another editor".into());
-                    }
-                    if record.message.starts_with("Merge monitoring stopped:") {
-                        record.status = "published".into();
-                        record.request.metadata["repair_attempts"] = serde_json::json!(0);
-                        record.message = "Merge monitoring retry requested".into();
-                    } else {
-                        record.status = "completed".into();
-                        record.message =
-                            "Publication retry requested; waiting for GitHub addon".into();
-                    }
-                    save(&root, &record)?;
-                    self.agents.records.insert(record.id.clone(), record);
-                    drop(lease);
-                } else {
-                    let source = self
-                        .entries
-                        .iter()
-                        .find(|a| a.manifest.id == record.owner)
-                        .ok_or("Enable the job's source addon first")?;
-                    let provider = self
-                        .entries
-                        .iter()
-                        .find(|a| {
-                            a.manifest.id == record.request.assistant
-                                && a.enabled
-                                && a.manifest.background_agents
-                        })
-                        .ok_or("Enable the assistant worker first")?;
-                    let mut request = record.request;
-                    if let Some(note) = self
-                        .agents
-                        .notes
-                        .get(&record.id)
-                        .filter(|n| !n.trim().is_empty())
-                    {
-                        request.session.prompt.push_str(&format!(
-                            "\n\nUser instructions for this retry:\n{}",
-                            note.trim()
-                        ));
-                        if let Some(prompt) = request.metadata["implementation_prompt"].as_str() {
-                            request.metadata["implementation_prompt"] = serde_json::json!(format!(
-                                "{prompt}\n\nUser instructions for this retry:\n{}",
-                                note.trim()
-                            ));
-                        }
-                    }
-                    request.retry = true;
-                    self.agents.start(
-                        record.owner,
-                        record.workspace,
-                        source.manifest.clone(),
-                        provider.directory.join(&provider.manifest.executable),
-                        request,
-                        ui.ctx().clone(),
-                    )?;
-                }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                self.agents.error = Some(error);
-            }
-        }
-        open
     }
 }
 
@@ -1171,274 +769,71 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
     }
-    fn isolated_removal_test(name: &str) -> bool {
-        if std::env::var_os("FOCUS_REMOVAL_TEST").is_some() {
-            return false;
-        }
-        let root = tempfile::tempdir().unwrap();
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("addons::agents::tests::{name}"),
-                "--nocapture",
-            ])
-            .env("FOCUS_REMOVAL_TEST", "1")
-            .env("FOCUS_TEST_DATA_HOME", root.path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        true
-    }
-    fn publish_fixture(manager: &mut Manager, id: &str) -> AgentRecord {
-        let record = wait(manager, id);
-        assert_eq!(record.status, "completed", "{}", record.message);
-        let until = Instant::now() + Duration::from_secs(5);
-        while manager.running.contains_key(id) {
-            assert!(Instant::now() < until);
-            manager.poll();
-            thread::sleep(Duration::from_millis(10));
-        }
-        manager
-            .update(
-                "github",
-                id,
-                "published".into(),
-                "Published".into(),
-                Some("https://example.test/pr/1".into()),
-            )
-            .unwrap();
-        manager.records[id].clone()
-    }
-    fn wait_for_removal(manager: &mut Manager, id: &str) {
-        let until = Instant::now() + Duration::from_secs(10);
-        while manager.removing.contains_key(id) {
-            assert!(Instant::now() < until, "Removal did not finish");
-            manager.poll();
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
     #[test]
-    fn published_job_removal_cleans_worktree_and_saved_workspace() {
-        if isolated_removal_test("published_job_removal_cleans_worktree_and_saved_workspace") {
-            return;
-        }
-        let (_temp, repo, worker, mut manager, manifest, request) = fixture();
-        let record = manager
-            .start(
-                "github".into(),
-                repo.clone(),
-                manifest,
-                worker,
-                request,
-                egui::Context::default(),
-            )
-            .unwrap();
-        let record = publish_fixture(&mut manager, &record.id);
+    fn removal_replies_preserve_failed_jobs_and_clear_successful_jobs() {
+        let (_temp, repo, _worker, mut manager, _manifest, request) = fixture();
         let root = manager.root.clone().unwrap();
-        let other_workspace = crate::workspaces::remember(&repo).unwrap();
-        let workspace = crate::workspaces::remember(&record.worktree).unwrap();
-        let storage = crate::app_paths::workspace_dir(&record.worktree).unwrap();
-        let settings = crate::settings::Settings {
-            workspace: Some(workspace.path.clone()),
-            addon_state: [("github".into(), serde_json::json!({"keep": true}))].into(),
-            ..Default::default()
+        let id = "a".repeat(64);
+        let record = AgentRecord {
+            id: id.clone(),
+            owner: "github".into(),
+            workspace: repo,
+            worktree: root.join("worktrees").join(&id),
+            request,
+            status: "published".into(),
+            message: "Published".into(),
+            session_id: None,
+            result: None,
+            pr_url: None,
+            tree_fingerprint: None,
         };
-        crate::settings::write_workspace(&storage.join("settings.toml"), &settings).unwrap();
-        let saved_settings = fs::read(storage.join("settings.toml")).unwrap();
-        // Legacy entries must not be reimported from settings after removal.
-        fs::remove_file(storage.join("workspace.json")).unwrap();
-        assert!(crate::workspaces::list().unwrap().contains(&workspace));
-        fs::write(repo.join("file"), "keep foreground changes").unwrap();
-        let mut other_editor = Manager::default();
-        other_editor.load_from(root.clone()).unwrap();
-        manager
-            .notes
-            .insert(record.id.clone(), "old instructions".into());
-        manager
-            .remove(
-                record.id.clone(),
-                Some(repo.clone()),
-                egui::Context::default(),
-            )
+        save(&root, &record).unwrap();
+        manager.records.insert(id.clone(), record);
+        let (sender, receiver) = mpsc::channel();
+        manager.removing.insert(id.clone(), receiver);
+        sender
+            .send(focus_addon_sdk::ServiceReply::error(
+                "agent",
+                "Worktree has local changes",
+            ))
             .unwrap();
-        wait_for_removal(&mut manager, &record.id);
-        assert!(manager.error.is_none(), "{:?}", manager.error);
-        assert!(!manager.records.contains_key(&record.id));
-        assert!(!manager.notes.contains_key(&record.id));
-        assert!(!root.join("jobs").join(&record.id).exists());
-        assert!(!record.worktree.exists());
-        assert!(
-            !command(&repo, &["worktree", "list", "--porcelain"])
-                .unwrap()
-                .contains(record.worktree.to_str().unwrap())
-        );
-        assert!(
-            command(
-                &repo,
-                &[
-                    "show-ref",
-                    "--verify",
-                    &format!("refs/heads/{}", record.request.branch)
-                ]
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            fs::read_to_string(repo.join("file")).unwrap(),
-            "keep foreground changes"
-        );
-        assert_eq!(crate::workspaces::list().unwrap(), vec![other_workspace]);
-        assert_eq!(
-            fs::read(storage.join("settings.toml")).unwrap(),
-            saved_settings
-        );
-        other_editor.refreshed = None;
-        other_editor.poll();
-        assert!(!other_editor.records.contains_key(&record.id));
-        let mut restarted = Manager::default();
-        restarted.load_from(root).unwrap();
-        assert!(restarted.records.is_empty());
-        assert!(!crate::workspaces::list().unwrap().contains(&workspace));
-        // Explicitly opening the same path again restores its saved preferences.
-        fs::create_dir(&record.worktree).unwrap();
-        assert_eq!(
-            crate::workspaces::remember(&record.worktree).unwrap(),
-            workspace
-        );
-        assert!(crate::workspaces::list().unwrap().contains(&workspace));
+        manager.poll();
+        assert!(manager.records.contains_key(&id));
+        assert!(manager.error.as_ref().unwrap().contains("local changes"));
+        let (sender, receiver) = mpsc::channel();
+        manager.removing.insert(id.clone(), receiver);
+        sender
+            .send(focus_addon_sdk::ServiceReply::success("Job removed"))
+            .unwrap();
+        manager.poll();
+        assert!(!manager.records.contains_key(&id));
+        assert!(!manager.is_removing(&id));
+        assert!(manager.error.is_none());
     }
     #[test]
-    fn published_job_removal_preserves_busy_open_and_modified_worktrees() {
-        if isolated_removal_test("published_job_removal_preserves_busy_open_and_modified_worktrees")
-        {
-            return;
-        }
+    fn refresh_removes_jobs_deleted_by_another_editor() {
         let (_temp, repo, worker, mut manager, manifest, request) = fixture();
         let record = manager
             .start(
                 "github".into(),
-                repo.clone(),
+                repo,
                 manifest,
                 worker,
                 request,
                 egui::Context::default(),
             )
             .unwrap();
-        let record = publish_fixture(&mut manager, &record.id);
+        let done = wait(&mut manager, &record.id);
+        while manager.owns(&done.id) {
+            manager.poll();
+            thread::sleep(Duration::from_millis(10));
+        }
         let root = manager.root.clone().unwrap();
-        let job = root.join("jobs").join(&record.id).join("job.json");
-        let lease = Lease::acquire(&root, &record.id, false).unwrap();
-        assert!(remove_published(&root, &record.id, None).is_err());
-        drop(lease);
-        let mut fresh = record.clone();
-        fresh.status = "publishing".into();
-        save(&root, &fresh).unwrap();
-        assert!(
-            remove_published(&root, &record.id, None)
-                .unwrap_err()
-                .contains("Only published")
-        );
-        fresh.status = "published".into();
-        fresh.worktree = repo.clone();
-        save(&root, &fresh).unwrap();
-        assert!(
-            remove_published(&root, &record.id, None)
-                .unwrap_err()
-                .contains("Invalid agent worktree")
-        );
-        save(&root, &record).unwrap();
-        let moved = root.join("retained-worktree");
-        fs::rename(&record.worktree, &moved).unwrap();
-        std::os::unix::fs::symlink(&repo, &record.worktree).unwrap();
-        assert!(
-            remove_published(&root, &record.id, None)
-                .unwrap_err()
-                .contains("Invalid agent worktree")
-        );
-        assert_eq!(fs::read_to_string(repo.join("file")).unwrap(), "base");
-        fs::remove_file(&record.worktree).unwrap();
-        fs::rename(moved, &record.worktree).unwrap();
-        assert!(
-            remove_published(&root, &record.id, Some(&record.worktree))
-                .unwrap_err()
-                .contains("Close editors")
-        );
-        let registration = crate::browser::registry::Registration::new(
-            "http://127.0.0.1:12345".into(),
-            "fixture-token".into(),
-            "native",
-            Some(record.worktree.clone()),
-        )
-        .unwrap();
-        assert!(
-            remove_published(&root, &record.id, None)
-                .unwrap_err()
-                .contains("Close editors")
-        );
-        drop(registration);
-        let git_lease = crate::repository_jobs::acquire(&record.worktree).unwrap();
-        assert!(remove_published(&root, &record.id, None).is_err());
-        drop(git_lease);
-        fs::write(record.worktree.join("file"), "keep edits").unwrap();
-        manager
-            .remove(record.id.clone(), None, egui::Context::default())
-            .unwrap();
-        wait_for_removal(&mut manager, &record.id);
-        assert!(manager.error.is_some());
-        assert!(manager.records.contains_key(&record.id));
-        assert!(job.exists());
-        assert_eq!(
-            fs::read_to_string(record.worktree.join("file")).unwrap(),
-            "keep edits"
-        );
-        fs::write(record.worktree.join("file"), "base").unwrap();
-        fs::write(record.worktree.join("untracked"), "keep untracked").unwrap();
-        assert!(remove_published(&root, &record.id, None).is_err());
-        assert!(record.worktree.join("untracked").exists());
-        fs::remove_file(record.worktree.join("untracked")).unwrap();
-        command(
-            &repo,
-            &["worktree", "lock", record.worktree.to_str().unwrap()],
-        )
-        .unwrap();
-        assert!(remove_published(&root, &record.id, None).is_err());
-        assert!(job.exists());
-        command(
-            &repo,
-            &["worktree", "unlock", record.worktree.to_str().unwrap()],
-        )
-        .unwrap();
-        // Cleanup can be retried if the worktree was already removed externally.
-        command(
-            &repo,
-            &["worktree", "remove", record.worktree.to_str().unwrap()],
-        )
-        .unwrap();
-        fs::create_dir(&record.worktree).unwrap();
-        fs::write(record.worktree.join("keep"), "unrelated directory").unwrap();
-        assert!(
-            remove_published(&root, &record.id, None)
-                .unwrap_err()
-                .contains("no longer a registered")
-        );
-        assert_eq!(
-            fs::read_to_string(record.worktree.join("keep")).unwrap(),
-            "unrelated directory"
-        );
-        fs::remove_file(record.worktree.join("keep")).unwrap();
-        fs::remove_dir(&record.worktree).unwrap();
-        manager
-            .remove(record.id.clone(), None, egui::Context::default())
-            .unwrap();
-        wait_for_removal(&mut manager, &record.id);
-        assert!(manager.error.is_none(), "{:?}", manager.error);
-        assert!(!job.exists());
-        assert!(!manager.records.contains_key(&record.id));
+        let mut other = Manager::default();
+        other.load_from(root.clone()).unwrap();
+        fs::remove_dir_all(root.join("jobs").join(&done.id)).unwrap();
+        other.poll();
+        assert!(!other.records.contains_key(&done.id));
     }
     #[test]
     fn isolated_jobs_preserve_checkout_and_deduplicate_and_resume() {
@@ -1480,31 +875,12 @@ mod tests {
             command(&done.worktree, &["branch", "--show-current"]).unwrap(),
             "ai/issue-1"
         );
-        let reply = services::git::execute_for_branch(
-            &manifest,
-            &repo,
-            None,
-            GitOperation::Commit {
-                message: "wrong branch".into(),
-            },
-            Some(&done.request.branch),
-            None,
-        );
-        assert!(!reply.ok);
-        assert!(reply.output.contains("branch changed"));
+        let fingerprint = done.tree_fingerprint.clone();
         fs::write(done.worktree.join("file"), "edited after validation").unwrap();
-        let stale = services::git::execute_for_branch(
-            &manifest,
-            &done.worktree,
-            None,
-            GitOperation::Commit {
-                message: "stale".into(),
-            },
-            Some(&done.request.branch),
-            done.tree_fingerprint.as_deref(),
+        assert_ne!(
+            Some(worktree_fingerprint(&done.worktree).unwrap()),
+            fingerprint
         );
-        assert!(!stale.ok);
-        assert!(stale.output.contains("changed after validation"));
         assert!(
             manager
                 .git_workspace("other", &done.id, &GitOperation::Read { args: vec![] })
@@ -1698,7 +1074,7 @@ mod tests {
         assert_eq!(wait(&mut manager, &running.id).status, "cancelled");
     }
     #[test]
-    fn cleanup_preserves_edits_and_head_changes_then_removes_only_the_owned_worktree() {
+    fn cleanup_requires_the_publication_claim() {
         let (_temp, repo, worker, mut manager, manifest, request) = fixture();
         let record = manager
             .start(
@@ -1720,35 +1096,13 @@ mod tests {
                 .git_workspace("github", &done.id, &operation)
                 .is_err()
         );
-        let remove = |operation| {
-            services::git::execute_for_branch(
-                &manifest,
-                &done.worktree,
-                None,
-                operation,
-                Some(&done.request.branch),
-                done.tree_fingerprint.as_deref(),
-            )
-        };
-        fs::write(done.worktree.join("file"), "keep these edits").unwrap();
-        assert!(!remove(operation.clone()).ok);
-        fs::write(done.worktree.join("file"), "base").unwrap();
-        assert!(
-            !remove(GitOperation::RemoveWorktree {
-                expected: "changed-head".into()
-            })
-            .ok
-        );
         assert!(done.worktree.exists());
-        let reply = remove(operation);
-        assert!(reply.ok, "{}", reply.output);
-        assert!(!done.worktree.exists());
         assert_eq!(
             command(&repo, &["branch", "--show-current"]).unwrap(),
             "main"
         );
-        assert!(repo.join("file").exists());
     }
+
     #[test]
     fn repair_keeps_the_original_workspace_and_pr_after_workspace_switch() {
         let (temp, repo, worker, mut manager, manifest, request) = fixture();
@@ -1859,17 +1213,12 @@ mod tests {
             fs::read_to_string(repaired.worktree.join("file")).unwrap(),
             "issue change\n"
         );
-        let committed = services::git::execute_for_branch(
-            &manifest,
-            &repaired.worktree,
-            None,
-            GitOperation::Commit {
-                message: "Resolve conflict".into(),
-            },
-            Some(&repaired.request.branch),
-            repaired.tree_fingerprint.as_deref(),
+        assert_eq!(
+            Some(worktree_fingerprint(&repaired.worktree).unwrap()),
+            repaired.tree_fingerprint
         );
-        assert!(committed.ok, "{}", committed.output);
+        command(&repaired.worktree, &["add", "--all"]).unwrap();
+        command(&repaired.worktree, &["commit", "-m", "Resolve conflict"]).unwrap();
         assert_eq!(
             command(
                 &repaired.worktree,
@@ -1888,5 +1237,55 @@ mod tests {
             command(&repo, &["branch", "--show-current"]).unwrap(),
             "main"
         );
+    }
+}
+
+fn fetch(
+    host: Option<&Host>,
+    manifest: &Manifest,
+    workspace: &Path,
+    remote: &str,
+    branch: &str,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Cancelled".into());
+    }
+    if let Some(host) = host {
+        let reply = host.request(Service::AgentFetch {
+            owner: manifest.id.clone(),
+            workspace: workspace.into(),
+            remote: remote.into(),
+            branch: branch.into(),
+        });
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                host.request(Service::CancelAgentFetch);
+                return Err("Cancelled".into());
+            }
+            match reply.recv_timeout(Duration::from_millis(25)) {
+                Ok(reply) => return reply.result().map(|_| ()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("Host service closed".into());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    } else {
+        #[cfg(not(test))]
+        return Err("Host service unavailable".into());
+        #[cfg(test)]
+        {
+            let mut command = Command::new("git");
+            command.current_dir(workspace).args([
+                "fetch",
+                "--",
+                remote,
+                &format!("refs/heads/{branch}:refs/remotes/{remote}/{branch}"),
+            ]);
+            services::run_cancelled(command, None, None, Some(cancel))
+                .result()
+                .map(|_| ())
+        }
     }
 }

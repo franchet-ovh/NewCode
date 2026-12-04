@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::Write,
     path::{Component, Path, PathBuf},
 };
@@ -23,7 +23,7 @@ pub(super) struct Prepared {
     pub receipt: Receipt,
     stage: tempfile::TempDir,
 }
-pub(super) struct Lease(File);
+pub(super) use focus_addon_support::agent::Lease;
 #[derive(Serialize, Deserialize)]
 struct Transaction {
     id: String,
@@ -105,51 +105,6 @@ pub(super) fn recover(root: &Path) -> Result<(), String> {
         }
     }
     Ok(())
-}
-impl Lease {
-    pub fn acquire(addons: &Path, id: &str, shared: bool) -> Result<Self, String> {
-        if !focus_addon_sdk::valid_id(id) {
-            return Err("Invalid addon ID".into());
-        }
-        fs::create_dir_all(addons).map_err(|e| e.to_string())?;
-        let directory = addons.join(".locks");
-        directory_checked(addons, &directory)?;
-        let path = directory.join(format!("{id}.lock"));
-        if path
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink())
-        {
-            return Err("Invalid addon lock path".into());
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| e.to_string())?;
-        use std::os::fd::AsRawFd;
-        // Closing the owned file releases this advisory cross-process lease.
-        if unsafe {
-            libc::flock(
-                file.as_raw_fd(),
-                (if shared { libc::LOCK_SH } else { libc::LOCK_EX }) | libc::LOCK_NB,
-            )
-        } != 0
-        {
-            return Err(
-                "This addon is in use by another operation or editor. Stop it there and retry."
-                    .into(),
-            );
-        }
-        Ok(Self(file))
-    }
-}
-impl Drop for Lease {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
-    }
 }
 fn directory_checked(root: &Path, path: &Path) -> Result<(), String> {
     if path
@@ -698,6 +653,8 @@ mod tests {
         }
         let file = archive(source.path(), None);
         let package = Package {
+            category: String::new(),
+            background_agents: false,
             id: "fixture".into(),
             name: "Fixture".into(),
             description: String::new(),

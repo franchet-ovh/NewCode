@@ -1,5 +1,5 @@
 //! Installed executable addons. Native UI and credential handling stay in the host.
-mod agents;
+mod agent_broker;
 mod assistant;
 mod catalog;
 mod container;
@@ -59,6 +59,15 @@ struct Task {
     request: u64,
     call: ServiceCall,
 }
+impl Task {
+    fn background(&self) -> bool {
+        self.addon == "agents"
+            && matches!(
+                self.call.service,
+                Service::AgentFetch { .. } | Service::CancelAgentFetch
+            )
+    }
+}
 struct Completion {
     task: Task,
     reply: ServiceReply,
@@ -98,7 +107,7 @@ pub(crate) struct Addons {
     cache: crate::assistant_ui::content::CommonMarkCache,
     manager: manager::Manager,
     assistants: assistant::Broker,
-    agents: agents::Manager,
+    agent_broker: agent_broker::Broker,
 }
 impl Default for Addons {
     fn default() -> Self {
@@ -134,12 +143,15 @@ impl Default for Addons {
             cache: Default::default(),
             manager: Default::default(),
             assistants: Default::default(),
-            agents: Default::default(),
+            agent_broker: Default::default(),
         }
     }
 }
 impl Drop for Addons {
     fn drop(&mut self) {
+        if let Some((_, _, cancel)) = &self.agent_broker.fetch {
+            cancel.store(true, Ordering::SeqCst);
+        }
         for addon in &mut self.entries {
             if let Some(process) = addon.process.take() {
                 process.stop_now();
@@ -257,6 +269,7 @@ impl Addons {
             return;
         };
         if addon.process.is_none() {
+            self.agent_broker.published.clear();
             if let Err(error) = std::fs::create_dir_all(&addon.storage) {
                 addon.error = Some(format!("Cannot create workspace add-on storage: {error}"));
                 return;
@@ -297,29 +310,56 @@ impl Addons {
         }
     }
     fn spawn(&mut self, task: Task, ctx: &egui::Context) {
-        if task.call.generation != self.context.generation {
+        if task.call.generation != self.context.generation && !task.background() {
             self.respond(task, ServiceReply::error("context", "Workspace changed"));
             return;
         }
         if matches!(
             &task.call.service,
-            Service::Agents | Service::StartAgent { .. } | Service::AgentUpdate { .. }
+            Service::AgentHarness
+                | Service::Agents
+                | Service::StartAgent { .. }
+                | Service::AgentUpdate { .. }
+                | Service::AgentGit { .. }
         ) {
             self.agent_service(task, ctx);
             return;
         }
-        let agent_workspace = match &task.call.service {
-            Service::AgentGit { id, operation } => {
-                match self.agents.git_workspace(&task.addon, id, operation) {
-                    Ok(workspace) => Some(workspace),
-                    Err(error) => {
-                        self.respond(task, ServiceReply::error("agent", error));
-                        return;
+        if matches!(
+            &task.call.service,
+            Service::CancelAgentFetch | Service::ManageAddons | Service::OpenWorkspace { .. }
+        ) {
+            if task.addon != "agents"
+                || !self.entries.iter().any(|a| {
+                    a.manifest.id == task.addon
+                        && a.incarnation == task.process_generation
+                        && a.process.is_some()
+                })
+            {
+                self.respond(
+                    task,
+                    ServiceReply::error("scope", "This service is restricted to Agents"),
+                );
+                return;
+            }
+            match &task.call.service {
+                Service::CancelAgentFetch => {
+                    if let Some((_, _, cancel)) = &self.agent_broker.fetch {
+                        cancel.store(true, Ordering::SeqCst);
                     }
                 }
+                Service::ManageAddons => {
+                    self.open_manager();
+                    self.manager.selected = Some("agents".into());
+                }
+                Service::OpenWorkspace { path } => {
+                    self.agent_broker.open = Some(path.clone());
+                }
+                _ => {}
             }
-            _ => None,
-        };
+            self.respond(task, ServiceReply::success("Requested"));
+            return;
+        }
         let Some(addon) = self
             .entries
             .iter_mut()
@@ -337,33 +377,56 @@ impl Addons {
             self.assistant_service(task, ctx);
             return;
         }
-        addon.working = true;
-        *self.host_tasks.entry(task.addon.clone()).or_default() += 1;
+        if matches!(task.call.service, Service::RemoveAgentJob { .. }) && task.addon != "agents" {
+            self.respond(
+                task,
+                ServiceReply::error("scope", "Job removal is restricted to Agents"),
+            );
+            return;
+        }
         let manifest = addon.manifest.clone();
-        let isolated = agent_workspace.is_some();
-        let workspace = agent_workspace.or_else(|| self.context.workspace.clone());
-        let runtime = if isolated { None } else { self.runtime.clone() };
-        let expected_branch = match &task.call.service {
-            Service::AgentGit { id, .. } => self
-                .agents
-                .records
-                .get(id)
-                .map(|r| r.request.branch.clone()),
-            _ => None,
-        };
-        let expected_fingerprint = match &task.call.service {
-            Service::AgentGit { id, .. } => self
-                .agents
-                .records
-                .get(id)
-                .and_then(|r| r.tree_fingerprint.clone()),
-            _ => None,
-        };
-        let execution_service = match &task.call.service {
-            Service::AgentGit { operation, .. } => Service::Git {
-                operation: operation.clone(),
-            },
-            service => service.clone(),
+        let mut workspace = self.context.workspace.clone();
+        let mut runtime = self.runtime.clone();
+        let execution_service = task.call.service.clone();
+        let mut manifest = manifest;
+        if let Service::AgentFetch {
+            owner,
+            workspace: source,
+            ..
+        } = &task.call.service
+        {
+            if task.addon != "agents" {
+                self.respond(
+                    task,
+                    ServiceReply::error("scope", "Fetch delegation is restricted to Agents"),
+                );
+                return;
+            }
+            let Some(source_addon) = self.entries.iter().find(|a| a.manifest.id == *owner) else {
+                self.respond(
+                    task,
+                    ServiceReply::error("scope", "Source addon is unavailable"),
+                );
+                return;
+            };
+            manifest = source_addon.manifest.clone();
+            workspace = Some(source.clone());
+            runtime = None;
+        }
+        if let Some(addon) = self
+            .entries
+            .iter_mut()
+            .find(|a| a.manifest.id == task.addon)
+        {
+            addon.working = true;
+        }
+        *self.host_tasks.entry(task.addon.clone()).or_default() += 1;
+        let fetch_cancel = if matches!(task.call.service, Service::AgentFetch { .. }) {
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.agent_broker.fetch = Some((task.process_generation, task.request, cancel.clone()));
+            Some(cancel)
+        } else {
+            None
         };
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -373,30 +436,38 @@ impl Addons {
             self.worktree_jobs += 1;
         }
         std::thread::spawn(move || {
-            let reply = if generation.load(Ordering::SeqCst) != task.call.generation {
+            let reply = if generation.load(Ordering::SeqCst) != task.call.generation
+                && !task.background()
+            {
                 ServiceReply::error("context", "Workspace changed")
+            } else if let Service::RemoveAgentJob { id } = &execution_service {
+                crate::app_paths::agents()
+                    .map_err(|e| e.to_string())
+                    .and_then(|root| {
+                        agent_broker::remove_published(&root, id, workspace.as_deref())
+                    })
+                    .map(|_| ServiceReply::success("Job removed"))
+                    .unwrap_or_else(|e| ServiceReply::error("agent", e))
+            } else if let (
+                Service::AgentFetch {
+                    workspace,
+                    remote,
+                    branch,
+                    ..
+                },
+                Some(cancel),
+            ) = (&execution_service, fetch_cancel.as_ref())
+            {
+                services::git::fetch_agent(&manifest, workspace, remote, branch, cancel)
+                    .map(|_| ServiceReply::success("Fetched"))
+                    .unwrap_or_else(|e| ServiceReply::error("git", e))
             } else {
-                if let (Some(branch), Some(workspace), Service::Git { operation }) = (
-                    expected_branch.as_ref(),
-                    workspace.as_ref(),
-                    &execution_service,
-                ) {
-                    services::git::execute_for_branch(
-                        &manifest,
-                        workspace,
-                        None,
-                        operation.clone(),
-                        Some(branch),
-                        expected_fingerprint.as_deref(),
-                    )
-                } else {
-                    services::execute(
-                        &manifest,
-                        workspace.as_deref(),
-                        runtime.as_ref(),
-                        execution_service,
-                    )
-                }
+                services::execute(
+                    &manifest,
+                    workspace.as_deref(),
+                    runtime.as_ref(),
+                    execution_service,
+                )
             };
             let changed =
                 matches!(&task.call.service, Service::Git { operation } if operation.mutation());
@@ -421,17 +492,39 @@ impl Addons {
             .iter()
             .filter(|a| {
                 a.enabled
-                    && a.manifest.panel == focus_addon_sdk::Panel::Right
+                    && (a.manifest.panel == focus_addon_sdk::Panel::Right
+                        || a.manifest.id == "agents")
                     && a.process.is_none()
                     && a.error.is_none()
             })
             .map(|a| a.manifest.id.clone())
             .collect();
         for id in starters {
+            let active = self.active.clone();
+            let detail = self.detail;
             self.activate(id, ctx);
+            self.active = active;
+            self.detail = detail;
         }
         let mut changed = false;
         while let Ok(completion) = self.rx.try_recv() {
+            if self
+                .agent_broker
+                .fetch
+                .as_ref()
+                .is_some_and(|(incarnation, request, _)| {
+                    completion.task.addon == "agents"
+                        && completion.task.process_generation == *incarnation
+                        && completion.task.request == *request
+                })
+            {
+                self.agent_broker.fetch = None;
+            }
+            if matches!(completion.task.call.service, Service::AgentGit { .. }) {
+                if let Some(count) = self.host_tasks.get_mut("agents") {
+                    *count = count.saturating_sub(1);
+                }
+            }
             if let Some(count) = self.host_tasks.get_mut(&completion.task.addon) {
                 *count = count.saturating_sub(1);
             }
@@ -441,6 +534,20 @@ impl Addons {
             }
             changed |=
                 completion.changed && completion.task.call.generation == self.context.generation;
+            if self
+                .host_tasks
+                .get(&completion.task.addon)
+                .copied()
+                .unwrap_or(0)
+                == 0
+            {
+                if let Some(addon) = self.entries.iter_mut().find(|a| {
+                    a.manifest.id == completion.task.addon
+                        && a.manifest.ui == focus_addon_sdk::Presentation::Surface
+                }) {
+                    addon.working = false;
+                }
+            }
             self.respond(completion.task, completion.reply);
         }
         let mut tasks = Vec::new();
@@ -612,7 +719,9 @@ impl Addons {
             }
         }
         for (addon, incarnation, message) in assistant_events {
-            self.assistant_event(addon, incarnation, message);
+            if !self.agent_event(&addon, incarnation, &message, ctx) {
+                self.assistant_event(addon, incarnation, message);
+            }
         }
         for (addon, incarnation, message) in language_events {
             self.language_event(&addon, incarnation, message);
@@ -622,7 +731,7 @@ impl Addons {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         for task in tasks {
-            if task.call.generation != self.context.generation {
+            if task.call.generation != self.context.generation && !task.background() {
                 self.respond(task, ServiceReply::error("context", "Workspace changed"));
             } else if dirty
                 && matches!(&task.call.service, Service::Git { operation } if operation.changes_worktree())
@@ -655,7 +764,7 @@ impl Addons {
             ctx.request_repaint_after(Duration::from_millis(interval));
         }
         self.poll_assistants();
-        self.agents.poll();
+        self.poll_agents();
         changed
     }
     pub fn checkout_waiting(&self) -> bool {

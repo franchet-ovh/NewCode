@@ -89,7 +89,7 @@ impl App {
                 ),
             ]);
             sidebar.push(W::muted(if self.automation_enabled() {
-                "ai:ready queue · Codex · one isolated agent at a time"
+                "ai:ready queue · configured Agents harness · one job at a time"
             } else {
                 "ai:ready queue paused"
             }));

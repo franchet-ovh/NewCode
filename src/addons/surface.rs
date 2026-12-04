@@ -328,7 +328,7 @@ impl Surface {
             .as_ref()
             .map_or("Connecting", |f| f.state.as_str())
     }
-    fn draw(
+    pub(super) fn draw(
         &mut self,
         ui: &mut egui::Ui,
         process: &Process,
