@@ -613,4 +613,24 @@ fn account_shell() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+pub(crate) fn wait_reaped(pid: u32) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        // Darwin may return EPERM for an exiting/zombie child. Only ESRCH
+        // confirms that the shutdown worker finished reaping this process.
+        if unsafe { libc::kill(pid as i32, 0) } < 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Terminal child {pid} was not reaped"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
 mod tests;

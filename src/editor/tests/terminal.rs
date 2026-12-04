@@ -268,12 +268,12 @@ fn restarting_and_switching_workspace_replace_the_owned_session() {
     h.app.top.as_mut().unwrap().command = "exec /bin/cat".into();
     h.app.restart_terminal(&h.ctx, None, None);
     assert_ne!(h.app.top.as_ref().unwrap().process_id(), Some(old));
-    // SAFETY: signal 0 only checks whether our reaped child still exists.
-    assert_eq!(unsafe { libc::kill(old as i32, 0) }, -1);
+    crate::terminal::wait_reaped(old);
     let restarted = h.app.top.as_ref().unwrap().process_id().unwrap();
     h.app.settings.workspace = Some(std::env::temp_dir());
     h.frame(vec![]);
     assert_ne!(h.app.top.as_ref().unwrap().process_id(), Some(restarted));
+    crate::terminal::wait_reaped(restarted);
     assert!(
         h.app
             .top

@@ -18,23 +18,6 @@ impl Drop for Session {
     }
 }
 
-fn wait_reaped(pid: u32) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        // Darwin may return EPERM for an exiting/zombie child. Only ESRCH
-        // confirms that the shutdown worker finished reaping this process.
-        if unsafe { libc::kill(pid as i32, 0) } < 0
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "Terminal child {pid} was not reaped"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-}
 fn wait_for(terminal: &mut Terminal, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {

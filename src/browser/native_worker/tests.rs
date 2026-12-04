@@ -344,11 +344,7 @@ fn native_session_idle_delivery_backpressure_input_close_and_cleanup() {
     drop(worker); // No acknowledgment, and no GUI thread, are needed to stop.
     assert!(start.elapsed() < Duration::from_secs(3));
     assert!(registry::records().unwrap().is_empty());
-    assert_eq!(
-        unsafe { libc::kill(pid, 0) },
-        -1,
-        "Session PTY child was not reaped"
-    );
+    crate::terminal::wait_reaped(pid as u32);
     assert!(settings_path.is_file());
 
     let invalid = Arguments {
