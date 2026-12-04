@@ -18,6 +18,7 @@ jobs:
       matrix: ${{ steps.select.outputs.matrix }}
       has_checks: ${{ steps.select.outputs.has_checks }}
       tooling: ${{ steps.select.outputs.tooling }}
+      image: ${{ steps.ci-image.outputs.image }}
       addons: ${{ steps.addons.outputs.addons }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -55,24 +56,40 @@ jobs:
           if [ -n "$BASE" ] && [ "$BASE" != 0000000000000000000000000000000000000000 ]; then
             python3 scripts/release/addon_index.py check --base "$BASE"
           fi
+      - name: Resolve matching Linux CI image
+        id: ci-image
+        run: python3 scripts/ci/image.py resolve
   tooling:
     needs: changes
     if: needs.changes.outputs.tooling == 'true'
+    container: ${{ needs.changes.outputs.image }}
+    defaults:
+      run:
+        shell: bash
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Configure workspace Git
+        uses: ./.github/actions/git-workspace
       - run: python3 -m unittest discover -s scripts/release -p 'test_*.py'
       - run: python3 -m unittest discover -s scripts/ci -p 'test_*.py'
       - name: Validate installer index schema and compatibility requirements
         run: |
-          rustup toolchain install stable --profile minimal
-          cargo +stable run --quiet --locked --manifest-path crates/addon-sdk/Cargo.toml --example validate-index --target-dir target < addons.json
+          if [ "${FOCUS_CI_IMAGE:-}" != 1 ]; then
+            rustup toolchain install stable --profile minimal
+            rustup default stable
+          fi
+          cargo run --quiet --locked --manifest-path crates/addon-sdk/Cargo.toml --example validate-index --target-dir target < addons.json
   test:
     needs: changes
     if: needs.changes.outputs.has_checks == 'true'
     name: Test ${{ matrix.component }} (${{ matrix.target }})
+    container: ${{ needs.changes.outputs.image }}
+    defaults:
+      run:
+        shell: bash
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -82,6 +99,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Configure workspace Git
+        uses: ./.github/actions/git-workspace
       - uses: ./.github/actions/linux-checks
         with:
           target: ${{ matrix.target }}

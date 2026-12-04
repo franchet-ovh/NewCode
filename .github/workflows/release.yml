@@ -32,6 +32,7 @@ jobs:
       contents: read
     outputs:
       sha: ${{ steps.version.outputs.sha }}
+      image: ${{ steps.ci-image.outputs.image }}
     steps:
       - name: Install job prerequisites
         run: |
@@ -62,11 +63,15 @@ jobs:
         id: version
         run: python3 scripts/release/commit_version.py "$RELEASE_TAG"
 
+      - name: Resolve matching Linux CI image
+        id: ci-image
+        run: python3 scripts/ci/image.py resolve
+
   build:
     needs: prepare
     name: Build ${{ matrix.platform }}
     runs-on: ${{ fromJSON(matrix.runner) }}
-    container: ubuntu:24.04
+    container: ${{ needs.prepare.outputs.image || 'ubuntu:24.04' }}
     defaults:
       run:
         shell: bash
@@ -85,6 +90,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
     steps:
       - name: Install job prerequisites
+        if: needs.prepare.outputs.image == ''
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git python3 sudo file gh xz-utils unzip
