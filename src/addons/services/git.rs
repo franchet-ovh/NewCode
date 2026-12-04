@@ -134,12 +134,26 @@ pub(in crate::addons) fn execute_for_branch(
         }
         let pushing = matches!(&operation, GitOperation::Push { .. });
         match operation {
+            GitOperation::RemoveWorktree { expected } => {
+                if expected_branch.is_none() || runtime.is_some() {
+                    return Err("Only editor-owned host agent worktrees can be removed".into());
+                }
+                if git(workspace, None, &["rev-parse", "HEAD"])?.trim() != expected
+                    || !git(workspace, None, &["status", "--porcelain"])?.is_empty()
+                {
+                    return Err("Worktree changed since merge; cleanup stopped".into());
+                }
+                let path = workspace.to_str().ok_or("Unsupported worktree path")?;
+                git(workspace, None, &["worktree", "remove", "--", path])
+            }
             GitOperation::Commit { message } => {
                 if message.trim().is_empty() {
                     return Err("A commit message is required".into());
                 }
                 git(workspace, runtime, &["add", "--all", "--", "."])?;
-                if git(workspace, runtime, &["status", "--porcelain"])?.is_empty() {
+                if git(workspace, runtime, &["status", "--porcelain"])?.is_empty()
+                    && git(workspace, runtime, &["rev-parse", "--verify", "MERGE_HEAD"]).is_err()
+                {
                     return Ok("No uncommitted changes".into());
                 }
                 git(workspace, runtime, &["commit", "-m", &message])

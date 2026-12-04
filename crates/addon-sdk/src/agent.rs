@@ -1,5 +1,5 @@
 //! Background assistant jobs owned by the editor, independent of the visible workspace.
-use crate::AssistantSession;
+use crate::{AssistantSelection, AssistantSession};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -19,12 +19,15 @@ pub struct AgentRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentResult {
-    /// ready, blocked, or needs_input. Only ready permits publication.
+    /// ready, blocked, or needs_input. Only ready permits host publication of this stage.
     pub status: String,
     pub summary: String,
     pub tests: Vec<String>,
     pub title: String,
     pub body: String,
+    /// Planning-only recommendation, validated against the provider's live catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<AssistantSelection>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -1,6 +1,7 @@
 mod api;
 mod assistant;
 mod automation;
+mod automation_lifecycle;
 #[cfg(test)]
 mod tests;
 mod view;

@@ -129,6 +129,15 @@ Requests and replies are scoped to the workspace and addon process incarnation.
 The runner rejects stale generations, and the host rejects disabled, unavailable,
 or busy assistants. No provider credentials are sent to the requesting addon.
 
+Background `StartAgent` requests use the same session choices. Plan mode runs
+read-only in the recorded workspace without creating a branch or worktree;
+implementation uses an isolated host worktree. `AgentResult.selection` optionally
+recommends implementation settings for a plan. The owner validates these against
+the live catalog before publishing the plan. Workers share a cross-instance lease.
+`GitOperation::RemoveWorktree` through `AgentGit` requires a merge claim, the
+expected PR head, unchanged validated files, and a clean worktree. Retained job
+records survive cleanup.
+
 ## Host services
 
 Use `Connection::call(generation, Service)` for background tool execution, HTTPS,
