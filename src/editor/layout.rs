@@ -127,74 +127,68 @@ impl EditorApp {
     pub(super) fn toolbar_actions(&mut self, ui: &mut egui::Ui) {
         let context = ui.ctx().clone();
         let ctx = &context;
-        if ui
+        let save = ui
             .add_enabled_ui(self.document_active(), |ui| {
-                theme::action_button(ui, Icon::Save, "Save", focus_addon_sdk::ButtonRole::Primary)
-            })
-            .inner
-            .on_hover_text("Save file · Ctrl+S")
-            .clicked()
-        {
-            self.save_file();
-        }
-        ui.separator();
-        ui.menu_button("Edit", |ui| {
-            if ui
-                .add_enabled_ui(self.document_active(), |ui| {
+                if egui::containers::menu::is_in_menu(ui) {
+                    ui.add(theme::menu_item("Save").shortcut_text("Ctrl+S"))
+                } else {
                     theme::action_button(
                         ui,
                         Icon::Save,
-                        "Save   Ctrl+S",
-                        focus_addon_sdk::ButtonRole::Secondary,
+                        "Save",
+                        focus_addon_sdk::ButtonRole::Primary,
                     )
-                })
-                .inner
+                }
+            })
+            .inner
+            .on_hover_text("Save file · Ctrl+S");
+        if save.clicked() {
+            self.save_file();
+            if egui::containers::menu::is_in_menu(ui) {
+                ui.close();
+            }
+        }
+        ui.separator();
+        theme::menu_button(ui, "Edit", |ui| {
+            let active = self.document_active();
+            if ui
+                .add_enabled(active, theme::menu_item("Save").shortcut_text("Ctrl+S"))
                 .clicked()
             {
                 self.save_file();
                 ui.close();
             }
+            ui.separator();
             if ui
-                .add_enabled_ui(self.document_active(), |ui| {
-                    theme::action_button(
-                        ui,
-                        Icon::Copy,
-                        "Copy   Ctrl+C",
-                        focus_addon_sdk::ButtonRole::Secondary,
-                    )
-                })
-                .inner
+                .add_enabled(active, theme::menu_item("Copy").shortcut_text("Ctrl+C"))
                 .clicked()
             {
                 self.copy_selection(ctx);
                 ui.close();
             }
             if ui
-                .add_enabled_ui(self.document_active(), |ui| {
-                    theme::action_button(
-                        ui,
-                        Icon::Paste,
-                        "Paste   Ctrl+V",
-                        focus_addon_sdk::ButtonRole::Secondary,
-                    )
-                })
-                .inner
+                .add_enabled(active, theme::menu_item("Paste").shortcut_text("Ctrl+V"))
                 .clicked()
             {
                 self.paste_from_clipboard(ctx);
                 ui.close();
             }
+            if ui
+                .add_enabled(
+                    active,
+                    theme::menu_item("Select All").shortcut_text("Ctrl+A"),
+                )
+                .clicked()
+            {
+                self.select_all(ctx);
+                ui.close();
+            }
             ui.separator();
             if ui
-                .add_enabled_ui(self.document_active(), |ui| {
-                    theme::action_button(
-                        ui,
-                        Icon::Search,
-                        "Find in File   Ctrl+F",
-                        focus_addon_sdk::ButtonRole::Secondary,
-                    )
-                })
-                .inner
+                .add_enabled(
+                    active,
+                    theme::menu_item("Find in File").shortcut_text("Ctrl+F"),
+                )
                 .clicked()
             {
                 self.find_open = true;
@@ -203,36 +197,27 @@ impl EditorApp {
             }
             ui.separator();
             self.indentation_menu(ui);
-            if ui
-                .add_enabled(
-                    self.document_active(),
-                    focus_addon_support::ui_theme::control_button("Select All   Ctrl+A"),
-                )
-                .clicked()
-            {
-                self.select_all(ctx);
-                ui.close();
-            }
         });
-        ui.menu_button("Appearance", |ui| {
+        theme::menu_button(ui, "Appearance", |ui| {
             for (value, label) in [
                 (theme::Appearance::Light, "Nord Light"),
                 (theme::Appearance::Dark, "Nord Dark"),
             ] {
                 if ui
-                    .selectable_value(&mut self.settings.appearance, value, label)
-                    .changed()
+                    .add(theme::menu_item(label).checked(self.settings.appearance == value))
+                    .clicked()
                 {
+                    self.settings.appearance = value;
                     theme::apply(ctx, self.settings.appearance);
                     self.save_settings();
                     ui.close();
                 }
             }
         });
-        ui.menu_button("Addons", |ui| {
+        theme::menu_button(ui, "Addons", |ui| {
             self.addons.menu(ui, &mut self.settings.addon_enabled)
         });
-        ui.menu_button("Updates", |ui| self.updates.menu(ui));
+        theme::menu_button(ui, "Updates", |ui| self.updates.menu(ui));
         if self.addons.take_manager_request() {
             self.sidebar_mode = SidebarMode::AddonManager;
             if super::mobile::is_compact(ctx.viewport_rect().width()) {
@@ -242,7 +227,7 @@ impl EditorApp {
         if self.sidebar_mode == SidebarMode::Addon && self.addons.active.is_none() {
             self.sidebar_mode = SidebarMode::Explorer;
         }
-        ui.menu_button("Dev Container", |ui| self.container_menu(ui, ctx));
+        theme::menu_button(ui, "Dev Container", |ui| self.container_menu(ui, ctx));
         if ctx
             .data_mut(|data| data.remove_temp::<bool>(egui::Id::new("show_dev_container_logs")))
             .unwrap_or(false)

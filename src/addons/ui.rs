@@ -64,9 +64,7 @@ impl Addons {
     }
     pub fn menu(&mut self, ui: &mut egui::Ui, _enabled: &mut BTreeMap<String, bool>) {
         if ui
-            .add(focus_addon_support::ui_theme::control_button(
-                "Manage addons…",
-            ))
+            .add(crate::ui_theme::menu_item("Manage addons…"))
             .clicked()
         {
             self.open_manager();

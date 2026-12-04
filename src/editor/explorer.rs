@@ -262,10 +262,7 @@ impl EditorApp {
     }
 
     pub(super) fn file_menu(&mut self, ui: &mut egui::Ui, path: &Path) {
-        if ui
-            .add(focus_addon_support::ui_theme::control_button("Rename…"))
-            .clicked()
-        {
+        if ui.add(crate::ui_theme::menu_item("Rename…")).clicked() {
             self.rename_target = Some(path.to_path_buf());
             self.rename_text = path
                 .file_name()
@@ -274,10 +271,7 @@ impl EditorApp {
                 .to_string();
             ui.close();
         }
-        if ui
-            .add(focus_addon_support::ui_theme::control_button("Move to…"))
-            .clicked()
-        {
+        if ui.add(crate::ui_theme::menu_item("Move to…")).clicked() {
             crate::file_picker::request(
                 ui.ctx(),
                 crate::file_picker::Purpose::Move(path.to_path_buf()),
@@ -285,7 +279,8 @@ impl EditorApp {
             );
             ui.close();
         }
-        let delete = ui.add(focus_addon_support::ui_theme::control_button(
+        ui.separator();
+        let delete = ui.add(crate::ui_theme::menu_item(
             egui::RichText::new("Delete…").color(theme::colors(ui).error),
         ));
         ui.interact(

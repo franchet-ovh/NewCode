@@ -101,17 +101,27 @@ impl Updates {
             &self.message
         });
         if self.failed {
-            ui.hyperlink_to("Download a published release", RELEASES);
+            let download = ui.add(crate::ui_theme::menu_item("Download a published release"));
+            let background = download.clicked_with_open_in_background();
+            if download.clicked() || background {
+                ui.ctx().open_url(eframe::egui::OpenUrl {
+                    url: RELEASES.into(),
+                    new_tab: background,
+                });
+                ui.close();
+            }
         }
+        ui.separator();
         if ui
             .add_enabled(
                 self.pending.is_none(),
-                focus_addon_support::ui_theme::control_button("Check for editor updates"),
+                crate::ui_theme::menu_item("Check for editor updates"),
             )
             .clicked()
         {
             self.enabled = true;
             self.last_check = None;
+            ui.close();
         }
     }
 }

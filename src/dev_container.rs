@@ -159,13 +159,11 @@ impl DevContainer {
     }
 
     pub(crate) fn menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if ui
-            .add(focus_addon_support::ui_theme::control_button("Show logs"))
-            .clicked()
-        {
+        if ui.add(crate::ui_theme::menu_item("Show logs")).clicked() {
             ctx.data_mut(|data| data.insert_temp(egui::Id::new("show_dev_container_logs"), true));
             ui.close();
         }
+        ui.separator();
         if matches!(self.state, State::Attached(_)) {
             self.attachment_menu(ui, ctx);
             return;
@@ -176,12 +174,12 @@ impl DevContainer {
             State::Unavailable => {
                 ui.add_enabled(
                     false,
-                    focus_addon_support::ui_theme::control_button("No Dev Container configuration"),
+                    crate::ui_theme::menu_item("No Dev Container configuration"),
                 );
             }
             State::Available(configuration) => {
                 if ui
-                    .add(focus_addon_support::ui_theme::control_button(format!(
+                    .add(crate::ui_theme::menu_item(format!(
                         "Open in {}",
                         configuration.name
                     )))
@@ -193,24 +191,15 @@ impl DevContainer {
             State::Starting(configuration) => {
                 ui.add_enabled(
                     false,
-                    focus_addon_support::ui_theme::control_button(format!(
-                        "Starting {}…",
-                        configuration.name
-                    )),
+                    crate::ui_theme::menu_item(format!("Starting {}…", configuration.name)),
                 );
             }
             State::Ready(configuration, _) => {
                 ui.label(format!("Connected to {}", configuration.name));
-                if ui
-                    .add(focus_addon_support::ui_theme::control_button("Reconnect"))
-                    .clicked()
-                {
+                if ui.add(crate::ui_theme::menu_item("Reconnect")).clicked() {
                     action = Some((configuration.clone(), Action::Start(StartMode::Normal)));
                 }
-                if ui
-                    .add(focus_addon_support::ui_theme::control_button("Stop"))
-                    .clicked()
-                {
+                if ui.add(crate::ui_theme::menu_item("Stop")).clicked() {
                     action = Some((configuration.clone(), Action::Stop));
                 }
             }
@@ -223,7 +212,7 @@ impl DevContainer {
                     .wrap(),
                 );
                 if ui
-                    .add(focus_addon_support::ui_theme::control_button(format!(
+                    .add(crate::ui_theme::menu_item(format!(
                         "Retry {}",
                         configuration.name
                     )))
@@ -237,14 +226,12 @@ impl DevContainer {
         | State::Ready(configuration, _)
         | State::Failed(configuration) = &self.state
         {
+            ui.separator();
             for (label, mode) in [
                 ("Rebuild", StartMode::Rebuild),
                 ("Rebuild without cache", StartMode::RebuildWithoutCache),
             ] {
-                if ui
-                    .add(focus_addon_support::ui_theme::control_button(label))
-                    .clicked()
-                {
+                if ui.add(crate::ui_theme::menu_item(label)).clicked() {
                     action = Some((configuration.clone(), Action::Start(mode)));
                 }
             }

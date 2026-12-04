@@ -201,7 +201,15 @@ impl EditorApp {
                                                     ui.add_enabled_ui(
                                                         self.close_confirmation.is_none(),
                                                         |ui| {
-                                                            if ui.add(focus_addon_support::ui_theme::control_button("Close file")).clicked() {
+                                                            if ui
+                                                                .add(
+                                                                    crate::ui_theme::menu_item(
+                                                                        "Close file",
+                                                                    )
+                                                                    .shortcut_text("Ctrl+W"),
+                                                                )
+                                                                .clicked()
+                                                            {
                                                                 close_tab = Some(if is_diff {
                                                                     CloseTabs::Diff
                                                                 } else {
@@ -216,7 +224,7 @@ impl EditorApp {
                                                                             diff_tab.is_some(),
                                                                         )
                                                                         > 1,
-                                                                    focus_addon_support::ui_theme::control_button(
+                                                                    crate::ui_theme::menu_item(
                                                                         "Close others",
                                                                     ),
                                                                 )
@@ -229,7 +237,12 @@ impl EditorApp {
                                                                 });
                                                                 ui.close();
                                                             }
-                                                            if ui.add(focus_addon_support::ui_theme::control_button("Close all")).clicked() {
+                                                            if ui
+                                                                .add(crate::ui_theme::menu_item(
+                                                                    "Close all",
+                                                                ))
+                                                                .clicked()
+                                                            {
                                                                 close_tab = Some(CloseTabs::All);
                                                                 ui.close();
                                                             }
@@ -286,28 +299,34 @@ impl EditorApp {
                         ui.menu_button(
                             format!("… {}", open_files.len() + usize::from(diff_tab.is_some())),
                             |ui| {
-                                ui.set_min_width(240.0);
+                                ui.set_width(
+                                    (ctx.viewport_rect().width() - 32.0).clamp(80.0, 360.0),
+                                );
                                 ui.add(
-                                    focus_addon_support::ui_theme::singleline(&mut self.open_file_filter)
-                                        .hint_text("Find an open file…")
-                                        .desired_width(f32::INFINITY),
+                                    focus_addon_support::ui_theme::singleline(
+                                        &mut self.open_file_filter,
+                                    )
+                                    .hint_text("Find an open file…")
+                                    .desired_width(f32::INFINITY),
                                 );
                                 let filter = self.open_file_filter.to_lowercase();
                                 egui::ScrollArea::vertical()
-                                    .max_height(360.0)
+                                    .max_height(
+                                        (ctx.viewport_rect().height() - 100.0).clamp(44.0, 360.0),
+                                    )
                                     .show(ui, |ui| {
                                         if let Some((path, tooltip)) = &diff_tab {
                                             if (filter.is_empty()
                                                 || tooltip.to_lowercase().contains(&filter))
                                                 && ui
-                                                    .selectable_label(
-                                                        diff_active,
-                                                        format!(
+                                                    .add(
+                                                        theme::menu_item(format!(
                                                             "{} (diff)\n{tooltip}",
                                                             path.file_name()
                                                                 .unwrap_or_default()
                                                                 .to_string_lossy()
-                                                        ),
+                                                        ))
+                                                        .checked(diff_active),
                                                     )
                                                     .clicked()
                                             {
@@ -329,21 +348,25 @@ impl EditorApp {
                                             let selected =
                                                 !diff_active && active_file.as_ref() == Some(path);
                                             if ui
-                                                .selectable_label(selected, {
-                                                    let suffix = if self.file_is_dirty(path) {
-                                                        " •"
-                                                    } else {
-                                                        ""
-                                                    };
-                                                    let text = egui::RichText::new(format!(
-                                                        "{name}{suffix}\n{full_path}"
-                                                    ));
-                                                    if self.preview_file.as_ref() == Some(path) {
-                                                        text.italics()
-                                                    } else {
-                                                        text
-                                                    }
-                                                })
+                                                .add(
+                                                    theme::menu_item({
+                                                        let suffix = if self.file_is_dirty(path) {
+                                                            " •"
+                                                        } else {
+                                                            ""
+                                                        };
+                                                        let text = egui::RichText::new(format!(
+                                                            "{name}{suffix}\n{full_path}"
+                                                        ));
+                                                        if self.preview_file.as_ref() == Some(path)
+                                                        {
+                                                            text.italics()
+                                                        } else {
+                                                            text
+                                                        }
+                                                    })
+                                                    .checked(selected),
+                                                )
                                                 .clicked()
                                             {
                                                 switch_tab = Some(path.clone());

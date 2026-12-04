@@ -240,12 +240,7 @@ impl EditorApp {
                                     for item in &items {
                                         if let Some(selected) = item.action {
                                             if ui
-                                                .add(
-                                                    focus_addon_support::ui_theme::control_button(
-                                                        &item.text,
-                                                    )
-                                                    .wrap(),
-                                                )
+                                                .add(crate::ui_theme::menu_item(&item.text).wrap())
                                                 .on_hover_text(&item.details)
                                                 .clicked()
                                             {

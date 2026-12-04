@@ -182,12 +182,9 @@ impl EditorApp {
                     {
                         self.save_file();
                     }
-                    ui.menu_button("More", |ui| {
+                    theme::menu_button(ui, "More", |ui| {
                         ui.set_max_width((ctx.viewport_rect().width() - 32.0).min(300.0));
-                        if ui
-                            .add(focus_addon_support::ui_theme::control_button("Workspace…"))
-                            .clicked()
-                        {
+                        if ui.add(crate::ui_theme::menu_item("Workspace…")).clicked() {
                             self.choose_workspace(&ctx);
                             ui.close();
                         }
