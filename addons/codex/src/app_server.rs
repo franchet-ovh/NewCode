@@ -128,6 +128,15 @@ impl AppServer {
         self.child.wait().unwrap();
     }
 
+    #[cfg(test)]
+    pub(crate) fn scripted_events(&mut self, values: Vec<Value>) {
+        let (sender, events) = mpsc::channel();
+        for value in values {
+            sender.send(value).unwrap();
+        }
+        self.events = events;
+    }
+
     pub(crate) fn request(&mut self, method: &str, params: Value) -> Result<u64, String> {
         log::debug!("Codex request method={method}");
         let id = self.next_id;

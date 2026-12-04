@@ -128,7 +128,7 @@ impl App {
             return Err("Select an issue first".into());
         };
         let name = selected.name.clone();
-        let session = AssistantSession {
+        let mut session = AssistantSession {
             selection,
             prompt: format!(
                 "Work on this GitHub issue in the current workspace using the selected mode.\n\nRepository: {}\nIssue #{}: {}\nURL: {}\n\nIssue description:\n{}",
@@ -148,7 +148,13 @@ impl App {
             };
             let repo = self.repo()?;
             let number = value["number"].as_u64().ok_or("Invalid issue number")?;
-            let metadata = serde_json::json!({"repo":repo,"number":number,"title":string(value,"title"),"base":action.text("base"),"url":string(value,"html_url"),"queued":action.checked("queued")});
+            let metadata = serde_json::json!({"repo":repo,"number":number,"title":string(value,"title"),"base":action.text("base"),"url":string(value,"html_url"),"queued":action.checked("queued"),"phase":if action.checked("queued") {"implementation"} else {"manual"}});
+            if action.checked("queued") {
+                session.prompt.push_str(&format!(
+                    "\n\nValidated implementation plan:\n{}",
+                    action.text("plan")
+                ));
+            }
             self.prepare_issue_branch(host, action, false)?;
             let request = focus_addon_sdk::AgentRequest {
                 key: format!("{}#{number}", repo.slug()),

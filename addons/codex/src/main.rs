@@ -115,6 +115,7 @@ fn main() {
                     tests: vec![],
                     title: String::new(),
                     body: String::new(),
+                    selection: None,
                 }),
                 ..Default::default()
             });

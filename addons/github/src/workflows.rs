@@ -272,57 +272,7 @@ impl App {
         {
             return Err("Automatic branch cleanup is available only for a non-default branch in this repository".into());
         }
-        let mut merged_with_cli = false;
-        if !self.api.no_gh {
-            let reply = host.service(
-                self.context.generation,
-                Service::Run {
-                    program: "gh".into(),
-                    args: vec![
-                        "pr".into(),
-                        "merge".into(),
-                        number.to_string(),
-                        "--repo".into(),
-                        format!("github.com/{}", repo.slug()),
-                        "--auto".into(),
-                        "--squash".into(),
-                        "--match-head-commit".into(),
-                        expected.clone(),
-                    ],
-                    input: None,
-                    credential: true,
-                },
-            )?;
-            if reply.code == "missing_tool" {
-                self.api.no_gh = true;
-            } else {
-                reply.result()?;
-                merged_with_cli = true;
-            }
-        }
-        if !merged_with_cli {
-            let id = string(&value, "node_id");
-            let state = self.api.graphql(host, self.context.generation,
-                "query($id:ID!){node(id:$id){... on PullRequest{isMergeQueueEnabled isInMergeQueue mergeStateStatus}}}", json!({"id":id}))?;
-            let queued = state["node"]["isInMergeQueue"].as_bool() == Some(true);
-            let queue = state["node"]["isMergeQueueEnabled"].as_bool() == Some(true);
-            let clean = state["node"]["mergeStateStatus"].as_str() == Some("CLEAN");
-            if !queued {
-                let mutation = if queue && clean {
-                    "mutation($id:ID!,$sha:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$sha}){mergeQueueEntry{id}}}"
-                } else if !queue && clean {
-                    "mutation($id:ID!,$sha:GitObjectID!){mergePullRequest(input:{pullRequestId:$id,expectedHeadOid:$sha,mergeMethod:SQUASH}){pullRequest{merged}}}"
-                } else {
-                    "mutation($id:ID!,$sha:GitObjectID!){enablePullRequestAutoMerge(input:{pullRequestId:$id,expectedHeadOid:$sha,mergeMethod:SQUASH}){pullRequest{id}}}"
-                };
-                self.api.graphql(
-                    host,
-                    self.context.generation,
-                    mutation,
-                    json!({"id":id,"sha":expected}),
-                )?;
-            }
-        }
+        self.request_merge(host, &repo, &value, &expected)?;
         if cleanup {
             let record = Cleanup {
                 repo: repo.clone(),
@@ -350,6 +300,67 @@ impl App {
             None,
         )?;
         self.detail = Detail::Item { value, pull: true };
+        Ok(())
+    }
+    pub(crate) fn request_merge(
+        &mut self,
+        host: &mut impl Host,
+        repo: &crate::Repo,
+        value: &serde_json::Value,
+        expected: &str,
+    ) -> Result<(), String> {
+        let number = value["number"].as_u64().ok_or("Invalid pull request")?;
+        let mut merged_with_cli = false;
+        if !self.api.no_gh {
+            let reply = host.service(
+                self.context.generation,
+                Service::Run {
+                    program: "gh".into(),
+                    args: vec![
+                        "pr".into(),
+                        "merge".into(),
+                        number.to_string(),
+                        "--repo".into(),
+                        format!("github.com/{}", repo.slug()),
+                        "--auto".into(),
+                        "--squash".into(),
+                        "--match-head-commit".into(),
+                        expected.into(),
+                    ],
+                    input: None,
+                    credential: true,
+                },
+            )?;
+            if reply.code == "missing_tool" {
+                self.api.no_gh = true;
+            } else {
+                reply.result()?;
+                merged_with_cli = true;
+            }
+        }
+        if !merged_with_cli {
+            let id = string(value, "node_id");
+            let state = self.api.graphql(host, self.context.generation,
+                "query($id:ID!){node(id:$id){... on PullRequest{isMergeQueueEnabled isInMergeQueue mergeStateStatus}}}", json!({"id":id}))?;
+            let queued = state["node"]["isInMergeQueue"].as_bool() == Some(true);
+            let queue = state["node"]["isMergeQueueEnabled"].as_bool() == Some(true);
+            let clean = state["node"]["mergeStateStatus"].as_str() == Some("CLEAN");
+            if !queued {
+                let mutation = if queue && clean {
+                    "mutation($id:ID!,$sha:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$sha}){mergeQueueEntry{id}}}"
+                } else if !queue && clean {
+                    "mutation($id:ID!,$sha:GitObjectID!){mergePullRequest(input:{pullRequestId:$id,expectedHeadOid:$sha,mergeMethod:SQUASH}){pullRequest{merged}}}"
+                } else {
+                    "mutation($id:ID!,$sha:GitObjectID!){enablePullRequestAutoMerge(input:{pullRequestId:$id,expectedHeadOid:$sha,mergeMethod:SQUASH}){pullRequest{id}}}"
+                };
+                self.api.graphql(
+                    host,
+                    self.context.generation,
+                    mutation,
+                    json!({"id":id,"sha":expected}),
+                )?;
+            }
+        }
         Ok(())
     }
     pub(crate) fn check_cleanup(&mut self, host: &mut impl Host) -> Result<(), String> {
