@@ -18,6 +18,7 @@ fn help_exits_without_runtime_dependencies_or_state_files() {
                 .env_remove("FOCUS_EDITOR_SERVER_USERNAME")
                 .env_remove("FOCUS_EDITOR_SERVER_PASSWORD")
                 .env("PATH", "")
+                .env("FOCUS_TEST_DATA_HOME", data.path())
                 .env("XDG_DATA_HOME", data.path())
                 .env("XDG_CONFIG_HOME", data.path())
                 .output()

@@ -27,6 +27,7 @@ use eframe::egui;
 
 pub fn editor_main() -> Result<(), Box<dyn std::error::Error>> {
     let result = run();
+    terminal::finish_shutdown();
     if result.is_err() {
         log::error!("Application terminated with an error");
     }

@@ -176,7 +176,7 @@ jobs:
           done
   summary:
     name: CI summary
-    needs: [changes, tooling, test, container-smoke]
+    needs: [changes, tooling, test, test-macos, container-smoke]
     if: always()
     runs-on: ubuntu-24.04
     steps:

@@ -2,8 +2,9 @@
 use std::{io, path::PathBuf};
 pub(crate) fn data_root() -> io::Result<PathBuf> {
     // Subprocess fixtures must also be isolated on macOS, where XDG_DATA_HOME
-    // does not change dirs::data_local_dir(). Never enable this in shipped builds.
-    #[cfg(test)]
+    // does not change dirs::data_local_dir(). Debug binaries are also exercised
+    // by integration tests; optimized release binaries never accept this override.
+    #[cfg(any(test, debug_assertions))]
     if let Some(root) = std::env::var_os("FOCUS_TEST_DATA_HOME") {
         return Ok(PathBuf::from(root).join("focus-editor"));
     }

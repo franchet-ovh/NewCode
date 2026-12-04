@@ -8,6 +8,16 @@ impl Session {
         Self(Terminal::spawn(command, cwd, egui::Context::default()).unwrap())
     }
 }
+impl Drop for Session {
+    fn drop(&mut self) {
+        let pid = self.0.process_id();
+        self.0.close();
+        if let Some(pid) = pid {
+            wait_reaped(pid);
+        }
+    }
+}
+
 fn wait_for(terminal: &mut Terminal, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -105,6 +115,42 @@ fn session_drop_stops_a_quiet_reader_and_reaps_a_child_ignoring_hangup() {
     drop(session);
     assert!(start.elapsed() < Duration::from_secs(2));
     assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
+}
+
+#[test]
+fn closing_returns_before_hangup_grace_and_closes_a_retained_pty() {
+    use egui_tty::Tty;
+    let mut session = Session::new("trap '' HUP; printf READY; exec /bin/cat", None);
+    wait_for(&mut session.0, "READY");
+    let pid = session.0.process_id().unwrap();
+    let pty = session.0.pty.clone();
+    let started = Instant::now();
+    session.0.close();
+    assert!(started.elapsed() < Duration::from_millis(200));
+    assert!(pty.write(b"after closing").is_err());
+    session.0.close(); // Closing twice must not start another shutdown worker.
+    wait_reaped(pid);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while pty.master.lock().unwrap().is_some() {
+        assert!(Instant::now() < deadline, "Retained PTY was not closed");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(pty.resize(80, 24).is_err());
+}
+
+#[test]
+fn startup_failure_reaps_a_child_without_a_reader_to_drain_output() {
+    let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+    let mut command = CommandBuilder::new("/bin/sh");
+    command.args(["-c", "while :; do printf output; done"]);
+    let child = pair.slave.spawn_command(command).unwrap();
+    let pid = child.process_id().unwrap();
+    drop(pair.slave);
+    thread::sleep(Duration::from_millis(80));
+    let started = Instant::now();
+    reap_after_close(child, Some(pair.master));
+    assert!(started.elapsed() < Duration::from_millis(200));
+    wait_reaped(pid);
 }
 
 #[test]

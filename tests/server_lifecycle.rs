@@ -29,7 +29,9 @@ fn wait<T>(mut check: impl FnMut() -> Option<T>) -> T {
 fn command(binary: &str, root: &Path) -> Command {
     let mut command = Command::new(binary);
     command
-        .env("XDG_DATA_HOME", root.join("data"))
+        .env("FOCUS_TEST_DATA_HOME", root.join("data"))
+        // Keep XDG separate to exercise the fixture override even on Linux.
+        .env("XDG_DATA_HOME", root.join("unused-xdg-data"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("SHELL", "/bin/sh")
         .env("PATH", "/no-browser-installed")
@@ -211,7 +213,8 @@ fn edit(server: &Gateway, id: &str, epoch: u64, text: &str) {
 #[test]
 fn separate_server_launches_and_reattaches_persistent_editors() {
     let root = tempfile::tempdir().unwrap();
-    let root = root.path();
+    let canonical_root = root.path().canonicalize().unwrap();
+    let root = canonical_root.as_path();
     fs::write(
         root.join("server.toml"),
         "username='smoke'\npassword='fixture-password'\n",
@@ -390,7 +393,9 @@ fn separate_server_launches_and_reattaches_persistent_editors() {
     edit(&server, &b_editor, b_epoch, "saved after restart ✓");
     let pid_file = root.join("shell.pid");
     let mut events = pointer(600.0, 720.0);
-    events.push(json!({"Text":format!("printf $$ > '{}'; /bin/sleep 120",pid_file.display())}));
+    // The editor must finish its shutdown worker before exiting, including a
+    // child that cannot be stopped by the PTY's automatic SIGHUP alone.
+    events.push(json!({"Text":format!("trap '' HUP; printf $$ > '{}'; exec /bin/sleep 120",pid_file.display())}));
     events.extend(key("Enter", false));
     frame(&server, &b_editor, b_epoch, events);
     let shell_pid: i32 = wait(|| {
