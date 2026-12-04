@@ -2,6 +2,9 @@
 use eframe::egui::{self, Color32, FontId, Stroke};
 pub(crate) use focus_addon_support::ui_theme::*;
 
+mod menu;
+pub(crate) use menu::{menu_button, menu_item};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Appearance {

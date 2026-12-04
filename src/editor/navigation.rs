@@ -359,17 +359,14 @@ fn folder_menu(
                 if entry.directory && entry.symlink {
                     ui.add_enabled(
                         false,
-                        focus_addon_support::ui_theme::control_button(format!(
-                            "{} / (symlink)",
-                            entry.name
-                        )),
+                        crate::ui_theme::menu_item(format!("{} / (symlink)", entry.name)),
                     );
                 } else if entry.directory {
-                    ui.menu_button(format!("{} /", entry.name), |ui| {
+                    theme::menu_button(ui, format!("{} /", entry.name), |ui| {
                         folder_menu(ui, &entry.path, depth + 1, open, cache)
                     });
                 } else if ui
-                    .add(focus_addon_support::ui_theme::control_button(&entry.name))
+                    .add(crate::ui_theme::menu_item(&entry.name))
                     .on_hover_text(entry.path.display().to_string())
                     .clicked()
                 {
@@ -408,11 +405,7 @@ fn symbol_picker(nav: &mut Navigation, ui: &mut egui::Ui, output: &lsp::Output) 
     }
     if !output.ready {
         ui.label(&output.status);
-        if nav.client.can_retry()
-            && ui
-                .add(focus_addon_support::ui_theme::control_button("Retry"))
-                .clicked()
-        {
+        if nav.client.can_retry() && ui.add(crate::ui_theme::menu_item("Retry")).clicked() {
             nav.client.retry();
         }
         return None;
@@ -475,7 +468,7 @@ fn symbol_picker(nav: &mut Navigation, ui: &mut egui::Ui, output: &lsp::Output) 
             let symbol = &output.symbols[*index];
             let text = format!("{} {} · {}", kind(symbol.kind), qualified, symbol.line);
             if ui
-                .add(egui::Button::selectable(row == nav.selected, text).truncate())
+                .add(crate::ui_theme::menu_item(text).checked(row == nav.selected))
                 .clicked()
             {
                 target = Some(symbol.target);

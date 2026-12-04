@@ -163,19 +163,18 @@ impl GitUi {
                                     if ui
                                         .add_enabled(
                                             snapshot.root.join(&change.path).is_file(),
-                                            focus_addon_support::ui_theme::control_button(
-                                                "Open file",
-                                            ),
+                                            crate::ui_theme::menu_item("Open file"),
                                         )
                                         .clicked()
                                     {
                                         open = Some(snapshot.root.join(&change.path));
                                         ui.close();
                                     }
+                                    ui.separator();
                                     if ui
                                         .add_enabled(
                                             !busy,
-                                            focus_addon_support::ui_theme::control_button(
+                                            crate::ui_theme::menu_item(
                                                 if group.side().is_staged() {
                                                     "Unstage file"
                                                 } else {

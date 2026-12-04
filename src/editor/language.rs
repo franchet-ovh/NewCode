@@ -79,9 +79,7 @@ impl EditorApp {
     pub(super) fn language_context_menu(&mut self, response: &egui::Response) {
         response.context_menu(|ui| {
             if ui
-                .add(focus_addon_support::ui_theme::control_button(
-                    "Format Document",
-                ))
+                .add(crate::ui_theme::menu_item("Format Document"))
                 .clicked()
             {
                 let config = self.indent_config();
@@ -98,7 +96,14 @@ impl EditorApp {
                     ui.label("Language provider");
                     for (id, name) in providers {
                         if ui
-                            .add(focus_addon_support::ui_theme::control_button(name))
+                            .add(
+                                crate::ui_theme::menu_item(name).checked(
+                                    self.addons
+                                        .language
+                                        .as_ref()
+                                        .is_some_and(|provider| provider.addon == id),
+                                ),
+                            )
                             .clicked()
                         {
                             if let Some(extension) = path.extension().and_then(|e| e.to_str()) {

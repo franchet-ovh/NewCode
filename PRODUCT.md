@@ -10,6 +10,8 @@ The left activity bar selects Explorer, Search, or Source Control. The center di
 
 The approved design in `ui-mocks/ui-upgrade.html` uses shared semantic components throughout the editor and bundled addons: readable typography, 34px standard controls, rounded corners, labeled fields, grouped forms, selected navigation, cards, and status feedback. Appearance selects Nord Light or Nord Dark and is saved per workspace, defaulting to light. Compact screens retain touch-sized controls and panel navigation. Existing desktop pane placement and lifecycle behavior are preserved. Bundled addons inherit resolved appearance through the surface theme contract; declarative widgets carry optional semantic presentation metadata.
 
+Editor dropdowns and context menus use flat, full-width rows with aligned labels and shortcut hints, checkmarks for current choices, disabled unavailable actions, and separators between action groups. Menus support keyboard focus/navigation and activation, Escape, and outside-click dismissal. Long labels truncate with full-text tooltips; narrow viewports retain touch-sized rows and scrolling menus. Toolbar and dialog buttons retain their existing presentation.
+
 ## Explorer and documents
 
 - Single-click Explorer files to open one replaceable preview tab. Double-click an Explorer file or its tab to keep it permanently; editing also pins it. Use italic preview labels with an explanatory tooltip. Selecting a permanent file activates its existing tab. An optional launch directory selects the workspace.

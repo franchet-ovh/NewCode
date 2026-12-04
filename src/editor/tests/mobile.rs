@@ -406,3 +406,59 @@ fn addon_rows_are_visible_and_selectable_in_the_phone_drawer() {
     );
     assert!(!app.mobile.drawer_open);
 }
+
+#[test]
+fn compact_more_menu_uses_submenu_rows_and_preserves_edit_actions_in_both_themes() {
+    let position = |output: &egui::FullOutput, label: &str| {
+        output.shapes.iter().find_map(|clipped| {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                let center = text.pos + text.galley.size() * 0.5;
+                if text.galley.job.text == label && clipped.clip_rect.contains(center) {
+                    return Some(center);
+                }
+            }
+            None
+        })
+    };
+    for appearance in [
+        crate::ui_theme::Appearance::Light,
+        crate::ui_theme::Appearance::Dark,
+    ] {
+        let ctx = egui::Context::default();
+        crate::ui_theme::apply(&ctx, appearance);
+        let mut app = test_app();
+        let original = app.buffer.clone();
+        let size = egui::vec2(390.0, 844.0);
+        frame(&mut app, &ctx, size, vec![]);
+        let output = frame(&mut app, &ctx, size, vec![]);
+        let more = position(&output, "More").unwrap();
+        click(&mut app, &ctx, more);
+        frame(&mut app, &ctx, size, vec![]);
+        let output = frame(&mut app, &ctx, size, vec![]);
+        let edit = position(&output, "Edit").unwrap();
+        click(&mut app, &ctx, edit);
+        frame(&mut app, &ctx, size, vec![]);
+        let output = frame(&mut app, &ctx, size, vec![]);
+        let find = position(&output, "Find in File").expect("Edit submenu should offer Find");
+        for label in [
+            "Copy",
+            "Paste",
+            "Select All",
+            "Ctrl+C",
+            "Ctrl+V",
+            "Ctrl+A",
+            "Ctrl+F",
+        ] {
+            assert!(position(&output, label).is_some(), "missing {label}");
+        }
+        assert!(ctx.globally_used_rect().right() <= size.x + 1.0);
+        assert!(ctx.globally_used_rect().bottom() <= size.y + 1.0);
+        click(&mut app, &ctx, find);
+        assert!(app.find_open);
+        assert_eq!(app.buffer, original);
+        assert!(app.dirty);
+        let output = frame(&mut app, &ctx, size, vec![]);
+        assert!(position(&output, "Edit").is_none());
+        assert!(position(&output, "Copy").is_none());
+    }
+}

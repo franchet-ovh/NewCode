@@ -124,7 +124,7 @@ impl EditorApp {
             if ui
                 .add_enabled(
                     !self.dev_container.busy(),
-                    focus_addon_support::ui_theme::control_button("Attach to container…"),
+                    crate::ui_theme::menu_item("Attach to container…"),
                 )
                 .clicked()
             {

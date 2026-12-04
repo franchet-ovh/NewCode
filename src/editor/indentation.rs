@@ -198,9 +198,7 @@ impl EditorApp {
     }
     pub(super) fn indentation_menu(&mut self, ui: &mut egui::Ui) {
         if ui
-            .add(focus_addon_support::ui_theme::control_button(
-                "Indentation Settings…",
-            ))
+            .add(crate::ui_theme::menu_item("Indentation Settings…"))
             .clicked()
         {
             self.indentation.open = true;
@@ -211,10 +209,7 @@ impl EditorApp {
             ("Convert Indentation to Tabs", false),
         ] {
             if ui
-                .add_enabled(
-                    self.document_active(),
-                    focus_addon_support::ui_theme::control_button(label),
-                )
+                .add_enabled(self.document_active(), crate::ui_theme::menu_item(label))
                 .clicked()
             {
                 self.apply_indent_action(ui.ctx(), Action::Convert { spaces }, None);
