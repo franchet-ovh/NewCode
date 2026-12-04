@@ -113,6 +113,10 @@ pub struct Catalog {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Package {
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub background_agents: bool,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -449,7 +453,27 @@ impl Action {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Service {
-    /// Editor-owned isolated issue jobs; credentials stay in host services.
+    /// Restricted to Agents: remove a published job and safely forget its worktree.
+    RemoveAgentJob {
+        id: String,
+    },
+    /// Cancel the Agents addon’s outstanding preparation fetch.
+    CancelAgentFetch,
+    /// Configured background harness; separate from foreground assistant selection.
+    AgentHarness,
+    /// Restricted to the Agents addon; tokens never leave the host.
+    AgentFetch {
+        owner: String,
+        workspace: PathBuf,
+        remote: String,
+        branch: String,
+    },
+    OpenWorkspace {
+        path: PathBuf,
+    },
+    ManageAddons,
+
+    /// Addon-owned isolated issue jobs; credentials stay in host services.
     Agents,
     StartAgent {
         request: AgentRequest,
@@ -756,6 +780,8 @@ mod tests {
     #[test]
     fn catalog_rejects_duplicate_packages_and_unsafe_archive_names() {
         let package = Package {
+            category: String::new(),
+            background_agents: false,
             id: "example".into(),
             name: "Example".into(),
             description: String::new(),

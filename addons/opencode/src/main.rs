@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
 };
+mod agent_worker;
 mod logging;
 mod opencode_server;
 mod opencode_ui;
@@ -124,6 +125,14 @@ fn main() {
                 std::env::set_var("PATH", path);
             }
         }
+    }
+    if std::env::args().nth(1).as_deref() == Some("--agent-worker") {
+        // Startup only: keep the server in the outer worker's process group.
+        unsafe {
+            std::env::set_var("FOCUS_AGENT_WORKER", "1");
+        }
+        focus_addon_support::agent::entrypoint(agent_worker::run);
+        return;
     }
     if std::env::args().any(|arg| arg == "--version") {
         println!("focus-addon-opencode {}", env!("CARGO_PKG_VERSION"));

@@ -289,3 +289,18 @@ Declarative widgets retain protocol v1. Optional metadata supplies semantic role
 - `Row.layout`: `wrap` (default), `stack`, `card`, or responsive `columns`.
 
 Use the `Widget` builder methods to compose these elements. Omitted metadata keeps existing widgets valid; older hosts ignore the additional fields. Reactive inputs send the existing Action with current values; keep handlers local for filtering loaded results. The host retains edits during busy updates and submits the latest value when ready. Constructors and direct Rust variant initializers must include the new metadata fields when rebuilding against this SDK.
+
+
+### Agents and background harnesses
+
+Agents is an independent host addon (`agents`, category `IA Tools`), using the normal left-panel surface protocol. The editor routes `Agents`, `AgentHarness`, `StartAgent`, `AgentUpdate`, and `AgentGit` services to it as authenticated `agents.call` requests (`AgentCall`). The envelope supplies the caller ID and workspace; these are never accepted from the original caller's payload. Missing/disabled Agents produces a service error.
+
+The editor sends `agents.environment` when installed harnesses or workspace configuration change. Harnesses are discovered by `IA Harness` category and `background_agents` capability. The resolved environment contains the central job root, installed executable paths, non-secret settings, and live capabilities. The `harness` workspace setting selects new jobs; recorded harness IDs remain authoritative for retries. Agents remains on the host when a foreground workspace uses a container.
+
+Workers implement `--agent-worker`, accepting one `AgentWorkerInput` on stdin and emitting bounded JSON-line `AgentWorkerEvent` records on stdout. Codex and OpenCode share prompt, result schema/validation, process ownership, and error handling through `focus_addon_support::agent`; only backend session/command translation differs. The shared `Worker` and `entrypoint` maintain a lifeline that terminates the worker group when its owner disappears. Surface panels can implement `Panel::service` and use `Panel::host` for asynchronous host calls; blocking calls belong on background threads.
+
+Agents owns records, worktrees, cancellation, retries, and publication leases. `AgentGit` returns a validated `AgentGitContext`; the editor executes Git with the original caller’s credential scope and rechecks branch and fingerprint. The restricted `AgentFetch` service permits Agents to fetch on behalf of an enabled source addon without receiving its Git token. `OpenWorkspace` uses the editor's existing unsaved-edit transition flow; `ManageAddons` opens harness setup. Release catalog packages optionally expose `category` and `background_agents` for setup discovery; older catalogs remain readable.
+
+Agents declares the Codex/OpenCode provider environment allowlist so supervised harness workers can inherit their normal CLI authentication. This is separate from GitHub tokens held by host credential services.
+
+Published-job removal uses the Agents-only `RemoveAgentJob` host service. The addon owns confirmation and asynchronous UI state; the host retains the cross-editor registry checks, Git mutation locks, guarded worktree removal, and workspace-hub cleanup. Failed removal keeps the job available to retry and preserves local changes and saved addon settings.

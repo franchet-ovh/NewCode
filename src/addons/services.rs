@@ -4,9 +4,9 @@ use crate::dev_container::Runtime;
 use base64::Engine;
 use focus_addon_sdk::{GitOperation, Manifest, Service, ServiceReply};
 use std::{
-    io::{Read, Write},
+    io::Read,
     path::Path,
-    process::{Command, Stdio},
+    process::Command,
     time::{Duration, Instant},
 };
 
@@ -33,8 +33,16 @@ pub(super) fn execute(
 ) -> ServiceReply {
     let started = Instant::now();
     let reply = match service {
+        Service::RemoveAgentJob { .. }
+        | Service::AgentFetch { .. }
+        | Service::CancelAgentFetch
+        | Service::ManageAddons
+        | Service::OpenWorkspace { .. } => {
+            ServiceReply::error("host", "Must be routed by the editor")
+        }
         Service::Assistants
         | Service::StartAssistant { .. }
+        | Service::AgentHarness
         | Service::Agents
         | Service::StartAgent { .. }
         | Service::AgentGit { .. }
@@ -193,118 +201,7 @@ fn http(
     request().unwrap_or_else(|error| ServiceReply::error("http", error))
 }
 
-pub(super) fn scrub(text: &str, secret: Option<&str>) -> String {
-    let mut text = text.to_owned();
-    if let Some(secret) = secret.filter(|s| !s.is_empty()) {
-        text = text.replace(secret, "[redacted]");
-        let basic =
-            base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{secret}"));
-        text = text.replace(&basic, "[redacted]");
-    }
-    for secret in crate::logging::redaction::environment_secrets() {
-        text = text.replace(&secret, "[redacted]");
-    }
-    text
-}
-
-fn run(command: Command, input: Option<String>, secret: Option<&str>) -> ServiceReply {
-    run_cancelled(command, input, secret, None)
-}
-pub(super) fn run_cancelled(
-    mut command: Command,
-    input: Option<String>,
-    secret: Option<&str>,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> ServiceReply {
-    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
-        return ServiceReply::error("cancelled", "Agent cancelled");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setpgid(0, 0) == -1 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
-    }
-    let mut child = match command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return ServiceReply::error("missing_tool", "Required executable is not installed");
-        }
-        Err(_) => return ServiceReply::error("spawn", "Cannot start the requested executable"),
-    };
-    let process_group = child.id();
-    let stdin = child.stdin.take();
-    let input_thread = std::thread::spawn(move || {
-        if let (Some(mut stdin), Some(input)) = (stdin, input) {
-            let _ = stdin.write_all(input.as_bytes());
-        }
-    });
-    fn capture(stream: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = stream
-                .take((focus_addon_sdk::MAX_MESSAGE + 1) as u64)
-                .read_to_end(&mut bytes);
-            bytes
-        })
-    }
-    let stdout = capture(child.stdout.take().unwrap());
-    let stderr = capture(child.stderr.take().unwrap());
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None)
-                if start.elapsed() < Duration::from_secs(120)
-                    && !cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) =>
-            {
-                std::thread::sleep(Duration::from_millis(25))
-            }
-            _ => {
-                #[cfg(unix)]
-                unsafe {
-                    libc::kill(-(process_group as i32), libc::SIGKILL);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    // Helpers retaining inherited pipes must not keep a finished job's readers alive.
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(-(process_group as i32), libc::SIGKILL);
-    }
-    let _ = input_thread.join();
-    let out = stdout.join().unwrap_or_default();
-    let err = stderr.join().unwrap_or_default();
-    if out.len() > focus_addon_sdk::MAX_MESSAGE || err.len() > focus_addon_sdk::MAX_MESSAGE {
-        return ServiceReply::error("size", "Tool output exceeded the addon size limit");
-    }
-    match status {
-        Some(status) if status.success() => {
-            ServiceReply::success(scrub(&String::from_utf8_lossy(&out), secret))
-        }
-        Some(_) => ServiceReply::error("command", scrub(&String::from_utf8_lossy(&err), secret)),
-        None => ServiceReply::error(
-            "timeout",
-            "Operation timed out. Check the remote state before retrying a write.",
-        ),
-    }
-}
+pub(super) use focus_addon_support::agent::{run, run_cancelled, scrub};
 
 #[cfg(test)]
 mod tests {

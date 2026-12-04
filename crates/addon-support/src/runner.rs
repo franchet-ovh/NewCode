@@ -8,6 +8,12 @@ use focus_addon_sdk::{
 use std::{io::BufReader, sync::mpsc, time::Duration};
 
 pub trait Panel {
+    fn host(&mut self, _host: crate::host::Host) {}
+    fn notification(&mut self, _method: &str, _params: serde_json::Value, _ctx: &egui::Context) {}
+    fn service(&mut self, _call: focus_addon_sdk::AgentCall, _ctx: &egui::Context) -> ServiceReply {
+        ServiceReply::error("unsupported", "This addon does not provide agent services")
+    }
+
     fn persistent_state(&self) -> Option<serde_json::Value> {
         None
     }
@@ -35,6 +41,8 @@ pub fn run(mut panel: impl Panel) -> Result<(), String> {
             writeln!(buf, "{} {}", record.level(), record.args())
         })
         .try_init();
+    let mut bridge = crate::host::Bridge::new();
+    panel.host(bridge.host.clone());
     let ctx = egui::Context::default();
     ui_theme::apply(&ctx);
     let (tx, rx) = mpsc::sync_channel(128);
@@ -52,6 +60,7 @@ pub fn run(mut panel: impl Panel) -> Result<(), String> {
     let mut last_capabilities = None;
     let mut last_data = None;
     loop {
+        bridge.flush(&mut output)?;
         let message = match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(m) => m,
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -78,6 +87,7 @@ pub fn run(mut panel: impl Panel) -> Result<(), String> {
                 let context: Context =
                     serde_json::from_value(params["context"].clone()).map_err(|e| e.to_string())?;
                 generation = context.generation;
+                bridge.generation(generation);
                 panel.context(context, &ctx);
             }
             Some("context.changed") => {
@@ -86,6 +96,7 @@ pub fn run(mut panel: impl Panel) -> Result<(), String> {
                 let context: Context = serde_json::from_value(message.params.unwrap_or_default())
                     .map_err(|e| e.to_string())?;
                 generation = context.generation;
+                bridge.generation(generation);
                 ctx.memory_mut(|m| *m = Default::default());
                 panel.context(context, &ctx);
             }
@@ -108,6 +119,18 @@ pub fn run(mut panel: impl Panel) -> Result<(), String> {
                         .map_err(|e| e.to_string())?;
                 }
             }
+            Some("agents.call") => {
+                if let Some(id) = message.id {
+                    let reply = serde_json::from_value(message.params.unwrap_or_default())
+                        .map(|call| panel.service(call, &ctx))
+                        .unwrap_or_else(|e| {
+                            ServiceReply::error("agent", format!("Invalid service: {e}"))
+                        });
+                    write_message(&mut output, &Message::response(id, reply))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            None => bridge.reply(message),
             Some("surface.input") => {
                 let input: surface::Input =
                     serde_json::from_value(message.params.unwrap_or_default())
@@ -132,7 +155,10 @@ pub fn run(mut panel: impl Panel) -> Result<(), String> {
                 )?;
                 break;
             }
-            _ => panel.tick(&ctx),
+            Some(method) => {
+                panel.notification(method, message.params.unwrap_or_default(), &ctx);
+                panel.tick(&ctx);
+            }
         }
         report(
             &panel,

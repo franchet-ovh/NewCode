@@ -1,0 +1,16 @@
+id = "agents"
+name = "Agents"
+category = "IA Tools"
+version = "0.7.4"
+editor_version_req = ">=0.7.4, <0.8.0"
+protocol = 1
+execution = "host"
+executable = "focus-addon-agents"
+icon = "icon.png"
+panel = "left"
+ui = "surface"
+enabled_by_default = true
+description = "Isolated background agents using your selected IA Harness."
+
+# Provider credentials are inherited by workers; GitHub credentials stay in host services.
+environment = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "CODEX_HOME", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENCODE_API_KEY", "OPENCODE_SERVER_PASSWORD", "OPENCODE_SERVER_USERNAME", "XDG_DATA_HOME"]

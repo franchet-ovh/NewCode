@@ -2,6 +2,20 @@
   "schema": 1,
   "addons": [
     {
+      "id": "agents",
+      "path": "addons/agents",
+      "versions": [
+        {
+          "version": "0.7.4",
+          "release": "addon_agents_0.7.4",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.7.4, <0.8.0",
+          "packages": []
+        }
+      ]
+    },
+    {
       "id": "codex",
       "path": "addons/codex",
       "versions": [

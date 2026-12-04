@@ -35,9 +35,9 @@ impl App {
         let caps = self
             .assistants
             .iter()
-            .find(|a| a.id == "codex" && a.enabled)
+            .find(|a| a.id == record.request.assistant && a.enabled)
             .and_then(|a| a.capabilities.as_ref())
-            .ok_or("Codex catalog unavailable")?;
+            .ok_or("Recorded harness catalog unavailable")?;
         caps.validate(selection)?;
         if selection.mode == "plan" {
             return Err("Plan must recommend an implementation mode".into());

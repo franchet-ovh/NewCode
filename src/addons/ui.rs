@@ -100,6 +100,14 @@ impl Addons {
         if addon.working || addon.process.as_ref().is_none_or(|p| !p.ready) {
             ui.spinner();
         }
+        if addon.manifest.ui == focus_addon_sdk::Presentation::Surface {
+            if let Some(process) = &addon.process {
+                if let Err(error) = addon.surface.draw(ui, process, self.context.generation) {
+                    addon.error = Some(error);
+                }
+            }
+            return;
+        }
         let mut action = None;
         egui::ScrollArea::vertical()
             .id_salt(("addon-sidebar", &id))

@@ -1,4 +1,4 @@
-//! Background assistant jobs owned by the editor, independent of the visible workspace.
+//! Background assistant jobs owned by the Agents addon, independent of the visible workspace.
 use crate::{AssistantSelection, AssistantSession};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -48,6 +48,8 @@ pub struct AgentRecord {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentWorkerInput {
+    #[serde(default)]
+    pub settings: Value,
     pub resume: Option<String>,
     pub directory: PathBuf,
     pub writable_roots: Vec<PathBuf>,
@@ -60,4 +62,37 @@ pub struct AgentWorkerEvent {
     pub message: Option<String>,
     pub session_id: Option<String>,
     pub result: Option<AgentResult>,
+}
+
+/// Installed host harness, resolved by the editor (never from repository code).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentHarness {
+    pub manifest: crate::Manifest,
+    pub executable: PathBuf,
+    pub enabled: bool,
+    pub state: Value,
+    #[serde(default)]
+    pub capabilities: Option<crate::AssistantCapabilities>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AgentEnvironment {
+    pub root: PathBuf,
+    pub harnesses: Vec<AgentHarness>,
+    pub sources: Vec<crate::Manifest>,
+    pub selected: String,
+}
+/// Authenticated service envelope created only by the editor.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentCall {
+    pub owner: String,
+    pub workspace: Option<PathBuf>,
+    pub service: crate::Service,
+    pub environment: AgentEnvironment,
+}
+/// Validated publication scope; credentials and execution remain in the editor.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentGitContext {
+    pub workspace: PathBuf,
+    pub branch: String,
+    pub fingerprint: Option<String>,
 }

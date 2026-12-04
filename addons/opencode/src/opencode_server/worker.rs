@@ -52,7 +52,9 @@ fn serve(
         }
         let program = executable(cwd, binary_path);
         let mut command = server_command(cwd, &program);
-        command.process_group(0);
+        if std::env::var_os("FOCUS_AGENT_WORKER").is_none() {
+            command.process_group(0);
+        }
         let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

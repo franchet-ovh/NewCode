@@ -57,6 +57,9 @@ impl EditorApp {
         self.addons
             .apply_settings(&self.settings.addon_enabled, &self.settings.addon_state);
         self.addons.manager_tick(ctx, &self.settings.addon_enabled);
+        if let Some(path) = self.addons.take_open_workspace() {
+            self.request_workspace(path);
+        }
         self.addons.sync(
             self.settings.workspace.as_deref(),
             self.dev_container.runtime(),

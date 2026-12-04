@@ -29,7 +29,7 @@ impl Addons {
     fn installed_assistants(&self) -> Vec<InstalledAssistant> {
         self.entries
             .iter()
-            .filter(|a| matches!(a.manifest.id.as_str(), "codex" | "opencode"))
+            .filter(|a| a.manifest.category == "IA Harness")
             .map(|a| InstalledAssistant {
                 id: a.manifest.id.clone(),
                 name: a.manifest.name.clone(),
@@ -262,6 +262,12 @@ for line in sys.stdin:
                 manifest: Manifest {
                     id: id.into(),
                     name: id.into(),
+                    category: if id == "github" {
+                        "Source Control"
+                    } else {
+                        "IA Harness"
+                    }
+                    .into(),
                     executable: "program".into(),
                     panel: if id == "github" {
                         focus_addon_sdk::Panel::Left

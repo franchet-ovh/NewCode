@@ -9,10 +9,7 @@ fn addon_manager_is_the_fourth_activity_and_preserves_file_tabs() {
     let mut app = test_app();
     let files = app.open_files.clone();
     let buffer = app.buffer.clone();
-    for (y, expected) in [
-        (173.0, SidebarMode::AddonManager),
-        (221.0, SidebarMode::Agents),
-    ] {
+    for (y, expected) in [(173.0, SidebarMode::AddonManager)] {
         let mut frame = |events: Vec<egui::Event>| {
             let _ = crate::test_frame(
                 &ctx,

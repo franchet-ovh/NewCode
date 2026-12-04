@@ -1,4 +1,4 @@
-//! Label-driven queue. Coding runs in editor-owned worktrees, publication stays here.
+//! Label-driven queue. Coding runs in addon-owned worktrees, publication stays here.
 use crate::{
     App, Detail, Repo,
     api::{Host, segment, string},
@@ -51,7 +51,7 @@ fn implementation_mode(caps: &AssistantCapabilities) -> Result<String, String> {
         .find(|m| m.id == "default")
         .or_else(|| caps.modes.iter().find(|m| m.id != "plan"))
         .map(|m| m.id.clone())
-        .ok_or("Codex has no implementation mode".into())
+        .ok_or("Selected harness has no implementation mode".into())
 }
 pub(crate) const SKILL: &str = include_str!("../skills/solve-issue/SKILL.md");
 impl App {
@@ -297,7 +297,7 @@ impl App {
         }) {
             if record.request.metadata["phase"] == "plan"
                 && !self.assistants.iter().any(|a| {
-                    a.id == "codex"
+                    a.id == record.request.assistant
                         && a.enabled
                         && a.capabilities
                             .as_ref()
@@ -349,10 +349,13 @@ impl App {
         {
             return Ok(());
         }
+        let harness = host
+            .service(self.context.generation, Service::AgentHarness)?
+            .result()?;
         let Some(caps) = self
             .assistants
             .iter()
-            .find(|a| a.id == "codex" && a.enabled)
+            .find(|a| a.id == harness && a.enabled)
             .and_then(|a| a.capabilities.clone())
             .filter(|c| !c.models.is_empty())
         else {
@@ -415,13 +418,13 @@ impl App {
                         caps.validate(&selection)?;
                         let request = AgentRequest {
                             key: plan_key,
-                            assistant: "codex".into(),
+                            assistant: harness.clone(),
                             remote: repo.remote.clone(),
                             branch: String::new(),
                             session: AssistantSession {
                                 selection,
                                 prompt: format!(
-                                    "Repository: {}\nIssue #{number}: {}\nURL: {}\nIssue description:\n{}\n\nLive Codex capabilities (use exact IDs for the implementation selection):\n{}",
+                                    "Repository: {}\nIssue #{number}: {}\nURL: {}\nIssue description:\n{}\n\nLive harness capabilities (use exact IDs for the implementation selection):\n{}",
                                     repo.slug(),
                                     string(issue, "title"),
                                     string(issue, "html_url"),
@@ -448,10 +451,10 @@ impl App {
                     let previous_branch = self.branch.clone();
                     let previous_assistant = self.assistant.clone();
                     let previous_selection = self.assistant_selection.clone();
-                    self.assistant = "codex".into();
+                    self.assistant = harness.clone();
                     self.assistant_selection = selection;
                     let action = Action {generation:self.context.generation, id:"issue_assistant".into(), values:serde_json::from_value(json!({
-                        "assistant":"codex","branch":branch,"base":string(&self.metadata,"_base"),"reuse":true,"isolated":true,"queued":true,
+                        "assistant":harness,"branch":branch,"base":string(&self.metadata,"_base"),"reuse":true,"isolated":true,"queued":true,
                         "plan":plan.and_then(|r| r.result.as_ref()).map(|r| r.body.clone()).unwrap_or_default()
                     })).unwrap()};
                     let result = self.issue_assistant(host, &action);

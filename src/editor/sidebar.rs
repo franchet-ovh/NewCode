@@ -112,11 +112,6 @@ impl EditorApp {
                     ui.spacing_mut().item_spacing.y = 4.0;
                 }
                 match self.sidebar_mode {
-                    SidebarMode::Agents => {
-                        if let Some(path) = self.addons.agents_ui(ui) {
-                            self.request_workspace(path);
-                        }
-                    }
                     SidebarMode::AddonManager => self
                         .addons
                         .manager_sidebar(ui, &mut self.settings.addon_enabled),

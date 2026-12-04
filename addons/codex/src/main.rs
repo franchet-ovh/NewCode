@@ -107,20 +107,7 @@ impl Panel for App {
 }
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--agent-worker") {
-        if let Err(error) = agent_worker::run() {
-            let _ = agent_worker::emit(focus_addon_sdk::AgentWorkerEvent {
-                result: Some(focus_addon_sdk::AgentResult {
-                    status: "blocked".into(),
-                    summary: error,
-                    tests: vec![],
-                    title: String::new(),
-                    body: String::new(),
-                    selection: None,
-                }),
-                ..Default::default()
-            });
-            std::process::exit(1);
-        }
+        focus_addon_support::agent::entrypoint(agent_worker::run);
         return;
     }
     if std::env::args().any(|arg| arg == "--version") {
