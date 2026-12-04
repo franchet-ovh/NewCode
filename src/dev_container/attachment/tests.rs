@@ -195,7 +195,9 @@ fn attached_menu_offers_only_logs_and_detach() {
         .shapes
         .iter()
         .filter_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+            egui::Shape::Text(text) if !text.galley.job.text.is_empty() => {
+                Some(text.galley.job.text.as_str())
+            }
             _ => None,
         })
         .collect();
