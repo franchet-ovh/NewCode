@@ -520,6 +520,10 @@ pub enum GitOperation {
         branch: String,
         expected: String,
     },
+    /// Remove a clean agent worktree only at the confirmed merged PR head.
+    RemoveWorktree {
+        expected: String,
+    },
 }
 impl GitOperation {
     pub fn changes_worktree(&self) -> bool {

@@ -3,10 +3,56 @@ use crate::{
     App, Detail, Repo,
     api::{Host, segment, string},
 };
-use focus_addon_sdk::{Action, AgentRecord, GitOperation, Service};
+use focus_addon_sdk::{
+    Action, AgentRecord, AgentRequest, AssistantCapabilities, AssistantSelection, AssistantSession,
+    GitOperation, Service,
+};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
+pub(crate) fn has_label(issue: &serde_json::Value, name: &str) -> bool {
+    issue["labels"]
+        .as_array()
+        .is_some_and(|labels| labels.iter().any(|label| label["name"] == name))
+}
+fn label_selection(
+    issue: &serde_json::Value,
+    caps: &AssistantCapabilities,
+) -> Result<AssistantSelection, String> {
+    let read = |prefix: &str| -> Result<String, String> {
+        let values: Vec<_> = issue["labels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l["name"].as_str()?.strip_prefix(prefix))
+            .collect();
+        if values.len() != 1 || values[0].is_empty() {
+            return Err(format!("Expected exactly one {prefix} label"));
+        }
+        Ok(values[0].into())
+    };
+    let model = read("ai:model:")?;
+    let level = read("ai:level:")?;
+    let selection = AssistantSelection {
+        model,
+        mode: implementation_mode(caps)?,
+        reasoning: if level == "default" {
+            None
+        } else {
+            Some(level)
+        },
+    };
+    caps.validate(&selection)?;
+    Ok(selection)
+}
+fn implementation_mode(caps: &AssistantCapabilities) -> Result<String, String> {
+    caps.modes
+        .iter()
+        .find(|m| m.id == "default")
+        .or_else(|| caps.modes.iter().find(|m| m.id != "plan"))
+        .map(|m| m.id.clone())
+        .ok_or("Codex has no implementation mode".into())
+}
 pub(crate) const SKILL: &str = include_str!("../skills/solve-issue/SKILL.md");
 impl App {
     pub(crate) fn automation_enabled(&self) -> bool {
@@ -22,14 +68,14 @@ impl App {
         self.store()?;
         self.automation_checked = None;
         self.notice = if enabled {
-            "ai:ready queue enabled"
+            "Issue queue enabled"
         } else {
-            "ai:ready queue paused; running agents are unchanged"
+            "Issue queue paused; running agents are unchanged"
         }
         .into();
         Ok(())
     }
-    fn agent_update(
+    pub(crate) fn agent_update(
         &self,
         host: &mut impl Host,
         record: &AgentRecord,
@@ -49,7 +95,7 @@ impl App {
         .and_then(|r| r.result())
         .map(|_| ())
     }
-    fn agent_git(
+    pub(crate) fn agent_git(
         &self,
         host: &mut impl Host,
         record: &AgentRecord,
@@ -84,7 +130,7 @@ impl App {
             record,
             "publishing",
             "Checking remote state before publication",
-            None,
+            record.pr_url.clone(),
         )?;
         let issue = self.api.request(
             host,
@@ -96,14 +142,17 @@ impl App {
         if issue["state"].as_str() != Some("open") {
             return Err("The issue is no longer open".into());
         }
+        let required_label = if record.request.metadata["phase"] == "implementation" {
+            "ai:validated"
+        } else {
+            "ai:ready"
+        };
         if record.request.metadata["queued"].as_bool() == Some(true)
-            && !issue["labels"].as_array().is_some_and(|labels| {
-                labels
-                    .iter()
-                    .any(|label| label["name"].as_str() == Some("ai:ready"))
-            })
+            && !has_label(&issue, required_label)
         {
-            return Err("The ai:ready label was removed; publication cancelled".into());
+            return Err(format!(
+                "The {required_label} label was removed; publication cancelled"
+            ));
         }
         let current = self.agent_git(
             host,
@@ -131,7 +180,10 @@ impl App {
         let pulls = self
             .api
             .request(host, self.context.generation, "GET", &endpoint, None)?;
-        if let Some(pr) = pulls.as_array().and_then(|v| v.first()) {
+        let existing = pulls.as_array().and_then(|v| v.first());
+        if let Some(pr) =
+            existing.filter(|_| record.request.metadata["repair"].as_bool() != Some(true))
+        {
             return self.agent_update(
                 host,
                 record,
@@ -145,7 +197,7 @@ impl App {
             record,
             "publishing",
             "Committing verified changes and creating pull request",
-            None,
+            record.pr_url.clone(),
         )?;
         let title = if result.title.trim().is_empty() {
             record.request.metadata["title"]
@@ -161,6 +213,18 @@ impl App {
                 message: format!("{title}\n\nCloses #{number}"),
             },
         )?;
+        if record.request.metadata["repair"].as_bool() == Some(true) {
+            let head = self.agent_git(
+                host,
+                record,
+                GitOperation::Read {
+                    args: vec!["rev-parse".into(), "HEAD".into()],
+                },
+            )?;
+            if record.request.metadata["expected_head"].as_str() == Some(head.trim()) {
+                return Err("Repair returned ready without a new commit; inspect the failed checks before retrying".into());
+            }
+        }
         let range = format!("{}/{base}..HEAD", record.request.remote);
         let commits = self.agent_git(
             host,
@@ -191,13 +255,17 @@ impl App {
                 .join("\n"),
             record.session_id.as_deref().unwrap_or("unavailable")
         );
-        let pr = self.api.request(
-            host,
-            self.context.generation,
-            "POST",
-            &format!("{}/pulls", repo.endpoint()),
-            Some(json!({"title":title,"body":body,"head":branch,"base":base,"draft":false})),
-        )?;
+        let pr = if let Some(pr) = existing {
+            pr.clone()
+        } else {
+            self.api.request(
+                host,
+                self.context.generation,
+                "POST",
+                &format!("{}/pulls", repo.endpoint()),
+                Some(json!({"title":title,"body":body,"head":branch,"base":base,"draft":false})),
+            )?
+        };
         let url = pr["html_url"]
             .as_str()
             .ok_or("GitHub did not return a PR URL; check remote state before retrying")?;
@@ -227,8 +295,48 @@ impl App {
         for record in jobs.iter().filter(|r| {
             r.owner == "github" && matches!(r.status.as_str(), "completed" | "publishing")
         }) {
-            if let Err(error) = self.publish_agent(host, record) {
-                self.agent_update(host, record, "blocked", &format!("Publication stopped: {error}. Retry explicitly after checking the remote state."), None)?;
+            if record.request.metadata["phase"] == "plan"
+                && !self.assistants.iter().any(|a| {
+                    a.id == "codex"
+                        && a.enabled
+                        && a.capabilities
+                            .as_ref()
+                            .is_some_and(|c| !c.models.is_empty())
+                })
+            {
+                // Catalog notifications may arrive after retained jobs at editor startup.
+                continue;
+            }
+            let result = if record.request.metadata["phase"] == "plan" {
+                self.publish_plan(host, record)
+            } else {
+                self.publish_agent(host, record)
+            };
+            if let Err(error) = result {
+                self.agent_update(host, record, "blocked", &format!("Publication stopped: {error}. Retry explicitly after checking the remote state."), record.pr_url.clone())?;
+            }
+        }
+        let busy = jobs.iter().any(|r| {
+            matches!(
+                r.status.as_str(),
+                "preparing" | "running" | "completed" | "publishing"
+            )
+        });
+        for record in jobs.iter().filter(|r| {
+            r.owner == "github"
+                && matches!(r.status.as_str(), "published" | "merging")
+                && r.request.metadata["phase"] == "implementation"
+        }) {
+            match self.monitor_agent(host, record, !busy && self.automation_enabled()) {
+                Ok(true) => return Ok(()),
+                Ok(false) => (),
+                Err(error) => self.agent_update(
+                    host,
+                    record,
+                    "blocked",
+                    &format!("Merge monitoring stopped: {error}"),
+                    record.pr_url.clone(),
+                )?,
             }
         }
         if !self.automation_enabled()
@@ -241,103 +349,126 @@ impl App {
         {
             return Ok(());
         }
-        // Use the advertised model and reasoning, but execute queued tasks instead of entering Plan mode.
-        let Some(assistant) = self
+        let Some(caps) = self
             .assistants
             .iter()
             .find(|a| a.id == "codex" && a.enabled)
-        else {
-            return Ok(());
-        };
-        let Some(caps) = assistant
-            .capabilities
-            .as_ref()
+            .and_then(|a| a.capabilities.clone())
             .filter(|c| !c.models.is_empty())
         else {
             return Ok(());
         };
-        let mut selection =
-            if self.assistant == "codex" && caps.validate(&self.assistant_selection).is_ok() {
-                self.assistant_selection.clone()
-            } else {
-                caps.preferred()
-            };
-        selection.mode = caps
-            .modes
-            .iter()
-            .find(|m| m.id == "default")
-            .or_else(|| caps.modes.iter().find(|m| m.id != "plan"))
-            .ok_or("Codex has no implementation mode")?
-            .id
-            .clone();
         let repo = self.repo()?;
-        let mut page = 1;
-        loop {
-            let endpoint = format!(
-                "{}/issues?state=open&labels=ai%3Aready&sort=created&direction=asc&per_page=50&page={page}",
-                repo.endpoint()
-            );
-            let list = self
-                .api
-                .request(host, self.context.generation, "GET", &endpoint, None)?;
-            let items = list.as_array().ok_or("Invalid issue queue response")?;
-            for issue in items {
-                if issue.get("pull_request").is_some() {
-                    continue;
+        // Validated work has priority. Both stages share the host's exclusive worker lease.
+        for label in ["ai:validated", "ai:ready"] {
+            for page in 1..=20 {
+                let list = self.api.request(host, self.context.generation, "GET", &format!(
+                    "{}/issues?state=open&labels={}&sort=created&direction=asc&per_page=50&page={page}",
+                    repo.endpoint(), segment(label)), None)?;
+                let items = list.as_array().ok_or("Invalid issue queue response")?;
+                for issue in items {
+                    if issue.get("pull_request").is_some() {
+                        continue;
+                    }
+                    let number = issue["number"].as_u64().ok_or("Invalid queued issue")?;
+                    let key = format!("{}#{number}", repo.slug());
+                    if jobs
+                        .iter()
+                        .any(|r| r.owner == "github" && r.request.key == key)
+                    {
+                        continue;
+                    }
+                    let plan_key = format!("{key}:plan");
+                    let plan = jobs
+                        .iter()
+                        .find(|r| r.owner == "github" && r.request.key == plan_key);
+                    if label == "ai:ready" && plan.is_some() {
+                        continue;
+                    }
+                    if label == "ai:validated" && plan.is_none_or(|r| r.status != "planned") {
+                        continue;
+                    }
+                    let branch = format!("ai/issue-{number}");
+                    let existing = self.api.request(
+                        host,
+                        self.context.generation,
+                        "GET",
+                        &format!(
+                            "{}/pulls?state=all&head={}",
+                            repo.endpoint(),
+                            segment(&format!("{}:{branch}", repo.owner))
+                        ),
+                        None,
+                    )?;
+                    if existing.as_array().is_some_and(|v| !v.is_empty()) {
+                        continue;
+                    }
+                    if label == "ai:ready" {
+                        let mut selection = caps.preferred();
+                        // Use the configured model with its ordinary effort for the short planning pass.
+                        selection.reasoning = caps
+                            .models
+                            .iter()
+                            .find(|m| m.id == selection.model)
+                            .and_then(|m| m.default_reasoning.clone());
+                        selection.mode = "plan".into();
+                        caps.validate(&selection)?;
+                        let request = AgentRequest {
+                            key: plan_key,
+                            assistant: "codex".into(),
+                            remote: repo.remote.clone(),
+                            branch: String::new(),
+                            session: AssistantSession {
+                                selection,
+                                prompt: format!(
+                                    "Repository: {}\nIssue #{number}: {}\nURL: {}\nIssue description:\n{}\n\nLive Codex capabilities (use exact IDs for the implementation selection):\n{}",
+                                    repo.slug(),
+                                    string(issue, "title"),
+                                    string(issue, "html_url"),
+                                    string(issue, "body"),
+                                    serde_json::to_string(&caps).unwrap()
+                                ),
+                            },
+                            skill: include_str!("../skills/plan-issue/SKILL.md").into(),
+                            metadata: json!({"repo":repo,"number":number,"title":string(issue,"title"),"phase":"plan","queued":true}),
+                            retry: false,
+                        };
+                        host.service(self.context.generation, Service::StartAgent { request })?
+                            .result()?;
+                        return Ok(());
+                    }
+                    let selection = label_selection(issue, &caps)?;
+                    let previous_detail = std::mem::replace(
+                        &mut self.detail,
+                        Detail::Item {
+                            value: issue.clone(),
+                            pull: false,
+                        },
+                    );
+                    let previous_branch = self.branch.clone();
+                    let previous_assistant = self.assistant.clone();
+                    let previous_selection = self.assistant_selection.clone();
+                    self.assistant = "codex".into();
+                    self.assistant_selection = selection;
+                    let action = Action {generation:self.context.generation, id:"issue_assistant".into(), values:serde_json::from_value(json!({
+                        "assistant":"codex","branch":branch,"base":string(&self.metadata,"_base"),"reuse":true,"isolated":true,"queued":true,
+                        "plan":plan.and_then(|r| r.result.as_ref()).map(|r| r.body.clone()).unwrap_or_default()
+                    })).unwrap()};
+                    let result = self.issue_assistant(host, &action);
+                    self.detail = previous_detail;
+                    self.branch = previous_branch;
+                    self.assistant = previous_assistant;
+                    self.assistant_selection = previous_selection;
+                    return result;
                 }
-                let number = issue["number"].as_u64().ok_or("Invalid queued issue")?;
-                let key = format!("{}#{number}", repo.slug());
-                if jobs
-                    .iter()
-                    .any(|r| r.owner == "github" && r.request.key == key)
-                {
-                    continue;
+                if items.len() < 50 {
+                    break;
                 }
-                let branch = format!("ai/issue-{number}");
-                let existing = self.api.request(
-                    host,
-                    self.context.generation,
-                    "GET",
-                    &format!(
-                        "{}/pulls?state=all&head={}",
-                        repo.endpoint(),
-                        segment(&format!("{}:{branch}", repo.owner))
-                    ),
-                    None,
-                )?;
-                if existing.as_array().is_some_and(|v| !v.is_empty()) {
-                    continue;
+                if page == 20 {
+                    return Err(format!(
+                        "Queue scan reached 1000 issues; narrow the {label} backlog"
+                    ));
                 }
-                // The same issue action handles both the button and automatic dispatch.
-                let previous_detail = std::mem::replace(
-                    &mut self.detail,
-                    Detail::Item {
-                        value: issue.clone(),
-                        pull: false,
-                    },
-                );
-                let previous_branch = self.branch.clone();
-                let previous_assistant = self.assistant.clone();
-                let previous_selection = self.assistant_selection.clone();
-                self.assistant = "codex".into();
-                self.assistant_selection = selection.clone();
-                let action = Action { generation:self.context.generation, id: "issue_assistant".into(), values: serde_json::from_value(json!({"assistant":"codex","branch":branch,"base":string(&self.metadata,"_base"),"reuse":true,"isolated":true,"queued":true})).unwrap() };
-                let result = self.issue_assistant(host, &action);
-                self.detail = previous_detail;
-                self.branch = previous_branch;
-                self.assistant = previous_assistant;
-                self.assistant_selection = previous_selection;
-                return result;
-            }
-            if items.len() < 50 {
-                break;
-            }
-            page += 1;
-            if page > 20 {
-                return Err(
-                    "Queue scan reached 1000 issues; narrow the ai:ready backlog before retrying"
-                        .into(),
-                );
             }
         }
         Ok(())

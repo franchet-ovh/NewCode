@@ -236,13 +236,18 @@ impl Manager {
         ctx: egui::Context,
     ) -> Result<AgentRecord, String> {
         let root = self.load()?;
-        let workspace = workspace.canonicalize().map_err(|e| e.to_string())?;
+        let mut workspace = workspace;
         let id: String = Sha256::digest(format!("{owner}:{}", request.key))
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
         if let Some(record) = self.records.get(&id) {
-            if !request.retry || active(&record.status) || record.status == "published" {
+            if !request.retry
+                || active(&record.status)
+                || (matches!(record.status.as_str(), "planned" | "merged")
+                    || (record.status == "published"
+                        && request.metadata["repair"].as_bool() != Some(true)))
+            {
                 return Ok(record.clone());
             }
         }
@@ -251,29 +256,56 @@ impl Manager {
                 "Another background issue agent is running; waiting for its completion".into(),
             );
         }
+        // Serialize planning and implementation across editor instances, not just per issue.
+        let queue_lease = Lease::acquire(&root, "issue-queue", false)?;
         if !self.records.contains_key(&id) && root.join("worktrees").join(&id).exists() {
             return Err("An untracked worktree already exists for this issue; inspect it before starting again".into());
         }
         let lease = Lease::acquire(&root, &id, false)?;
         if let Ok(bytes) = fs::read(root.join("jobs").join(&id).join("job.json")) {
             let fresh: AgentRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            if fresh.status == "published" || active(&fresh.status) || !request.retry {
+            if matches!(fresh.status.as_str(), "planned" | "merged")
+                || (fresh.status == "published"
+                    && request.metadata["repair"].as_bool() != Some(true))
+                || active(&fresh.status)
+                || !request.retry
+            {
                 self.records.insert(id.clone(), fresh.clone());
                 return Ok(fresh);
             }
+            if fresh.request.assistant != request.assistant
+                || fresh.request.remote != request.remote
+                || fresh.request.branch != request.branch
+            {
+                return Err("Retry cannot change the job's assistant, remote or branch".into());
+            }
+            workspace = fresh.workspace.clone();
+            self.records.insert(id.clone(), fresh);
         }
+        let workspace = workspace.canonicalize().map_err(|e| e.to_string())?;
         let previous_session = self.records.get(&id).and_then(|r| r.session_id.clone());
+        let previous_pr = self.records.get(&id).and_then(|r| r.pr_url.clone());
+        let planning = request.session.selection.mode == "plan";
         let record = AgentRecord {
             id: id.clone(),
             owner,
             workspace,
-            worktree: root.join("worktrees").join(&id),
+            worktree: if planning {
+                PathBuf::new()
+            } else {
+                root.join("worktrees").join(&id)
+            },
             request,
             status: "preparing".into(),
-            message: "Preparing isolated worktree".into(),
+            message: if planning {
+                "Preparing read-only plan"
+            } else {
+                "Preparing isolated worktree"
+            }
+            .into(),
             session_id: previous_session,
             result: None,
-            pr_url: None,
+            pr_url: previous_pr,
             tree_fingerprint: None,
         };
         save(&root, &record)?;
@@ -284,6 +316,7 @@ impl Manager {
         let sender = self.sender.as_ref().unwrap().clone();
         let thread = thread::spawn(move || {
             let _lease = lease;
+            let _queue_lease = queue_lease;
             let update = |record: &AgentRecord| {
                 let _ = save(&root, record);
                 let _ = sender.send(record.clone());
@@ -329,7 +362,7 @@ impl Manager {
             .get(id)
             .filter(|r| r.owner == owner)
             .ok_or("Unknown agent job")?;
-        if active(&existing.status) || existing.status == "published" {
+        if active(&existing.status) || matches!(existing.status.as_str(), "planned" | "merged") {
             return Err("This agent is active or already published".into());
         }
         if !self.publishing.contains_key(id) {
@@ -337,7 +370,10 @@ impl Manager {
             if let Ok(bytes) = fs::read(root.join("jobs").join(id).join("job.json")) {
                 let fresh: AgentRecord =
                     serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-                if fresh.status == "published" || active(&fresh.status) {
+                if fresh.status != existing.status
+                    || matches!(fresh.status.as_str(), "planned" | "merged")
+                    || active(&fresh.status)
+                {
                     return Err("Another editor has already claimed or published this job".into());
                 }
             }
@@ -349,7 +385,10 @@ impl Manager {
             .filter(|r| r.owner == owner)
             .ok_or("Unknown agent job")?;
         if active(&record.status)
-            || !matches!(status.as_str(), "publishing" | "published" | "blocked")
+            || !matches!(
+                status.as_str(),
+                "publishing" | "published" | "planned" | "merging" | "merged" | "blocked"
+            )
         {
             return Err("Invalid agent state transition".into());
         }
@@ -357,7 +396,7 @@ impl Manager {
         record.message = message;
         record.pr_url = pr_url;
         save(&root, record)?;
-        if record.status != "publishing" {
+        if !matches!(record.status.as_str(), "publishing" | "merging") {
             self.publishing.remove(id);
         }
         Ok(())
@@ -373,7 +412,10 @@ impl Manager {
             .get(id)
             .filter(|r| r.owner == owner)
             .ok_or("Unknown agent job")?;
-        if !matches!(record.status.as_str(), "completed" | "publishing") {
+        if !matches!(
+            record.status.as_str(),
+            "completed" | "publishing" | "merging"
+        ) {
             return Err("Agent is not ready to publish".into());
         }
         if operation.mutation() && !self.publishing.contains_key(id) {
@@ -381,6 +423,7 @@ impl Manager {
         }
         match operation {
             GitOperation::Read { .. } | GitOperation::Commit { .. } => (),
+            GitOperation::RemoveWorktree { .. } if record.status == "merging" => (),
             GitOperation::Push { remote, branch }
                 if remote == &record.request.remote && branch == &record.request.branch =>
             {
@@ -458,55 +501,95 @@ fn run(
             .result()
             .map(|s| s.trim().into())
     };
+    let planning = record.request.session.selection.mode == "plan";
     let branch = &record.request.branch;
-    git(&record.workspace, &["check-ref-format", "--branch", branch])?;
-    if let Some(base) = record.request.metadata["base"].as_str() {
+    if !planning {
+        git(&record.workspace, &["check-ref-format", "--branch", branch])?;
+        if let Some(base) = record.request.metadata["base"].as_str() {
+            services::git::fetch_agent(
+                manifest,
+                &record.workspace,
+                &record.request.remote,
+                base,
+                cancel,
+            )?;
+        }
         services::git::fetch_agent(
             manifest,
             &record.workspace,
             &record.request.remote,
-            base,
+            branch,
             cancel,
         )?;
-    }
-    services::git::fetch_agent(
-        manifest,
-        &record.workspace,
-        &record.request.remote,
-        branch,
-        cancel,
-    )?;
-    if !record.worktree.exists() {
-        fs::create_dir_all(record.worktree.parent().unwrap()).map_err(|e| e.to_string())?;
-        let _repository = crate::repository_jobs::acquire(&record.workspace)?;
-        let reference = format!("{}/{}", record.request.remote, branch);
-        let path = record
-            .worktree
-            .to_str()
-            .ok_or("Unsupported worktree path")?;
-        if git(
-            &record.workspace,
-            &["show-ref", "--verify", &format!("refs/heads/{branch}")],
-        )
-        .is_ok()
-        {
-            git(&record.workspace, &["worktree", "add", path, branch])?;
-        } else {
-            git(
+        if !record.worktree.exists() {
+            fs::create_dir_all(record.worktree.parent().unwrap()).map_err(|e| e.to_string())?;
+            let _repository = crate::repository_jobs::acquire(&record.workspace)?;
+            let reference = format!("{}/{}", record.request.remote, branch);
+            let path = record
+                .worktree
+                .to_str()
+                .ok_or("Unsupported worktree path")?;
+            if git(
                 &record.workspace,
-                &["worktree", "add", "--track", "-b", branch, path, &reference],
-            )?;
+                &["show-ref", "--verify", &format!("refs/heads/{branch}")],
+            )
+            .is_ok()
+            {
+                git(&record.workspace, &["worktree", "add", path, branch])?;
+            } else {
+                git(
+                    &record.workspace,
+                    &["worktree", "add", "--track", "-b", branch, path, &reference],
+                )?;
+            }
+        } else if git(&record.worktree, &["branch", "--show-current"])? != *branch {
+            return Err("Existing worktree has a different branch".into());
         }
-    } else if git(&record.worktree, &["branch", "--show-current"])? != *branch {
-        return Err("Existing worktree has a different branch".into());
+        if record.request.metadata["repair"].as_bool() == Some(true)
+            && record.request.metadata["repair_prepared"].as_bool() != Some(true)
+        {
+            let _repository = crate::repository_jobs::acquire(&record.worktree)?;
+            let expected = record.request.metadata["expected_head"]
+                .as_str()
+                .ok_or("Missing repair head")?;
+            if git(&record.worktree, &["rev-parse", "HEAD"])? != expected
+                || !git(&record.worktree, &["status", "--porcelain"])?.is_empty()
+            {
+                return Err("Repair stopped: worktree changed since publication".into());
+            }
+            let base = record.request.metadata["base"]
+                .as_str()
+                .ok_or("Missing repair base")?;
+            let reference = format!("{}/{base}", record.request.remote);
+            if let Err(error) = git(
+                &record.worktree,
+                &["merge", "--no-commit", "--no-ff", &reference],
+            ) {
+                if git(
+                    &record.worktree,
+                    &["diff", "--name-only", "--diff-filter=U"],
+                )?
+                .is_empty()
+                {
+                    return Err(error);
+                }
+            }
+            record.request.metadata["repair_prepared"] = serde_json::json!(true);
+            update(record);
+        }
     }
+    let working_directory = if planning {
+        &record.workspace
+    } else {
+        &record.worktree
+    };
     let directory = root.join("jobs").join(&record.id).join("run");
     let skill_dir = directory.join("skills/solve-issue");
     fs::create_dir_all(&skill_dir).map_err(|e| e.to_string())?;
     let skill = skill_dir.join("SKILL.md");
     fs::write(&skill, &record.request.skill).map_err(|e| e.to_string())?;
     let common = git(
-        &record.worktree,
+        working_directory,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
     let mut roots = vec![PathBuf::from(common), directory.clone()];
@@ -539,7 +622,7 @@ fn run(
     let mut command = Command::new(executable);
     command
         .arg("--agent-worker")
-        .current_dir(&record.worktree)
+        .current_dir(working_directory)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -579,7 +662,12 @@ fn run(
         }
     });
     record.status = "running".into();
-    record.message = "Coding and testing in isolated worktree".into();
+    record.message = if planning {
+        "Planning issue in read-only mode"
+    } else {
+        "Coding and testing in isolated worktree"
+    }
+    .into();
     update(record);
     let started = Instant::now();
     loop {
@@ -642,7 +730,7 @@ fn run(
             }
             .into();
             record.message = services::scrub(&result.summary, None);
-            if record.status == "completed" {
+            if record.status == "completed" && !planning {
                 record.tree_fingerprint = Some(worktree_fingerprint(&record.worktree)?);
             }
             return Ok(());
@@ -725,12 +813,12 @@ impl Addons {
             ui.label(error);
         }
         ui.label("Host worktree agents · one at a time");
-        ui.checkbox(&mut self.agents.show_finished, "Show published jobs");
+        ui.checkbox(&mut self.agents.show_finished, "Show finished jobs");
         let mut open = None;
         let mut cancel = None;
         let mut retry = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            let mut records:Vec<_>=self.agents.records.values().filter(|r| self.agents.show_finished || r.status!="published").collect();
+            let mut records:Vec<_>=self.agents.records.values().filter(|r| self.agents.show_finished || !matches!(r.status.as_str(), "published" | "merged")).collect();
             records.sort_by_key(|r| !active(&r.status));
             for record in records {
                 ui.separator();
@@ -738,9 +826,9 @@ impl Addons {
                 ui.label(format!("{} · {}", record.request.assistant, record.status));
                 ui.label(&record.message);
                 ui.label(format!("Branch: {}", record.request.branch));
-                ui.label("Worktree:"); ui.monospace(record.worktree.display().to_string());
+                if record.request.session.selection.mode == "plan" { ui.label("Planning · no worktree"); } else { ui.label("Worktree:"); ui.monospace(record.worktree.display().to_string()); }
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Copy path").clicked() { ui.ctx().copy_text(record.worktree.display().to_string()); }
+                    if !record.worktree.as_os_str().is_empty() && ui.button("Copy path").clicked() { ui.ctx().copy_text(record.worktree.display().to_string()); }
                     if ui.add_enabled(record.worktree.is_dir(), egui::Button::new("Open worktree")).clicked() { open = Some(record.worktree.clone()); }
                     if active(&record.status) && self.agents.running.contains_key(&record.id) && ui.button("Stop").clicked() { cancel = Some(record.id.clone()); }
                 });
@@ -782,12 +870,25 @@ impl Addons {
                     .map_err(|e| e.to_string())?;
                     if matches!(
                         record.status.as_str(),
-                        "published" | "publishing" | "running" | "preparing"
+                        "published"
+                            | "publishing"
+                            | "running"
+                            | "preparing"
+                            | "planned"
+                            | "merged"
+                            | "merging"
                     ) {
                         return Err("This job was claimed or published by another editor".into());
                     }
-                    record.status = "completed".into();
-                    record.message = "Publication retry requested; waiting for GitHub addon".into();
+                    if record.message.starts_with("Merge monitoring stopped:") {
+                        record.status = "published".into();
+                        record.request.metadata["repair_attempts"] = serde_json::json!(0);
+                        record.message = "Merge monitoring retry requested".into();
+                    } else {
+                        record.status = "completed".into();
+                        record.message =
+                            "Publication retry requested; waiting for GitHub addon".into();
+                    }
                     save(&root, &record)?;
                     self.agents.records.insert(record.id.clone(), record);
                     drop(lease);
@@ -817,6 +918,12 @@ impl Addons {
                             "\n\nUser instructions for this retry:\n{}",
                             note.trim()
                         ));
+                        if let Some(prompt) = request.metadata["implementation_prompt"].as_str() {
+                            request.metadata["implementation_prompt"] = serde_json::json!(format!(
+                                "{prompt}\n\nUser instructions for this retry:\n{}",
+                                note.trim()
+                            ));
+                        }
                     }
                     request.retry = true;
                     self.agents.start(
@@ -1091,6 +1198,269 @@ mod tests {
             restored
                 .update("github", &done.id, "blocked".into(), "stale".into(), None)
                 .is_err()
+        );
+    }
+    #[test]
+    fn planning_uses_existing_checkout_without_creating_or_fetching_a_branch() {
+        let (temp, repo, worker, mut manager, manifest, mut request) = fixture();
+        fs::write(repo.join("file"), "user edits").unwrap();
+        request.session.selection.mode = "plan".into();
+        request.branch.clear();
+        request.remote = "nonexistent".into();
+        request.key.push_str(":plan");
+        let capture = temp.path().join("input.json");
+        let script = fs::read_to_string(&worker)
+            .unwrap()
+            .replace("cat >/dev/null", &format!("cat > '{}'", capture.display()));
+        fs::write(&worker, script).unwrap();
+        let record = manager
+            .start(
+                "github".into(),
+                repo.clone(),
+                manifest,
+                worker,
+                request,
+                egui::Context::default(),
+            )
+            .unwrap();
+        let done = wait(&mut manager, &record.id);
+        assert_eq!(done.status, "completed", "{}", done.message);
+        assert!(done.worktree.as_os_str().is_empty());
+        assert!(!temp.path().join("agents/worktrees").exists());
+        assert!(done.tree_fingerprint.is_none());
+        let input: AgentWorkerInput = serde_json::from_slice(&fs::read(capture).unwrap()).unwrap();
+        assert_eq!(input.session.selection.mode, "plan");
+        assert_eq!(
+            command(&repo, &["branch", "--show-current"]).unwrap(),
+            "main"
+        );
+        assert_eq!(fs::read_to_string(repo.join("file")).unwrap(), "user edits");
+    }
+    #[test]
+    fn queue_lease_serializes_different_issues_across_editor_instances() {
+        let (_temp, repo, worker, mut manager, manifest, request) = fixture();
+        let mut second = Manager::default();
+        second.load_from(manager.root.clone().unwrap()).unwrap();
+        fs::write(&worker, "#!/bin/sh\ncat >/dev/null\nsleep 60\n").unwrap();
+        let running = manager
+            .start(
+                "github".into(),
+                repo.clone(),
+                manifest.clone(),
+                worker.clone(),
+                request.clone(),
+                egui::Context::default(),
+            )
+            .unwrap();
+        let mut another = request;
+        another.key.push_str("-other");
+        another.session.selection.mode = "plan".into();
+        assert!(
+            second
+                .start(
+                    "github".into(),
+                    repo,
+                    manifest,
+                    worker,
+                    another,
+                    egui::Context::default()
+                )
+                .is_err()
+        );
+        assert!(second.records.is_empty());
+        manager.cancel(&running.id);
+        assert_eq!(wait(&mut manager, &running.id).status, "cancelled");
+    }
+    #[test]
+    fn cleanup_preserves_edits_and_head_changes_then_removes_only_the_owned_worktree() {
+        let (_temp, repo, worker, mut manager, manifest, request) = fixture();
+        let record = manager
+            .start(
+                "github".into(),
+                repo.clone(),
+                manifest.clone(),
+                worker,
+                request,
+                egui::Context::default(),
+            )
+            .unwrap();
+        let done = wait(&mut manager, &record.id);
+        let expected = command(&done.worktree, &["rev-parse", "HEAD"]).unwrap();
+        let operation = GitOperation::RemoveWorktree {
+            expected: expected.clone(),
+        };
+        assert!(
+            manager
+                .git_workspace("github", &done.id, &operation)
+                .is_err()
+        );
+        let remove = |operation| {
+            services::git::execute_for_branch(
+                &manifest,
+                &done.worktree,
+                None,
+                operation,
+                Some(&done.request.branch),
+                done.tree_fingerprint.as_deref(),
+            )
+        };
+        fs::write(done.worktree.join("file"), "keep these edits").unwrap();
+        assert!(!remove(operation.clone()).ok);
+        fs::write(done.worktree.join("file"), "base").unwrap();
+        assert!(
+            !remove(GitOperation::RemoveWorktree {
+                expected: "changed-head".into()
+            })
+            .ok
+        );
+        assert!(done.worktree.exists());
+        let reply = remove(operation);
+        assert!(reply.ok, "{}", reply.output);
+        assert!(!done.worktree.exists());
+        assert_eq!(
+            command(&repo, &["branch", "--show-current"]).unwrap(),
+            "main"
+        );
+        assert!(repo.join("file").exists());
+    }
+    #[test]
+    fn repair_keeps_the_original_workspace_and_pr_after_workspace_switch() {
+        let (temp, repo, worker, mut manager, manifest, request) = fixture();
+        let record = manager
+            .start(
+                "github".into(),
+                repo.clone(),
+                manifest.clone(),
+                worker.clone(),
+                request.clone(),
+                egui::Context::default(),
+            )
+            .unwrap();
+        let done = wait(&mut manager, &record.id);
+        while manager.running.contains_key(&done.id) {
+            manager.poll();
+            thread::sleep(Duration::from_millis(10));
+        }
+        manager
+            .update(
+                "github",
+                &record.id,
+                "published".into(),
+                "published".into(),
+                Some("pr-url".into()),
+            )
+            .unwrap();
+        let mut request = request;
+        request.retry = true;
+        request.metadata["repair"] = serde_json::json!(true);
+        request.metadata["repair_prepared"] = serde_json::json!(true);
+        let unrelated = temp.path().join("other-workspace");
+        fs::create_dir(&unrelated).unwrap();
+        let repair = manager
+            .start(
+                "github".into(),
+                unrelated,
+                manifest,
+                worker,
+                request,
+                egui::Context::default(),
+            )
+            .unwrap();
+        assert_eq!(repair.workspace, repo);
+        assert_eq!(repair.pr_url.as_deref(), Some("pr-url"));
+        assert_eq!(wait(&mut manager, &repair.id).status, "completed");
+    }
+    #[test]
+    fn repair_merges_the_latest_base_and_publishes_a_resolved_merge_commit() {
+        let (_temp, repo, worker, mut manager, manifest, request) = fixture();
+        let record = manager
+            .start(
+                "github".into(),
+                repo.clone(),
+                manifest.clone(),
+                worker.clone(),
+                request.clone(),
+                egui::Context::default(),
+            )
+            .unwrap();
+        let done = wait(&mut manager, &record.id);
+        while manager.running.contains_key(&done.id) {
+            manager.poll();
+            thread::sleep(Duration::from_millis(10));
+        }
+        fs::write(done.worktree.join("file"), "issue change\n").unwrap();
+        command(&done.worktree, &["add", "file"]).unwrap();
+        command(&done.worktree, &["commit", "-m", "issue change"]).unwrap();
+        command(&done.worktree, &["push", "origin", "HEAD"]).unwrap();
+        let head = command(&done.worktree, &["rev-parse", "HEAD"]).unwrap();
+        fs::write(repo.join("file"), "base change\n").unwrap();
+        command(&repo, &["add", "file"]).unwrap();
+        command(&repo, &["commit", "-m", "base change"]).unwrap();
+        command(&repo, &["push", "origin", "main"]).unwrap();
+        manager
+            .update(
+                "github",
+                &record.id,
+                "published".into(),
+                "published".into(),
+                Some("pr-url".into()),
+            )
+            .unwrap();
+        let script = fs::read_to_string(&worker).unwrap().replace(
+            "cat >/dev/null",
+            "cat >/dev/null\ntest -n \"$(git ls-files -u)\" || exit 7\nprintf 'issue change\\n' > file",
+        );
+        fs::write(&worker, script).unwrap();
+        let mut request = request;
+        request.retry = true;
+        request.metadata["base"] = serde_json::json!("main");
+        request.metadata["repair"] = serde_json::json!(true);
+        request.metadata["expected_head"] = serde_json::json!(head);
+        let repair = manager
+            .start(
+                "github".into(),
+                repo.clone(),
+                manifest.clone(),
+                worker,
+                request,
+                egui::Context::default(),
+            )
+            .unwrap();
+        let repaired = wait(&mut manager, &repair.id);
+        assert_eq!(repaired.status, "completed", "{}", repaired.message);
+        assert_eq!(repaired.request.metadata["repair_prepared"], true);
+        assert_eq!(
+            fs::read_to_string(repaired.worktree.join("file")).unwrap(),
+            "issue change\n"
+        );
+        let committed = services::git::execute_for_branch(
+            &manifest,
+            &repaired.worktree,
+            None,
+            GitOperation::Commit {
+                message: "Resolve conflict".into(),
+            },
+            Some(&repaired.request.branch),
+            repaired.tree_fingerprint.as_deref(),
+        );
+        assert!(committed.ok, "{}", committed.output);
+        assert_eq!(
+            command(
+                &repaired.worktree,
+                &["rev-list", "--parents", "-n", "1", "HEAD"]
+            )
+            .unwrap()
+            .split_whitespace()
+            .count(),
+            3
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("file")).unwrap(),
+            "base change\n"
+        );
+        assert_eq!(
+            command(&repo, &["branch", "--show-current"]).unwrap(),
+            "main"
         );
     }
 }
