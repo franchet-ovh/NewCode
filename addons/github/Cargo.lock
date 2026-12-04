@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "focus-addon-github"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "focus-addon-sdk",
  "serde",
