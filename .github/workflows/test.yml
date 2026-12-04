@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: branch-tests-${{ github.ref }}
+  group: branch-tests-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 env:
   CARGO_TERM_COLOR: always
@@ -188,7 +188,7 @@ jobs:
   publish-addons:
     name: Release addon ${{ matrix.addon }}
     needs: [changes, summary]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.addons != '[]'
+    if: github.ref == 'refs/heads/main'
     permissions:
       contents: write
     secrets: inherit
