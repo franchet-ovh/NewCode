@@ -64,7 +64,6 @@ enum State {
 }
 
 enum Event {
-    Reattached(Result<attachment::Attachment, String>),
     Detached,
     Started(Configuration, Result<Runtime, String>, &'static str),
     Stopped(Configuration, Result<(), String>),
@@ -130,7 +129,6 @@ impl DevContainer {
         };
         self.events = None;
         match event {
-            Event::Reattached(result) => self.reattached(result),
             Event::Detached => {
                 // Reload optional Compose configuration on the next frame, after
                 // the editor has observed the explicit return to local execution.

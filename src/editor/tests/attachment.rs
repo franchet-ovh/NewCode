@@ -120,7 +120,7 @@ fn in_process_attachment_saves_files_and_restores_independent_sessions() {
 }
 
 #[test]
-fn attachment_starts_in_container_and_survives_reconnect_failure_until_explicit_detach() {
+fn attachment_starts_in_container_and_offers_logs_and_detach() {
     let marker = "FOCUS_ATTACH_TEST_ROOT";
     let Ok(root) = std::env::var(marker) else {
         use std::os::unix::fs::PermissionsExt;
@@ -134,7 +134,7 @@ fn attachment_starts_in_container_and_survives_reconnect_failure_until_explicit_
         .unwrap();
         fs::set_permissions(docker, fs::Permissions::from_mode(0o700)).unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "editor::tests::attachment::attachment_starts_in_container_and_survives_reconnect_failure_until_explicit_detach", "--nocapture"])
+            .args(["--exact", "editor::tests::attachment::attachment_starts_in_container_and_offers_logs_and_detach", "--nocapture"])
             .env(marker, root.path())
             .env("FOCUS_TEST_DATA_HOME", root.path().join("data"))
             .env("XDG_DATA_HOME", root.path().join("data"))
@@ -226,35 +226,42 @@ fn attachment_starts_in_container_and_survives_reconnect_failure_until_explicit_
         "saved through attached workspace"
     );
 
-    // Drive real menu buttons so asynchronous reconnect and explicit detach are covered.
-    click(&mut app, &ctx, "Reconnect");
+    assert_eq!(
+        labels(&mut app, &ctx),
+        ["Show logs", "Connected to my-container", "Detach"]
+    );
+    click(&mut app, &ctx, "Show logs");
+    crate::test_frame(&ctx, Default::default(), |root| app.toolbar(root));
+    assert!(matches!(app.bottom_tab, super::super::logs::Tab::Logs));
+    assert_eq!(
+        app.logs.source,
+        Some(crate::logging::session::Source::DevContainer)
+    );
     assert_eq!(app.dev_container.runtime(), Some(&original));
-    wait(|| app.dev_container.tick());
-    let mut replacement = inspection;
-    replacement["Id"] = serde_json::json!("replacement-id");
-    fs::write(root.join("inspection.json"), replacement.to_string()).unwrap();
-    click(&mut app, &ctx, "Reconnect");
-    wait(|| app.dev_container.tick());
-    assert_eq!(
-        app.dev_container.runtime().unwrap().container_id,
-        "replacement-id"
-    );
-    fs::write(root.join("inspection.json"), "invalid inspection").unwrap();
-    click(&mut app, &ctx, "Reconnect");
-    wait(|| {
-        app.dev_container.tick();
-        labels(&mut app, &ctx)
-            .iter()
-            .any(|label| label.contains("failed"))
-    });
-    assert_eq!(
-        app.dev_container.runtime().unwrap().container_id,
-        "replacement-id"
-    );
+
+    // A failed save must leave the attached session and dirty buffer intact.
+    let blocked_file = workspace.join("cannot-save.txt");
+    fs::write(&blocked_file, "original").unwrap();
+    assert!(app.open_file(blocked_file.clone()));
+    app.buffer = "unsaved container edits".into();
+    app.mark_modified();
+    fs::remove_file(&blocked_file).unwrap();
+    fs::create_dir(&blocked_file).unwrap();
+    click(&mut app, &ctx, "Detach");
+    assert_eq!(app.dev_container.runtime(), Some(&original));
+    assert_eq!(app.active_file, Some(blocked_file.clone()));
+    assert_eq!(app.buffer, "unsaved container edits");
+    assert!(app.dirty);
+    fs::remove_dir(&blocked_file).unwrap();
+    fs::write(&blocked_file, "original").unwrap();
     click(&mut app, &ctx, "Detach");
     assert!(app.dev_container.runtime().is_none());
     assert!(!app.dev_container.tick());
     assert!(!app.window_title().contains("Devcontainer"));
+    assert_eq!(
+        fs::read_to_string(&blocked_file).unwrap(),
+        "unsaved container edits"
+    );
 
     // The existing workspace switch must clear an active attachment too.
     app.dev_container = crate::dev_container::DevContainer::attached(args.attachment.unwrap());

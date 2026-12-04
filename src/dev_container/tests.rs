@@ -189,6 +189,18 @@ fn rebuild_actions_are_available_before_connection_and_after_failure() {
             });
             assert_eq!(found, available, "{label}");
         }
+        for label in ["Reconnect", "Stop"] {
+            let found = output.shapes.iter().any(|shape| {
+                matches!(
+                    &shape.shape, egui::Shape::Text(text) if text.galley.job.text == label
+                )
+            });
+            assert_eq!(
+                found,
+                matches!(container.state, State::Ready(..)),
+                "{label}"
+            );
+        }
     }
 }
 
