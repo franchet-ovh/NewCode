@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run a CI phase with a deadline, process cleanup, and macOS hang diagnostics."""
 import argparse
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import signal
@@ -9,34 +10,46 @@ import sys
 import time
 
 
+@dataclass(frozen=True)
+class ProcessInfo:
+    pid: int
+    parent: int
+    group: int
+    state: str
+    command: str
+
+
 def descendants(pid):
     result = subprocess.run(
-        ['ps', '-ax', '-o', 'pid=,ppid=,command='],
+        ['ps', '-ax', '-o', 'pid=,ppid=,pgid=,stat=,command='],
         capture_output=True, text=True, errors='replace', timeout=5, check=True)
     processes = []
     for line in result.stdout.splitlines():
-        fields = line.strip().split(None, 2)
-        if len(fields) == 3:
-            processes.append((int(fields[0]), int(fields[1]), fields[2]))
+        fields = line.strip().split(None, 4)
+        if len(fields) == 5:
+            processes.append(ProcessInfo(int(fields[0]), int(fields[1]), int(fields[2]),
+                                         fields[3], fields[4]))
     owned = {pid}
     while True:
-        children = {child for child, parent, _ in processes if parent in owned}
+        children = {child.pid for child in processes if child.parent in owned}
         if children.issubset(owned):
-            return [(child, command) for child, _, command in processes if child in owned]
+            return [child for child in processes if child.pid in owned]
         owned.update(children)
 
 
 def diagnose(processes, directory):
     directory.mkdir(parents=True, exist_ok=True)
-    listing = '\n'.join(f'{pid} {command}' for pid, command in processes) + '\n'
+    listing = 'PID PPID PGID STAT COMMAND\n' + '\n'.join(
+        f'{p.pid} {p.parent} {p.group} {p.state} {p.command}' for p in processes) + '\n'
     print(listing, flush=True)
     (directory / 'processes.txt').write_text(listing)
     if sys.platform == 'darwin':
         # Sample test executables before Cargo; cap diagnostics at three samples.
-        ordered = sorted(processes, key=lambda item: '/deps/' not in item[1])
-        for pid, _ in ordered[:3]:
+        ordered = sorted((p for p in processes if not p.state.startswith('Z')),
+                         key=lambda item: '/deps/' not in item.command)
+        for info in ordered[:3]:
             subprocess.run(
-                ['sample', str(pid), '2', '-file', str(directory / f'sample-{pid}.txt')],
+                ['sample', str(info.pid), '2', '-file', str(directory / f'sample-{info.pid}.txt')],
                 timeout=10, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
 
 
@@ -45,12 +58,19 @@ def signal_processes(process, processes, signum):
         os.killpg(process.pid, signum)
     except ProcessLookupError:
         pass
+    except OSError as error:
+        # Darwin can reject signals to an exiting/zombie-only group with EPERM.
+        # Try individual owned descendants even when group signalling fails.
+        print(f'::warning::Could not signal process group {process.pid}: {error}', flush=True)
     # PTY shells and detached launch fixtures can create their own sessions.
-    for pid, _ in reversed(processes):
+    for info in reversed(processes):
         try:
-            os.kill(pid, signum)
+            os.kill(info.pid, signum)
         except ProcessLookupError:
             pass
+        except OSError as error:
+            print(f'::warning::Could not signal PID {info.pid} '
+                  f'(group {info.group}, sampled state {info.state}): {error}', flush=True)
 
 
 def run(command, timeout, name, diagnostics, grace=5):
@@ -92,7 +112,11 @@ def run(command, timeout, name, diagnostics, grace=5):
                     pass
                 # The leader can exit before a child that ignores SIGTERM.
                 signal_processes(process, processes, signal.SIGKILL)
-                process.wait()
+                try:
+                    process.wait(timeout=grace)
+                except subprocess.TimeoutExpired:
+                    print(f'::warning::PID {process.pid} could not be reaped within the '
+                          'cleanup deadline; see process diagnostics', flush=True)
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)

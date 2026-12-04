@@ -5,12 +5,49 @@ use std::{
     os::fd::FromRawFd,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
 };
+
+static SHUTDOWNS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+struct Shutdown;
+impl Drop for Shutdown {
+    fn drop(&mut self) {
+        *SHUTDOWNS.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        SHUTDOWNS.1.notify_all();
+    }
+}
+
+fn spawn_shutdown(work: impl FnOnce() + Send + 'static) {
+    *SHUTDOWNS.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    let pending = Shutdown;
+    thread::spawn(move || {
+        let _pending = pending;
+        work();
+    });
+}
+
+/// Called after the UI/event loop has ended, before the process exits and stops
+/// background threads. Tab/workspace changes never wait for these workers.
+pub(crate) fn finish_shutdown() {
+    let pending = SHUTDOWNS.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (pending, _) = SHUTDOWNS
+        .1
+        .wait_timeout_while(pending, std::time::Duration::from_secs(2), |count| {
+            *count > 0
+        })
+        .unwrap_or_else(|e| e.into_inner());
+    if *pending > 0 {
+        log::warn!(
+            "{} terminal shutdown workers exceeded the exit deadline",
+            *pending
+        );
+    }
+}
 
 pub(crate) struct Terminal {
     pub(crate) view: egui_tty::Terminal,
@@ -19,6 +56,7 @@ pub(crate) struct Terminal {
     container_id: Option<String>,
     pty: Arc<Pty>,
     stopping: Arc<AtomicBool>,
+    stop_reader: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
 }
@@ -48,12 +86,18 @@ impl Write for Input {
 
 struct Pty {
     input: Mutex<Box<dyn Write + Send>>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    child: Mutex<Box<dyn Child + Send + Sync>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    child: Mutex<Option<ShellChild>>,
+    closing: Arc<AtomicBool>,
 }
+
+type ShellChild = Box<dyn Child + Send + Sync>;
 
 impl egui_tty::Tty for Pty {
     fn write(&self, bytes: &[u8]) -> egui_tty::Result<()> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(egui_tty::Error::msg("Terminal is closing"));
+        }
         let mut input = self.input.lock().map_err(egui_tty::Error::msg)?;
         input
             .write_all(bytes)
@@ -64,6 +108,8 @@ impl egui_tty::Tty for Pty {
         self.master
             .lock()
             .map_err(egui_tty::Error::msg)?
+            .as_ref()
+            .ok_or_else(|| egui_tty::Error::msg("Terminal is closed"))?
             .resize(PtySize {
                 cols: cols.max(2),
                 rows: rows.max(2),
@@ -73,9 +119,11 @@ impl egui_tty::Tty for Pty {
             .map_err(egui_tty::Error::msg)
     }
     fn has_exited(&self) -> bool {
-        self.child
-            .lock()
-            .is_ok_and(|mut child| child.try_wait().is_ok_and(|status| status.is_some()))
+        self.child.lock().is_ok_and(|mut child| {
+            child
+                .as_mut()
+                .is_none_or(|child| child.try_wait().is_ok_and(|status| status.is_some()))
+        })
     }
 }
 
@@ -154,7 +202,7 @@ impl Terminal {
                 }),
             );
         }
-        let mut child = pair
+        let child = pair
             .slave
             .spawn_command(cmd)
             .map_err(|error| error.to_string())?;
@@ -192,19 +240,20 @@ impl Terminal {
         let (mut reader, writer, fd) = match handles {
             Ok(handles) => handles,
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                reap_after_close(child, Some(pair.master));
                 return Err(error);
             }
         };
         let (input, incoming) = mpsc::sync_channel(128);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop_reader = Arc::new(AtomicBool::new(false));
         let pty = Arc::new(Pty {
             input: Mutex::new(Box::new(Input(input))),
-            master: Mutex::new(pair.master),
-            child: Mutex::new(child),
+            master: Mutex::new(Some(pair.master)),
+            child: Mutex::new(Some(child)),
+            closing: stopping.clone(),
         });
         let (tx, output) = mpsc::sync_channel(128);
-        let stopping = Arc::new(AtomicBool::new(false));
         let mut terminal = Self {
             view: egui_tty::Terminal::with_scrollback(
                 egui_tty::TtyStream {
@@ -220,6 +269,7 @@ impl Terminal {
             container_id: runtime.map(|runtime| runtime.container_id.clone()),
             pty,
             stopping: stopping.clone(),
+            stop_reader: stop_reader.clone(),
             reader: None,
             writer: None,
         };
@@ -229,13 +279,14 @@ impl Terminal {
         }));
         terminal.reader = Some(thread::spawn(move || {
             let mut buffer = [0u8; 8192];
-            while !stopping.load(Ordering::Acquire) {
+            let mut disconnected = false;
+            while !stop_reader.load(Ordering::Acquire) {
                 let mut descriptor = libc::pollfd {
                     fd,
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                // SAFETY: descriptor is valid; Terminal retains the master until this thread joins.
+                // SAFETY: shutdown retains the master until this thread joins.
                 let ready = unsafe { libc::poll(&mut descriptor, 1, 50) };
                 if ready == 0 {
                     continue;
@@ -246,7 +297,7 @@ impl Terminal {
                     }
                     break;
                 }
-                if stopping.load(Ordering::Acquire) {
+                if stop_reader.load(Ordering::Acquire) {
                     break;
                 }
                 // A hangup/error is also a poll event, but does not guarantee
@@ -261,7 +312,12 @@ impl Terminal {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(count) => {
-                        // Bound queued output without dropping bytes; shutdown can interrupt backpressure.
+                        // macOS may wait for PTY output to drain before a killed
+                        // child becomes waitable. Keep reading during shutdown,
+                        // bypassing the widget's full/disconnected output queue.
+                        if disconnected || stopping.load(Ordering::Acquire) {
+                            continue;
+                        }
                         let mut bytes = buffer[..count].to_vec();
                         loop {
                             match tx.try_send(bytes) {
@@ -271,12 +327,15 @@ impl Terminal {
                                 }
                                 Err(mpsc::TrySendError::Full(pending)) => {
                                     if stopping.load(Ordering::Acquire) {
-                                        return;
+                                        break;
                                     }
                                     bytes = pending;
                                     thread::sleep(std::time::Duration::from_millis(5));
                                 }
-                                Err(mpsc::TrySendError::Disconnected(_)) => return,
+                                Err(mpsc::TrySendError::Disconnected(_)) => {
+                                    disconnected = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -325,37 +384,110 @@ impl Terminal {
     }
     #[cfg(test)]
     pub(crate) fn process_id(&self) -> Option<u32> {
-        self.pty.child.lock().unwrap().process_id()
+        self.pty
+            .child
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|child| child.process_id())
     }
 }
-impl Drop for Terminal {
-    fn drop(&mut self) {
+impl Terminal {
+    fn close(&mut self) {
         self.stopping.store(true, Ordering::Release);
-        // Hang up the current foreground job as a normal terminal close would.
-        if let Ok(master) = self.pty.master.lock() {
-            if let Some(fd) = master.as_raw_fd() {
-                // SAFETY: fd belongs to the live PTY. Only signal its foreground process group.
-                let group = unsafe { libc::tcgetpgrp(fd) };
-                if group > 0 && group != unsafe { libc::getpgrp() } {
-                    unsafe {
-                        libc::kill(-group, libc::SIGHUP);
+        let pty = self.pty.clone();
+        let stop_reader = self.stop_reader.clone();
+        let reader = self.reader.take();
+        let writer = self.writer.take();
+        let child = pty.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if child.is_none() && reader.is_none() && writer.is_none() {
+            return;
+        }
+        // The worker owns all resources until shutdown completes. Closing a tab
+        // or switching workspaces never waits for a shell on the UI thread.
+        spawn_shutdown(move || {
+            if let Ok(master) = pty.master.lock() {
+                if let Some(fd) = master.as_ref().and_then(|master| master.as_raw_fd()) {
+                    // SAFETY: fd belongs to the live PTY. Never signal our own group.
+                    let group = unsafe { libc::tcgetpgrp(fd) };
+                    if group > 0 && group != unsafe { libc::getpgrp() } {
+                        unsafe {
+                            libc::kill(-group, libc::SIGHUP);
+                        }
                     }
                 }
             }
-        }
-        if let Ok(mut child) = self.pty.child.lock() {
-            if !child.try_wait().is_ok_and(|status| status.is_some()) {
-                let _ = child.kill();
+            let mut child = child;
+            let reaped = child.as_mut().is_none_or(terminate_child);
+            stop_reader.store(true, Ordering::Release);
+            if let Some(reader) = reader {
+                let _ = reader.join();
             }
-            let _ = child.wait();
+            if let Some(writer) = writer {
+                let _ = writer.join();
+            }
+            // Close the last master descriptor even if the widget still holds
+            // a Pty reference. This releases Darwin's terminal-exit drain wait.
+            drop(pty.master.lock().unwrap_or_else(|e| e.into_inner()).take());
+            if !reaped {
+                if let Some(mut child) = child {
+                    if let Err(error) = child.wait() {
+                        log::warn!("Terminal child reap failed: {error}");
+                    }
+                }
+            }
+        });
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn terminate_child(child: &mut ShellChild) -> bool {
+    use std::time::{Duration, Instant};
+    if child.try_wait().is_ok_and(|status| status.is_some()) {
+        return true;
+    }
+    let started = Instant::now();
+    for (signal, deadline) in [
+        (libc::SIGHUP, Duration::from_millis(250)),
+        (libc::SIGKILL, Duration::from_secs(1)),
+    ] {
+        if let Some(pid) = child.process_id().and_then(|pid| i32::try_from(pid).ok()) {
+            // SAFETY: this is our unreaped child; its PID cannot be reused yet.
+            if unsafe { libc::kill(pid, signal) } < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    log::debug!("Terminal child signal failed: {error}");
+                }
+            }
         }
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return true,
+                Ok(None) if started.elapsed() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                _ => break,
+            }
         }
     }
+    false
+}
+
+fn reap_after_close(mut child: ShellChild, master: Option<Box<dyn MasterPty + Send>>) {
+    // Startup failed before I/O workers existed: close the PTY before waiting.
+    spawn_shutdown(move || {
+        drop(master);
+        if !terminate_child(&mut child) {
+            if let Err(error) = child.wait() {
+                log::warn!("Terminal child reap failed: {error}");
+            }
+        }
+    });
 }
 
 fn write_input(
@@ -400,11 +532,18 @@ fn write_input(
 impl Drop for Pty {
     fn drop(&mut self) {
         // Also covers widget initialization failures before Terminal exists.
-        if let Ok(child) = self.child.get_mut() {
-            if !child.try_wait().is_ok_and(|status| status.is_some()) {
-                let _ = child.kill();
-            }
-            let _ = child.wait();
+        let master = self
+            .master
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(child) = self
+            .child
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            reap_after_close(child, master);
         }
     }
 }
