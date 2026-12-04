@@ -188,7 +188,7 @@ jobs:
   publish-addons:
     name: Release addon ${{ matrix.addon }}
     needs: [changes, summary]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.addons != '[]'
+    if: github.ref == 'refs/heads/main'
     permissions:
       contents: write
     secrets: inherit
