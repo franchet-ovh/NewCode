@@ -182,51 +182,27 @@ fn workspace_changes_drop_attachment_without_loading_its_project_configuration()
 }
 
 #[test]
-fn reconnect_failure_preserves_runtime_and_replacement_requires_same_host_workspace() {
+fn attached_menu_offers_only_logs_and_detach() {
     let root = tempfile::tempdir().unwrap();
     let original = resolve(&inspection(root.path()), "/workspace").unwrap();
-    let mut container = DevContainer::attached(original.clone());
-    assert!(!container.reattached(Err("container missing".into())));
-    assert_eq!(container.runtime(), Some(&original.runtime));
-    let other = tempfile::tempdir().unwrap();
-    assert!(!container.reattached(Ok(
-        resolve(&inspection(other.path()), "/workspace").unwrap()
-    )));
-    assert_eq!(container.runtime(), Some(&original.runtime));
-    let mut replacement = original;
-    replacement.runtime.container_id = "replacement-id".into();
-    assert!(container.reattached(Ok(replacement.clone())));
-    assert_eq!(container.runtime(), Some(&replacement.runtime));
-}
-
-#[test]
-fn attached_menu_offers_reconnect_and_detach_without_container_lifecycle_actions() {
-    let root = tempfile::tempdir().unwrap();
-    let original = resolve(&inspection(root.path()), "/workspace").unwrap();
+    let name = original.request.container.clone();
     let mut container = DevContainer::attached(original);
     let ctx = egui::Context::default();
-    for failed in [false, true] {
-        if failed {
-            container.reattached(Err("missing".into()));
-        }
-        let output = crate::test_frame(&ctx, Default::default(), |root| {
-            egui::CentralPanel::default().show(root, |ui| container.menu(ui, &ctx));
-        });
-        let labels: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
-                _ => None,
-            })
-            .collect();
-        for label in ["Reconnect", "Detach", "Show logs"] {
-            assert!(labels.contains(&label));
-        }
-        for label in ["Stop", "Rebuild", "Rebuild without cache"] {
-            assert!(!labels.contains(&label));
-        }
-    }
+    let output = crate::test_frame(&ctx, Default::default(), |root| {
+        egui::CentralPanel::default().show(root, |ui| container.menu(ui, &ctx));
+    });
+    let labels: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        ["Show logs", &format!("Connected to {name}"), "Detach"]
+    );
     container.detach_attachment();
     assert!(container.runtime().is_none());
     assert!(container.tick());
@@ -280,12 +256,6 @@ fn live_attachment_preserves_container_and_edits_bind_mounted_files() {
     assert!(output.status.success());
     assert_eq!(output.stdout, b"saved from host");
     let mut dev = DevContainer::attached(attachment.clone());
-    dev.reconnect_attachment(egui::Context::default());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !dev.tick() {
-        assert!(std::time::Instant::now() < deadline);
-        thread::sleep(std::time::Duration::from_millis(10));
-    }
     dev.detach_attachment();
     drop(dev);
     let output = Command::new("docker")

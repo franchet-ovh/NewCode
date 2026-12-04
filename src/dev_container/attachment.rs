@@ -1,12 +1,11 @@
 //! Attach to an existing bind-mounted workspace without provisioning its container.
-use super::{DevContainer, Event, Runtime, State, diagnostics};
+use super::{DevContainer, Event, Runtime, State};
 use eframe::egui;
 use serde::Deserialize;
 use std::{
     path::{Component, Path, PathBuf},
     process::Command,
     sync::mpsc,
-    thread,
 };
 
 #[derive(Clone, Debug)]
@@ -23,8 +22,6 @@ pub(crate) struct Attachment {
 
 pub(super) struct Session {
     pub attachment: Attachment,
-    reconnecting: bool,
-    failed: bool,
 }
 
 #[derive(Deserialize)]
@@ -166,11 +163,7 @@ impl DevContainer {
         log::info!(target: "focus_editor::dev_container", "Attached to running container {}", attachment.request.container);
         Self {
             workspace: Some(attachment.runtime.host_workspace.clone()),
-            state: State::Attached(Session {
-                attachment,
-                reconnecting: false,
-                failed: false,
-            }),
+            state: State::Attached(Session { attachment }),
             events: None,
         }
     }
@@ -180,70 +173,13 @@ impl DevContainer {
             return;
         };
         let name = &session.attachment.request.container;
-        ui.label(if session.reconnecting {
-            format!("Reconnecting to {name}…")
-        } else if session.failed {
-            format!("Reconnect to {name} failed — see application log")
-        } else {
-            format!("Connected to {name}")
-        });
-        let reconnect = ui
-            .add_enabled(
-                !session.reconnecting,
-                focus_addon_support::ui_theme::control_button("Reconnect"),
-            )
-            .clicked();
+        ui.label(format!("Connected to {name}"));
         let detach = ui
             .add(focus_addon_support::ui_theme::control_button("Detach"))
             .clicked();
         if detach {
             ctx.data_mut(|data| data.insert_temp(egui::Id::new("detach_attached_container"), true));
             ui.close();
-        } else if reconnect {
-            self.reconnect_attachment(ctx.clone());
-            ui.close();
-        }
-    }
-
-    fn reconnect_attachment(&mut self, ctx: egui::Context) {
-        let State::Attached(session) = &mut self.state else {
-            return;
-        };
-        if session.reconnecting {
-            return;
-        }
-        session.reconnecting = true;
-        let previous = session.attachment.clone();
-        let (tx, rx) = mpsc::channel();
-        self.events = Some(rx);
-        thread::spawn(move || {
-            let result = previous.request.resolve();
-            let _ = tx.send(Event::Reattached(result));
-            ctx.request_repaint();
-        });
-    }
-
-    pub(super) fn reattached(&mut self, result: Result<Attachment, String>) -> bool {
-        let State::Attached(session) = &mut self.state else {
-            return false;
-        };
-        session.reconnecting = false;
-        match result.and_then(|attachment| {
-            same_workspace(&session.attachment, &attachment)?;
-            Ok(attachment)
-        }) {
-            Ok(attachment) => {
-                session.attachment = attachment;
-                session.failed = false;
-                log::info!(target: "focus_editor::dev_container", "Dev Container reconnect completed; connected");
-                true
-            }
-            Err(error) => {
-                session.failed = true;
-                diagnostics::failure("reconnect", &error);
-                // Keep routing tools into the previous container, never onto the host.
-                false
-            }
         }
     }
 
@@ -254,13 +190,6 @@ impl DevContainer {
         let _ = tx.send(Event::Detached);
         log::info!(target: "focus_editor::dev_container", "Detached from container; container left running");
     }
-}
-
-fn same_workspace(previous: &Attachment, next: &Attachment) -> Result<(), String> {
-    if previous.runtime.host_workspace != next.runtime.host_workspace {
-        return Err("Attached workspace now maps to a different host directory; relaunch with the container name and folder".into());
-    }
-    Ok(())
 }
 
 #[cfg(test)]
