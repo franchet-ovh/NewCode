@@ -2024,10 +2024,71 @@
         {
           "version": "0.8.0",
           "release": "addon_lsp-rust_0.8.0",
-          "status": "planned",
+          "status": "published",
           "protocol": 1,
           "editor_version_req": ">=0.6.0, <0.8.0",
-          "packages": []
+          "packages": [
+            {
+              "id": "lsp-rust",
+              "name": "Rust",
+              "category": "Language",
+              "background_agents": false,
+              "description": "Rust completion, type checking, Clippy linting, formatting, and symbols.",
+              "publisher": "Focus Editor project",
+              "version": "0.8.0",
+              "protocol": 1,
+              "target": "aarch64-apple-darwin",
+              "editor_version_req": ">=0.6.0, <0.8.0",
+              "archive": "focus-addon-lsp-rust-addon_lsp-rust_0.8.0-macos-arm64.tar.gz",
+              "size": 367500,
+              "sha256": "c159845bc102d76bc8a87165631b0268e3ad1a25509fe7d4fac6dcf5585ed264"
+            },
+            {
+              "id": "lsp-rust",
+              "name": "Rust",
+              "category": "Language",
+              "background_agents": false,
+              "description": "Rust completion, type checking, Clippy linting, formatting, and symbols.",
+              "publisher": "Focus Editor project",
+              "version": "0.8.0",
+              "protocol": 1,
+              "target": "aarch64-unknown-linux-gnu",
+              "editor_version_req": ">=0.6.0, <0.8.0",
+              "archive": "focus-addon-lsp-rust-addon_lsp-rust_0.8.0-linux-arm64.tar.gz",
+              "size": 394961,
+              "sha256": "e1573faa6fff0dc6632c95f584e212d081f11cbd2f77c703d94235e114526e90"
+            },
+            {
+              "id": "lsp-rust",
+              "name": "Rust",
+              "category": "Language",
+              "background_agents": false,
+              "description": "Rust completion, type checking, Clippy linting, formatting, and symbols.",
+              "publisher": "Focus Editor project",
+              "version": "0.8.0",
+              "protocol": 1,
+              "target": "x86_64-apple-darwin",
+              "editor_version_req": ">=0.6.0, <0.8.0",
+              "archive": "focus-addon-lsp-rust-addon_lsp-rust_0.8.0-macos-amd64.tar.gz",
+              "size": 382850,
+              "sha256": "e610e10038a9ced4335a92c64452f1b6fdc46bd51ee3c076efd06cdf56530c61"
+            },
+            {
+              "id": "lsp-rust",
+              "name": "Rust",
+              "category": "Language",
+              "background_agents": false,
+              "description": "Rust completion, type checking, Clippy linting, formatting, and symbols.",
+              "publisher": "Focus Editor project",
+              "version": "0.8.0",
+              "protocol": 1,
+              "target": "x86_64-unknown-linux-gnu",
+              "editor_version_req": ">=0.6.0, <0.8.0",
+              "archive": "focus-addon-lsp-rust-addon_lsp-rust_0.8.0-linux-amd64.tar.gz",
+              "size": 408042,
+              "sha256": "8d3123a9402a5e653aae85489988326684b08663cf6c5a8509ea531e8361b921"
+            }
+          ]
         },
         {
           "version": "0.7.4",
