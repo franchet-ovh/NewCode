@@ -13,6 +13,7 @@ fn authenticated_catalog_and_private_proxy() {
                 "--nocapture",
             ])
             .env("FOCUS_GATEWAY_TEST", "1")
+            .env("FOCUS_TEST_DATA_HOME", root.path().join("data"))
             .env("XDG_DATA_HOME", root.path().join("data"))
             .env("XDG_CONFIG_HOME", root.path().join("config"))
             .env_remove("FOCUS_EDITOR_SERVER_USERNAME")

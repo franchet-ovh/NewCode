@@ -1,6 +1,12 @@
 //! One application data root for logs and installed addons.
 use std::{io, path::PathBuf};
 pub(crate) fn data_root() -> io::Result<PathBuf> {
+    // Subprocess fixtures must also be isolated on macOS, where XDG_DATA_HOME
+    // does not change dirs::data_local_dir(). Never enable this in shipped builds.
+    #[cfg(test)]
+    if let Some(root) = std::env::var_os("FOCUS_TEST_DATA_HOME") {
+        return Ok(PathBuf::from(root).join("focus-editor"));
+    }
     dirs::data_local_dir()
         .map(|p| p.join("focus-editor"))
         .ok_or_else(|| io::Error::other("Cannot locate application data directory"))

@@ -16,6 +16,7 @@ impl Repo {
                 .as_nanos()
         ));
         std::fs::create_dir(&path).unwrap();
+        let path = path.canonicalize().unwrap();
         for args in [
             vec!["init", "-q"],
             vec!["config", "user.name", "Test"],
