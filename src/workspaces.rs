@@ -23,15 +23,38 @@ fn persist(workspace: &Workspace) -> io::Result<()> {
         .join(&workspace.id);
     std::fs::create_dir_all(&directory)?;
     let path = directory.join("workspace.json");
-    if std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Workspace>(&bytes).ok())
-        .as_ref()
-        == Some(workspace)
+    if !directory.join("forgotten").exists()
+        && std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Workspace>(&bytes).ok())
+            .as_ref()
+            == Some(workspace)
     {
         return Ok(());
     }
-    super::browser::registry::write_private(&path, workspace)
+    super::browser::registry::write_private(&path, workspace)?;
+    match std::fs::remove_file(directory.join("forgotten")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Hide a removed workspace without deleting its saved addon data. The marker also
+/// prevents legacy settings from importing the workspace again on the next launch.
+pub(crate) fn forget(path: &Path) -> io::Result<()> {
+    let directory = crate::app_paths::data_root()?
+        .join("workspaces")
+        .join(identity(path));
+    if !directory.exists() {
+        return Ok(());
+    }
+    std::fs::write(directory.join("forgotten"), b"")?;
+    match std::fs::remove_file(directory.join("workspace.json")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 pub(crate) fn remember(path: &Path) -> io::Result<Workspace> {
     let path = path.canonicalize()?;
@@ -59,6 +82,9 @@ pub(crate) fn list() -> io::Result<Vec<Workspace>> {
             || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
             || !entry.file_type().is_ok_and(|kind| kind.is_dir())
         {
+            continue;
+        }
+        if entry.path().join("forgotten").exists() {
             continue;
         }
         let path = entry.path().join("workspace.json");
