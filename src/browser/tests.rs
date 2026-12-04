@@ -67,10 +67,11 @@ fn http_session_reconnect_shutdown_and_timeout() {
             "--nocapture",
         ])
         .env("FOCUS_BROWSER_TEST_ROOT", root.path())
+        .env("FOCUS_TEST_DATA_HOME", root.path().join("data"))
         .env("XDG_DATA_HOME", root.path().join("data"))
         .env("XDG_CONFIG_HOME", root.path().join("config"))
         .env("SHELL", "/bin/sh")
-        .env("BROWSER", &opener)
+        .env("FOCUS_TEST_BROWSER", &opener)
         .env("FOCUS_TEST_LINK_OUT", root.path().join("opened-link"))
         .output()
         .unwrap();
@@ -83,6 +84,7 @@ fn http_session_reconnect_shutdown_and_timeout() {
 }
 
 fn host_round_trip(root: &std::path::Path) {
+    let root = root.canonicalize().unwrap();
     let workspace = root.join("project");
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::write(workspace.join("example.txt"), "original\n").unwrap();

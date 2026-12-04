@@ -177,6 +177,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
         let log = root.join("logs/launch.log");
         let result = root.join("result");
         let script = "printf '%s\\n' \"$PWD\" \"$1\" \"$2\" \"$3\"; printf 'stderr\\n' >&2; read ignored || printf 'stdin closed\\n'; sleep 0.2; printf done > \"$4\"";

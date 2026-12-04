@@ -2,6 +2,7 @@
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
     io::{Read, Write},
+    os::fd::FromRawFd,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -19,6 +20,30 @@ pub(crate) struct Terminal {
     pty: Arc<Pty>,
     stopping: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
+    writer: Option<JoinHandle<()>>,
+}
+
+struct Input(mpsc::SyncSender<Vec<u8>>);
+
+impl Write for Input {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .try_send(bytes.to_vec())
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "Terminal input queue is full",
+                ),
+                mpsc::TrySendError::Disconnected(_) => {
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Terminal input is closed")
+                }
+            })?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 struct Pty {
@@ -140,14 +165,28 @@ impl Terminal {
                 .master
                 .try_clone_reader()
                 .map_err(|error| error.to_string())?;
-            let writer = pair
-                .master
-                .take_writer()
-                .map_err(|error| error.to_string())?;
             let fd = pair
                 .master
                 .as_raw_fd()
                 .ok_or("PTY has no pollable descriptor")?;
+            // portable-pty's writer sends newline/EOT from Drop. That write can
+            // block on a full PTY during teardown (or when tests replace input).
+            // We explicitly hang up/reap the child, so only close this duplicate.
+            // SAFETY: fd is live; fcntl returns a new descriptor owned below.
+            let writer_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if writer_fd < 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            // SAFETY: this successful duplicate has exactly one owner.
+            let writer = unsafe { std::fs::File::from_raw_fd(writer_fd) };
+            // Duplicates share file status flags. Keep both directions nonblocking:
+            // poll readiness is only a hint, particularly during macOS PTY hangup.
+            // SAFETY: fd is the live master descriptor.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
             Ok::<_, String>((reader, writer, fd))
         })();
         let (mut reader, writer, fd) = match handles {
@@ -158,8 +197,9 @@ impl Terminal {
                 return Err(error);
             }
         };
+        let (input, incoming) = mpsc::sync_channel(128);
         let pty = Arc::new(Pty {
-            input: Mutex::new(writer),
+            input: Mutex::new(Box::new(Input(input))),
             master: Mutex::new(pair.master),
             child: Mutex::new(child),
         });
@@ -181,7 +221,12 @@ impl Terminal {
             pty,
             stopping: stopping.clone(),
             reader: None,
+            writer: None,
         };
+        let writer_stopping = stopping.clone();
+        terminal.writer = Some(thread::spawn(move || {
+            write_input(writer, fd, incoming, writer_stopping);
+        }));
         terminal.reader = Some(thread::spawn(move || {
             let mut buffer = [0u8; 8192];
             while !stopping.load(Ordering::Acquire) {
@@ -200,6 +245,18 @@ impl Terminal {
                         continue;
                     }
                     break;
+                }
+                if stopping.load(Ordering::Acquire) {
+                    break;
+                }
+                // A hangup/error is also a poll event, but does not guarantee
+                // that a blocking read can return on every PTY implementation.
+                // Drain readable bytes first when POLLIN and POLLHUP coexist.
+                if descriptor.revents & libc::POLLIN == 0 {
+                    if descriptor.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                        break;
+                    }
+                    continue;
                 }
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
@@ -223,7 +280,14 @@ impl Terminal {
                             }
                         }
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
                     Err(_) => break,
                 }
             }
@@ -287,6 +351,49 @@ impl Drop for Terminal {
         }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
+        }
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+}
+
+fn write_input(
+    mut writer: std::fs::File,
+    fd: std::os::fd::RawFd,
+    incoming: mpsc::Receiver<Vec<u8>>,
+    stopping: Arc<AtomicBool>,
+) {
+    use std::{io::ErrorKind, time::Duration};
+    while !stopping.load(Ordering::Acquire) {
+        let bytes = match incoming.recv_timeout(Duration::from_millis(50)) {
+            Ok(bytes) => bytes,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        let mut pending = bytes.as_slice();
+        while !pending.is_empty() && !stopping.load(Ordering::Acquire) {
+            match writer.write(pending) {
+                Ok(0) => return,
+                Ok(count) => pending = &pending[count..],
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    let mut descriptor = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    // SAFETY: writer owns a duplicate of this master, retained until join.
+                    let ready = unsafe { libc::poll(&mut descriptor, 1, 50) };
+                    if ready < 0 && std::io::Error::last_os_error().kind() != ErrorKind::Interrupted
+                        || descriptor.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                            != 0
+                    {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
         }
     }
 }

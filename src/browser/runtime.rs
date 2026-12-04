@@ -312,6 +312,7 @@ mod tests {
                 ])
                 .env("FOCUS_RUNTIME_TEST", "1")
                 .env("SHELL", "/bin/sh")
+                .env("FOCUS_TEST_DATA_HOME", root.path().join("data"))
                 .env("XDG_DATA_HOME", root.path().join("data"))
                 .env("XDG_CONFIG_HOME", root.path().join("config"))
                 .output()
@@ -339,6 +340,12 @@ mod tests {
             .frame("local", input(local.epoch, [1200.0, 800.0]))
             .unwrap()
             .unwrap();
+        // Test identical-frame suppression independently of background editor
+        // work: a live worker may legitimately deliver late Git or font updates.
+        for _ in 0..40 {
+            runtime.publish(runtime.latest.clone().unwrap());
+            assert!(runtime.snapshot("local").unwrap().is_none());
+        }
         let observer = runtime
             .frame("remote", input(local.epoch, [600.0, 400.0]))
             .unwrap()

@@ -33,6 +33,24 @@ pub(crate) fn external_url(value: &str) -> Result<reqwest::Url, &'static str> {
     Ok(url)
 }
 
+fn open_external_url(url: &str) -> std::io::Result<()> {
+    // The system browser ignores BROWSER on macOS. Exercise the same HTTP route
+    // through an explicit fixture, without opening Safari on the test runner.
+    #[cfg(test)]
+    if let Some(opener) = std::env::var_os("FOCUS_TEST_BROWSER") {
+        return if std::process::Command::new(opener)
+            .arg(url)
+            .status()?
+            .success()
+        {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("Test browser failed"))
+        };
+    }
+    webbrowser::open(url)
+}
+
 pub(crate) fn header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
     let mut matching = request.headers().iter().filter(|h| h.field.equiv(name));
     let value = matching.next()?.value.as_str();
@@ -337,7 +355,7 @@ impl Host {
                     );
                     return;
                 }
-                if webbrowser::open(url.as_str()).is_ok() {
+                if open_external_url(url.as_str()).is_ok() {
                     respond(request, 200, "application/json", "{}", false);
                 } else {
                     respond(request, 500, "text/plain", "Could not open the link", false);

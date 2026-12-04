@@ -252,7 +252,10 @@ fn inline_creation_submits_cancels_and_never_overwrites() {
     app.active_file = Some(displayed);
     for is_dir in [false, true] {
         app.create_entry(is_dir);
-        assert_eq!(app.creation.as_ref().unwrap().parent, nested);
+        assert_eq!(
+            app.creation.as_ref().unwrap().parent,
+            nested.canonicalize().unwrap()
+        );
         let id = app.creation.as_ref().unwrap().id();
         for _ in 0..4 {
             frame(&mut app, vec![]);

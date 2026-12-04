@@ -122,10 +122,13 @@ fn terminal_captures_keys_from_first_tab_without_editor_actions() {
     h.frame(vec![Event::Copy]);
     h.frame(vec![Event::Cut]);
     h.frame(vec![Event::Paste("pasted".into())]);
-    assert_eq!(
-        *h.capture.0.lock().unwrap(),
-        b"\t\x1b[Z\x1b\x1b[A\x1b[D\x06\x17\x13abc \xc3\xa9\x03\x18pasted"
-    );
+    let mut expected = b"\t\x1b[Z\x1b\x1b[A\x1b[D\x06\x17\x13abc \xc3\xa9".to_vec();
+    // macOS Copy/Cut events belong to Command shortcuts; Ctrl+C/X arrive as keys.
+    if !cfg!(target_os = "macos") {
+        expected.extend_from_slice(b"\x03\x18");
+    }
+    expected.extend_from_slice(b"pasted");
+    assert_eq!(*h.capture.0.lock().unwrap(), expected);
     h.frame(vec![Event::Ime(egui::ImeEvent::Commit("日本語".into()))]);
     assert!(h.capture.0.lock().unwrap().ends_with("日本語".as_bytes()));
     let sent = h.capture.0.lock().unwrap().clone();
@@ -314,6 +317,6 @@ fn selecting_text_copies_with_shift_and_ctrl_c_still_interrupts() {
         |command| matches!(command, egui::OutputCommand::CopyText(text) if text.trim() == "copy me")
     ));
     assert!(h.capture.0.lock().unwrap().is_empty());
-    h.frame(vec![Event::Copy]);
+    h.frame(vec![key(Key::C, Modifiers::CTRL)]);
     assert_eq!(*h.capture.0.lock().unwrap(), b"\x03");
 }

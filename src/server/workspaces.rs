@@ -255,7 +255,8 @@ mod tests {
         if std::env::var_os("FOCUS_PENDING_TEST").is_none() {
             let root = tempfile::tempdir().unwrap();
             let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "server::workspaces::tests::pending_launch_survives_restart_and_prevents_duplicates", "--nocapture"])
-                .env("FOCUS_PENDING_TEST", "1").env("XDG_DATA_HOME", root.path().join("data")).output().unwrap();
+                .env("FOCUS_PENDING_TEST", "1").env("FOCUS_TEST_DATA_HOME", root.path().join("data"))
+                .env("XDG_DATA_HOME", root.path().join("data")).output().unwrap();
             assert!(
                 output.status.success(),
                 "{}\n{}",

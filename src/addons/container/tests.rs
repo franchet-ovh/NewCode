@@ -205,6 +205,7 @@ fn live_container_assistants_smoke() {
                 "--nocapture",
             ])
             .env(MARKER, root.path())
+            .env("FOCUS_TEST_DATA_HOME", root.path().join("host-data"))
             .env("XDG_DATA_HOME", root.path().join("host-data"))
             .output()
             .unwrap();

@@ -87,6 +87,40 @@ fn session_drop_reaps_child_even_when_output_queue_is_full() {
 }
 
 #[test]
+fn replacing_captured_input_does_not_send_eof_to_the_live_shell() {
+    let mut session = Session::new("exec /bin/cat", None);
+    session.0.send(b"READY\n");
+    wait_for(&mut session.0, "READY");
+    let _output = session.0.capture_output(Box::new(std::io::sink()));
+    thread::sleep(Duration::from_millis(100));
+    assert!(!session.0.view.has_exited());
+}
+
+#[test]
+fn session_drop_stops_a_quiet_reader_and_reaps_a_child_ignoring_hangup() {
+    let mut session = Session::new("trap '' HUP; printf READY; exec /bin/cat", None);
+    wait_for(&mut session.0, "READY");
+    let pid = session.0.process_id().unwrap();
+    let start = Instant::now();
+    drop(session);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
+}
+
+#[test]
+fn input_backpressure_does_not_block_the_ui_or_terminal_shutdown() {
+    let mut session = Session::new("printf READY; exec /bin/sleep 60", None);
+    wait_for(&mut session.0, "READY");
+    let start = Instant::now();
+    session.0.view.send(&vec![b'x'; 1024 * 1024]).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    thread::sleep(Duration::from_millis(80));
+    let start = Instant::now();
+    drop(session);
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
 fn output_is_retained_after_shell_exit() {
     let mut session = Session::new("printf EXIT_MARKER", None);
     wait_for(&mut session.0, "EXIT_MARKER");
@@ -139,6 +173,7 @@ fn configured_shell_loads_startup_and_preserves_workspace() {
     }
     let root = std::env::temp_dir().join(format!("focus-shell-startup-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
     // Ubuntu's /etc/zsh/zshrc runs compinit before the user's .zshrc and can
     // block on a security prompt for runner-owned completion directories.
     // Its documented opt-out must be set in .zshenv, which loads first.

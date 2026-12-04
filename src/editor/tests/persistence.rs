@@ -42,6 +42,7 @@ fn workspace_switch_restores_state_and_handles_unsaved_choices() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "editor::tests::persistence::workspace_switch_restores_state_and_handles_unsaved_choices", "--nocapture"])
             .env(marker, root.path())
+            .env("FOCUS_TEST_DATA_HOME", root.path().join("data"))
             .env("XDG_DATA_HOME", root.path().join("data"))
             .env("XDG_CONFIG_HOME", root.path().join("config"))
             .output().unwrap();

@@ -24,6 +24,7 @@ fn in_process_attachment_saves_files_and_restores_independent_sessions() {
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "editor::tests::attachment::in_process_attachment_saves_files_and_restores_independent_sessions", "--nocapture"])
             .env(marker, root.path()).env("FOCUS_ATTACH_TEST_ROOT", root.path())
+            .env("FOCUS_TEST_DATA_HOME", root.path().join("data"))
             .env("XDG_DATA_HOME", root.path().join("data"))
             .env("XDG_CONFIG_HOME", root.path().join("config"))
             .env("PATH", root.path().join("bin")).output().unwrap();
@@ -35,7 +36,7 @@ fn in_process_attachment_saves_files_and_restores_independent_sessions() {
         );
         return;
     };
-    let root = PathBuf::from(root);
+    let root = PathBuf::from(root).canonicalize().unwrap();
     let workspace = root.join("source/sub project");
     fs::create_dir_all(&workspace).unwrap();
     fs::write(
@@ -135,6 +136,7 @@ fn attachment_starts_in_container_and_survives_reconnect_failure_until_explicit_
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "editor::tests::attachment::attachment_starts_in_container_and_survives_reconnect_failure_until_explicit_detach", "--nocapture"])
             .env(marker, root.path())
+            .env("FOCUS_TEST_DATA_HOME", root.path().join("data"))
             .env("XDG_DATA_HOME", root.path().join("data"))
             .env("XDG_CONFIG_HOME", root.path().join("config"))
             .env("PATH", root.path().join("bin"))
@@ -147,7 +149,7 @@ fn attachment_starts_in_container_and_survives_reconnect_failure_until_explicit_
         );
         return;
     };
-    let root = PathBuf::from(root);
+    let root = PathBuf::from(root).canonicalize().unwrap();
     let workspace = root.join("source/sub project");
     fs::create_dir_all(&workspace).unwrap();
     fs::write(

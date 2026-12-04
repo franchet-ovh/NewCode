@@ -328,7 +328,7 @@ mod tests {
     use std::{fs, path::Path, sync::Arc};
     fn fixture() -> (tempfile::TempDir, EditorApp, egui::Context) {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("a.py");
+        let path = root.path().canonicalize().unwrap().join("a.py");
         fs::write(&path, "pr").unwrap();
         let mut app = super::super::tests::test_app();
         app.active_file = Some(path.clone());

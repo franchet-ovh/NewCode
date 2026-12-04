@@ -26,7 +26,7 @@ jobs:
     defaults:
       run:
         shell: bash
-    timeout-minutes: 10
+    timeout-minutes: 5
     environment: release-version
     permissions:
       contents: read
@@ -124,7 +124,8 @@ jobs:
     needs: prepare
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    # 5m prepare + 75m slowest parallel build + 5m publish = 85m, excluding queueing.
+    timeout-minutes: 75
     defaults:
       run:
         shell: bash
@@ -157,7 +158,9 @@ jobs:
       - name: Package and verify native DMG
         env:
           TARGET: ${{ matrix.target }}
-        run: python3 scripts/release/package.py "$TARGET" "$RELEASE_TAG"
+        run: |
+          python3 scripts/ci/run_bounded.py --timeout 300 --name 'Package DMG' -- \
+            python3 scripts/release/package.py "$TARGET" "$RELEASE_TAG"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: release-${{ matrix.platform }}
@@ -177,7 +180,7 @@ jobs:
     defaults:
       run:
         shell: bash
-    timeout-minutes: 10
+    timeout-minutes: 5
     permissions:
       contents: write
     steps:
