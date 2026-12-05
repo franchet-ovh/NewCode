@@ -8,10 +8,71 @@
         {
           "version": "0.8.0",
           "release": "addon_agents_0.8.0",
-          "status": "planned",
+          "status": "published",
           "protocol": 1,
           "editor_version_req": ">=0.7.4, <0.8.0",
-          "packages": []
+          "packages": [
+            {
+              "id": "agents",
+              "name": "Agents",
+              "category": "IA Tools",
+              "background_agents": false,
+              "description": "Isolated background agents using your selected IA Harness.",
+              "publisher": "",
+              "version": "0.8.0",
+              "protocol": 1,
+              "target": "aarch64-apple-darwin",
+              "editor_version_req": ">=0.7.4, <0.8.0",
+              "archive": "focus-addon-agents-addon_agents_0.8.0-macos-arm64.tar.gz",
+              "size": 3763202,
+              "sha256": "fc86feec524795910134e0a7b68cbc4515161f9a9e9ccd306923f460ff62f3be"
+            },
+            {
+              "id": "agents",
+              "name": "Agents",
+              "category": "IA Tools",
+              "background_agents": false,
+              "description": "Isolated background agents using your selected IA Harness.",
+              "publisher": "",
+              "version": "0.8.0",
+              "protocol": 1,
+              "target": "aarch64-unknown-linux-gnu",
+              "editor_version_req": ">=0.7.4, <0.8.0",
+              "archive": "focus-addon-agents-addon_agents_0.8.0-linux-arm64.tar.gz",
+              "size": 4040476,
+              "sha256": "8bd32f14f9ee293a6608ed0ba67784cdda7a9c3cdfc664f8933d97bdf53c7028"
+            },
+            {
+              "id": "agents",
+              "name": "Agents",
+              "category": "IA Tools",
+              "background_agents": false,
+              "description": "Isolated background agents using your selected IA Harness.",
+              "publisher": "",
+              "version": "0.8.0",
+              "protocol": 1,
+              "target": "x86_64-apple-darwin",
+              "editor_version_req": ">=0.7.4, <0.8.0",
+              "archive": "focus-addon-agents-addon_agents_0.8.0-macos-amd64.tar.gz",
+              "size": 4074680,
+              "sha256": "b4cc7a6928a2f4aa87810c443db9cd0fdb972a0f6f904e7950e5f7eeee43f321"
+            },
+            {
+              "id": "agents",
+              "name": "Agents",
+              "category": "IA Tools",
+              "background_agents": false,
+              "description": "Isolated background agents using your selected IA Harness.",
+              "publisher": "",
+              "version": "0.8.0",
+              "protocol": 1,
+              "target": "x86_64-unknown-linux-gnu",
+              "editor_version_req": ">=0.7.4, <0.8.0",
+              "archive": "focus-addon-agents-addon_agents_0.8.0-linux-amd64.tar.gz",
+              "size": 4328063,
+              "sha256": "aba1e5ad079b0daeeb561aa632536ad47bffe4d90dc6206719b46edc9f7c59a6"
+            }
+          ]
         },
         {
           "version": "0.7.4",
