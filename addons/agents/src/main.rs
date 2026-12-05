@@ -311,6 +311,10 @@ impl Panel for App {
     }
 }
 fn main() {
+    if std::env::args().any(|arg| arg == "--version") {
+        println!("focus-addon-agents {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if let Err(error) = runner::run(App::default()) {
         eprintln!("{error}");
         std::process::exit(1);
