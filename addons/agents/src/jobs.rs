@@ -710,10 +710,11 @@ mod tests {
         AgentRequest,
     ) {
         let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path().join("repo");
+        let root = temp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
         fs::create_dir(&repo).unwrap();
-        let origin = temp.path().join("origin.git");
-        command(temp.path(), &["init", "--bare", origin.to_str().unwrap()]).unwrap();
+        let origin = root.join("origin.git");
+        command(&root, &["init", "--bare", origin.to_str().unwrap()]).unwrap();
         command(&repo, &["init", "-b", "main"]).unwrap();
         command(&repo, &["config", "user.name", "Agent test"]).unwrap();
         command(&repo, &["config", "user.email", "agent@example.test"]).unwrap();
@@ -726,14 +727,12 @@ mod tests {
         )
         .unwrap();
         command(&repo, &["push", "origin", "main:refs/heads/ai/issue-1"]).unwrap();
-        let worker = temp.path().join("worker");
+        let worker = root.join("worker");
         fs::write(&worker, "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"session_id\":\"session-1\"}' '{\"result\":{\"status\":\"ready\",\"summary\":\"fixture complete\",\"tests\":[\"fixture check\"],\"title\":\"Fix\",\"body\":\"Done\"}}'\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
         let mut manager = Manager::default();
-        manager
-            .load_from(temp.path().canonicalize().unwrap().join("agents"))
-            .unwrap();
+        manager.load_from(root.join("agents")).unwrap();
         let manifest = Manifest {
             id: "github".into(),
             ..Default::default()
