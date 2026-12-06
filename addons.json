@@ -6,6 +6,14 @@
       "path": "addons/agents",
       "versions": [
         {
+          "version": "0.8.1",
+          "release": "addon_agents_0.8.1",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.7.4, <0.8.0",
+          "packages": []
+        },
+        {
           "version": "0.8.0",
           "release": "addon_agents_0.8.0",
           "status": "published",
@@ -88,6 +96,14 @@
       "id": "codex",
       "path": "addons/codex",
       "versions": [
+        {
+          "version": "0.8.1",
+          "release": "addon_codex_0.8.1",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.6.1, <0.8.0",
+          "packages": []
+        },
         {
           "version": "0.8.0",
           "release": "addon_codex_0.8.0",
@@ -941,6 +957,14 @@
       "path": "addons/github",
       "versions": [
         {
+          "version": "0.8.1",
+          "release": "addon_github_0.8.1",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.6.0, <0.8.0",
+          "packages": []
+        },
+        {
           "version": "0.8.0",
           "release": "addon_github_0.8.0",
           "status": "published",
@@ -1598,6 +1622,14 @@
       "path": "addons/lsp-python",
       "versions": [
         {
+          "version": "0.8.1",
+          "release": "addon_lsp-python_0.8.1",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.6.0, <0.8.0",
+          "packages": []
+        },
+        {
           "version": "0.8.0",
           "release": "addon_lsp-python_0.8.0",
           "status": "published",
@@ -2235,6 +2267,14 @@
       "path": "addons/lsp-rust",
       "versions": [
         {
+          "version": "0.8.1",
+          "release": "addon_lsp-rust_0.8.1",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.6.0, <0.8.0",
+          "packages": []
+        },
+        {
           "version": "0.8.0",
           "release": "addon_lsp-rust_0.8.0",
           "status": "published",
@@ -2863,6 +2903,14 @@
       "id": "opencode",
       "path": "addons/opencode",
       "versions": [
+        {
+          "version": "0.8.1",
+          "release": "addon_opencode_0.8.1",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.6.1, <0.8.0",
+          "packages": []
+        },
         {
           "version": "0.8.0",
           "release": "addon_opencode_0.8.0",
