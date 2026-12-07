@@ -1,5 +1,4 @@
-"""Stamp release checkout manifests and lockfiles without resolving dependencies."""
-import argparse
+"""Validate release versions and prepare immutable version-bump PR contents."""
 from pathlib import Path
 import re
 import tomllib
@@ -36,44 +35,28 @@ def validate_versions(tag, root=Path(".")):
     return version
 
 
-def prepare(tag, root=Path(".")):
+def editor_version_files(project_text, lock_text, tag):
+    """Prepare PR contents without writing or stamping the build checkout."""
     version = release_version(tag)
-    changes = {}
-    projects = [root / "Cargo.toml"]
-    for project in projects:
-        text = project.read_text()
-        name = tomllib.loads(text)["package"]["name"]
-        sections = re.split(r'(?m)(?=^\[)', text)
-        for index, section in enumerate(sections):
-            if section.startswith("[package]\n"):
-                sections[index] = replace_version(section, version)
-                break
-        else:
-            raise ValueError(f"Missing package section: {project}")
-        changes[project] = "".join(sections)
-        lock = project.with_name("Cargo.lock")
-        blocks = lock.read_text().split("[[package]]")
-        matches = 0
-        for index in range(1, len(blocks)):
-            package = tomllib.loads(blocks[index])
-            if package["name"] == name and "source" not in package:
-                blocks[index] = replace_version(blocks[index], version)
-                matches += 1
-        if matches != 1:
-            raise ValueError(f"Expected one local package {name} in {lock}")
-        changes[lock] = "[[package]]".join(blocks)
-    # Validate every input before writing any changes.
-    for path, text in changes.items():
-        tomllib.loads(text)
-    for path, text in changes.items():
-        path.write_text(text)
-    return version
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("tag")
-    parser.add_argument("--check", action="store_true", help="Validate committed versions without editing files")
-    args = parser.parse_args()
-    version = validate_versions(args.tag) if args.check else prepare(args.tag)
-    print(f"Release version {version}")
+    name = tomllib.loads(project_text)['package']['name']
+    sections = re.split(r'(?m)(?=^\[)', project_text)
+    matches = 0
+    for index, section in enumerate(sections):
+        if section.startswith('[package]\n'):
+            sections[index] = replace_version(section, version)
+            matches += 1
+    if matches != 1:
+        raise ValueError('Expected one editor package section')
+    blocks = lock_text.split('[[package]]')
+    matches = 0
+    for index in range(1, len(blocks)):
+        package = tomllib.loads(blocks[index])
+        if package['name'] == name and 'source' not in package:
+            blocks[index] = replace_version(blocks[index], version)
+            matches += 1
+    if matches != 1:
+        raise ValueError('Expected one local editor package in Cargo.lock')
+    result = {'Cargo.toml': ''.join(sections), 'Cargo.lock': '[[package]]'.join(blocks)}
+    for value in result.values():
+        tomllib.loads(value)
+    return result

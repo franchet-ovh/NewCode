@@ -1,4 +1,4 @@
-name: Branch tests
+name: Tests and releases
 on:
   push:
     branches: ['**']
@@ -6,135 +6,154 @@ on:
 permissions:
   contents: read
   actions: read
+  pull-requests: read
 concurrency:
-  group: branch-tests-${{ github.head_ref || github.ref_name }}
+  # Main version bumps must not be displaced by later code or index-only pushes.
+  # PR runs and push routing are separate so a skipped push cannot cancel its PR.
+  group: ci-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.event.pull_request.number || github.ref_name }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 env:
   CARGO_TERM_COLOR: always
 jobs:
+  route:
+    runs-on: ubuntu-24.04
+    outputs:
+      run: ${{ steps.route.outputs.run }}
+      main: ${{ steps.route.outputs.main }}
+      head: ${{ steps.route.outputs.head }}
+      base: ${{ steps.route.outputs.base }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - id: route
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/routing.py route
+  cancel-integrated:
+    needs: route
+    if: >-
+      needs.route.outputs.run == 'true' &&
+      (needs.route.outputs.main == 'true' ||
+       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/routing.py cancel
   changes:
+    needs: route
+    if: needs.route.outputs.run == 'true'
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
       has_checks: ${{ steps.select.outputs.has_checks }}
       tooling: ${{ steps.select.outputs.tooling }}
       image: ${{ steps.ci-image.outputs.image }}
-      addons: ${{ steps.addons.outputs.addons }}
+      releases: ${{ steps.select.outputs.releases }}
+      has_releases: ${{ steps.select.outputs.has_releases }}
+      container: ${{ steps.select.outputs.container }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          ref: ${{ needs.route.outputs.head }}
           fetch-depth: 0
           persist-credentials: false
       - id: select
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          EVENT: ${{ github.event_name }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          REF: ${{ github.ref }}
+          BASE: ${{ needs.route.outputs.base }}
+          HEAD: ${{ needs.route.outputs.head }}
+          MAIN: ${{ needs.route.outputs.main }}
         run: |
-          if [ "$EVENT" = pull_request ]; then
-            python3 scripts/ci/changes.py --base "$BASE" --merge-base
+          if [ "$MAIN" = true ]; then
+            python3 scripts/ci/changes.py --base "$BASE" --head "$HEAD" --main
           else
-            if [ "$REF" = refs/heads/main ]; then
-              # Include changes from cancelled, failed, or coalesced main runs.
-              if ! BASE=$(gh api "repos/$GH_REPO/actions/workflows/test.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // "0000000000000000000000000000000000000000"'); then
-                BASE=0000000000000000000000000000000000000000
-              fi
-              python3 scripts/ci/changes.py --base "$BASE"
-            else
-              # Include earlier branch commits even if their CI was cancelled.
-              python3 scripts/ci/changes.py --base origin/main --merge-base
-            fi
+            python3 scripts/ci/changes.py --base "$BASE" --head "$HEAD" --merge-base
           fi
-      - name: Validate index and select planned releases
-        id: addons
+      - name: Validate index history
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          python3 scripts/release/addon_index.py select
-          if [ -n "$BASE" ] && [ "$BASE" != 0000000000000000000000000000000000000000 ]; then
-            python3 scripts/release/addon_index.py check --base "$BASE"
-          fi
-      - name: Resolve matching Linux CI image
+          BASE: ${{ needs.route.outputs.base }}
+        run: python3 scripts/release/addon_index.py check --base "$BASE"
+      - name: Resolve Linux CI image
         id: ci-image
         run: python3 scripts/ci/image.py resolve
   tooling:
-    needs: changes
+    needs: [route, changes]
     if: needs.changes.outputs.tooling == 'true'
-    container: ${{ needs.changes.outputs.image }}
-    defaults:
-      run:
-        shell: bash
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          ref: ${{ needs.route.outputs.head }}
           persist-credentials: false
       - name: Configure workspace Git
         uses: ./.github/actions/git-workspace
       - run: python3 -m unittest discover -s scripts/release -p 'test_*.py'
       - run: python3 -m unittest discover -s scripts/ci -p 'test_*.py'
-      - name: Validate installer index schema and compatibility requirements
-        run: |
-          if [ "${FOCUS_CI_IMAGE:-}" != 1 ]; then
-            rustup toolchain install stable --profile minimal
-            rustup default stable
-          fi
-          cargo run --quiet --locked --manifest-path crates/addon-sdk/Cargo.toml --example validate-index --target-dir target < addons.json
-  test:
-    needs: changes
-    if: needs.changes.outputs.has_checks == 'true'
+  check:
     name: Test ${{ matrix.component }} (${{ matrix.target }})
-    container: ${{ needs.changes.outputs.image }}
+    needs: [route, changes]
+    if: needs.changes.outputs.has_checks == 'true'
+    container: ${{ contains(matrix.target, 'linux') && needs.changes.outputs.image || '' }}
     defaults:
       run:
         shell: bash
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
-      - name: Configure workspace Git
-        uses: ./.github/actions/git-workspace
-      - uses: ./.github/actions/linux-checks
-        with:
-          target: ${{ matrix.target }}
-          component: ${{ matrix.component }}
-  test-macos:
-    name: Test editor (${{ matrix.target }})
-    needs: changes
-    if: needs.changes.outputs.has_checks == 'true' && contains(needs.changes.outputs.matrix, 'editor')
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-          - runner: macos-15
-            target: aarch64-apple-darwin
     env:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          ref: ${{ needs.route.outputs.head }}
           persist-credentials: false
+      - name: Configure workspace Git
+        uses: ./.github/actions/git-workspace
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        if: runner.os == 'macOS'
         with:
           python-version: '3.13'
-      - uses: ./.github/actions/macos-checks
+      - uses: ./.github/actions/linux-checks
+        if: runner.os == 'Linux'
         with:
+          component: ${{ matrix.component }}
           target: ${{ matrix.target }}
+          build-release: ${{ matrix.release && 'true' || 'false' }}
+      - uses: ./.github/actions/macos-checks
+        if: runner.os == 'macOS'
+        with:
+          component: ${{ matrix.component }}
+          target: ${{ matrix.target }}
+          build-release: ${{ matrix.release && 'true' || 'false' }}
+      - name: Package tested version
+        if: matrix.release
+        env:
+          COMPONENT: ${{ matrix.component }}
+          TARGET: ${{ matrix.target }}
+        run: python3 scripts/release/publish_release.py package --component "$COMPONENT" --target "$TARGET"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: matrix.release
+        with:
+          name: release-${{ matrix.component }}-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
   container-smoke:
     name: Container assistants (${{ matrix.target }})
-    needs: changes
-    if: needs.changes.outputs.has_checks == 'true' && (contains(needs.changes.outputs.matrix, 'editor') || contains(needs.changes.outputs.matrix, 'codex') || contains(needs.changes.outputs.matrix, 'opencode'))
+    needs: [route, changes]
+    if: needs.changes.outputs.container == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -150,11 +169,13 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          ref: ${{ needs.route.outputs.head }}
           persist-credentials: false
       - uses: ./.github/actions/linux-checks
         with:
           target: ${{ matrix.native }}
           component: editor
+          run-tests: 'false'
       - name: Build portable assistants and exercise isolated containers
         env:
           TARGET: ${{ matrix.target }}
@@ -176,8 +197,8 @@ jobs:
           done
   summary:
     name: CI summary
-    needs: [changes, tooling, test, test-macos, container-smoke]
-    if: always()
+    needs: [route, changes, tooling, check, container-smoke, cancel-integrated]
+    if: ${{ !cancelled() && needs.route.outputs.run == 'true' }}
     runs-on: ubuntu-24.04
     steps:
       - env:
@@ -185,24 +206,65 @@ jobs:
         run: |
           echo "$RESULTS" >> "$GITHUB_STEP_SUMMARY"
           echo "$RESULTS" | jq -e 'all(.[]; .result == "success" or .result == "skipped")'
-  publish-addons:
-    name: Release addon ${{ matrix.addon }}
-    needs: [changes, summary]
+  publish:
+    name: Publish ${{ matrix.component }} ${{ matrix.version }}
+    needs: [route, changes, summary]
     if: >-
-      !cancelled() &&
-      github.ref == 'refs/heads/main' &&
-      needs.changes.result == 'success' &&
-      needs.summary.result == 'success' &&
-      needs.changes.outputs.addons != '' &&
-      needs.changes.outputs.addons != '[]'
+      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.changes.result == 'success' && needs.summary.result == 'success' &&
+      needs.changes.outputs.has_releases == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release-version
+    concurrency:
+      group: release-${{ matrix.component }}-${{ matrix.version }}
+      cancel-in-progress: false
     permissions:
       contents: write
-    secrets: inherit
     strategy:
       fail-fast: false
-      matrix:
-        addon: ${{ fromJSON(needs.changes.outputs.addons) }}
-    uses: ./.github/workflows/addon-release.yml
-    with:
-      addon: ${{ matrix.addon }}
-      source-sha: ${{ github.sha }}
+      matrix: ${{ fromJSON(needs.changes.outputs.releases) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.route.outputs.head }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: release-${{ matrix.component }}-*
+          path: dist
+          merge-multiple: true
+      - name: Create index App token
+        if: matrix.kind == 'addon'
+        id: release-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+      - name: Record selected addon plan
+        if: matrix.kind == 'addon'
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          COMPONENT: ${{ matrix.component }}
+          SOURCE_SHA: ${{ needs.route.outputs.head }}
+        run: python3 scripts/release/publish_release.py plan --component "$COMPONENT" --source-sha "$SOURCE_SHA"
+      - name: Verify all assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMPONENT: ${{ matrix.component }}
+          SOURCE_SHA: ${{ needs.route.outputs.head }}
+        run: python3 scripts/release/publish_release.py publish --component "$COMPONENT" --source-sha "$SOURCE_SHA"
+      - name: Register verified addon packages
+        if: matrix.kind == 'addon'
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          COMPONENT: ${{ matrix.component }}
+          SOURCE_SHA: ${{ needs.route.outputs.head }}
+        run: python3 scripts/release/publish_release.py index --component "$COMPONENT" --source-sha "$SOURCE_SHA"

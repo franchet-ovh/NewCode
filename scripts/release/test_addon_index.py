@@ -1,4 +1,5 @@
 """Durable release selection, publication history, import, and concurrent registration."""
+import base64
 import copy
 import json
 from pathlib import Path
@@ -201,3 +202,34 @@ class IndexTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class AutomaticPlanTests(unittest.TestCase):
+    def test_manifest_bump_creates_a_plan_without_mutating_history(self):
+        index = fixture()
+        old = copy.deepcopy(index)
+        definition = {'id':'fixture','version':'1.0.1','protocol':1,'editor_version_req':'>=0.5.0, <0.6.0'}
+        result = registry.ensure_plan(index, definition)
+        self.assertEqual(index, old)
+        self.assertEqual(registry.record(result,'fixture','1.0.0')['status'],'reserved')
+        self.assertEqual(registry.record(result,'fixture','1.0.1')['status'],'planned')
+        registry.validate_transition(index,result)
+        self.assertEqual(registry.ensure_plan(result,definition),result)
+
+    def test_first_addon_can_be_planned_and_reserved_versions_never_reused(self):
+        definition={'id':'new','version':'0.1.0','protocol':1,'editor_version_req':'>=0.5.0, <0.6.0'}
+        result=registry.ensure_plan({'schema':1,'addons':[]},definition)
+        self.assertEqual(registry.record(result,'new','0.1.0')['status'],'planned')
+        registry.record(result,'new','0.1.0')['status']='reserved'
+        with self.assertRaises(ValueError):registry.ensure_plan(result,definition)
+
+    def test_concurrent_plan_writes_retry_without_losing_other_records(self):
+        definition={'id':'fixture','version':'1.0.1','protocol':1,'editor_version_req':'>=0.5.0, <0.6.0'}
+        concurrent=fixture()
+        concurrent['addons'].append({'id':'other','path':'addons/other','versions':[]})
+        with patch.object(registry,'remote',side_effect=[(fixture(),'old'),(concurrent,'new')]), \
+             patch.object(registry,'gh',side_effect=[GitHubError('HTTP 409 conflict'),'']) as gh,patch.object(registry.time,'sleep'):
+            registry.ensure_remote_plan('owner/repo',definition)
+            body=json.loads(gh.call_args.kwargs['input_data'])
+            updated=json.loads(base64.b64decode(body['content']))
+            self.assertEqual(body['sha'],'new')
+            self.assertEqual(registry.entry(updated,'other')['id'],'other')

@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Select Cargo consumers of changed paths; unknown inputs fail closed."""
+"""Select tests by ownership and releases by committed version changes."""
 import argparse
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'scripts/release'))
+from addon_release import build_matrix, stable
+from addon_index import check_metadata, validate_source
 
 
 def projects(root):
@@ -28,77 +32,117 @@ def local_dependencies(manifest):
 
 def select(paths, root=ROOT):
     manifests = projects(root)
-    affected = set()
-    tooling = False
+    affected, tooling = set(), False
     for path in paths:
         p = Path(path)
-        if path == 'addons.json':
-            tooling = True
-            continue
-        if p.suffix == '.md' or path.startswith('ui-mocks/') or p.suffix == '.png' and not path.startswith('addons/'):
-            continue
-        if path.startswith('scripts/release/'):
-            tooling = True
-            # Publisher changes must exercise addon builds as well.
-            affected.update(manifests)
-            continue
-        owners = [key for key, manifest in manifests.items()
-                  if manifest.parent != root and p.is_relative_to(manifest.parent.relative_to(root))]
-        if owners:
-            affected.update(owners)
-        elif path.startswith(('src/', 'tests/')) or path in ('Cargo.toml', 'Cargo.lock'):
+        # Skills and other embedded addon resources are executable inputs too.
+        if path.startswith('addons/'):
+            component = p.parts[1] if len(p.parts) > 1 else ''
+            if component in manifests and p.name != 'README.md':
+                affected.add(component)
+        elif path.startswith('crates/'):
+            if p.name != 'README.md':
+                affected.update(manifests)
+        elif path.startswith(('src/', 'tests/', 'assets/')) or path in ('Cargo.toml', 'Cargo.lock', 'build.rs'):
             affected.add('editor')
+        elif p.suffix == '.md' or path.startswith('ui-mocks/'):
+            continue
+        elif path == 'addons.json' or path.startswith(('scripts/ci/', 'scripts/release/')):
+            tooling = True
         else:
             affected.update(manifests)
             tooling = True
-    while True:
-        previous = affected.copy()
-        for key, manifest in manifests.items():
-            for dependency in local_dependencies(manifest):
-                if any(other in affected and other_path.resolve() == dependency for other, other_path in manifests.items()):
-                    affected.add(key)
-        if previous == affected:
-            break
     return sorted(affected), tooling
+
+
+def git(root, *args):
+    return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
 
 
 def changed_paths(base, head='HEAD', merge_base=False, root=ROOT):
     if not base.strip('0'):
-        raise ValueError('New branch')
+        return git(root, 'ls-tree', '-r', '--name-only', head).splitlines()
     if merge_base:
-        base = subprocess.check_output(['git', 'merge-base', base, head], cwd=root, text=True).strip()
+        base = git(root, 'merge-base', base, head)
     else:
-        subprocess.run(['git', 'merge-base', '--is-ancestor', base, head], cwd=root, check=True)
-    return [p for p in subprocess.check_output(
-        ['git', 'diff', '--name-only', '--no-renames', '-z', base, head], cwd=root
-    ).decode().split('\0') if p]
+        subprocess.run(['git', 'merge-base', '--is-ancestor', base, head], cwd=root, check=True, capture_output=True)
+    return [p for p in subprocess.check_output(['git', 'diff', '--name-only', '--no-renames', '-z', base, head], cwd=root).decode().split('\0') if p]
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--base', required=True)
-    parser.add_argument('--head', default='HEAD')
-    parser.add_argument('--merge-base', action='store_true')
-    args = parser.parse_args()
+def previous_version(root, base, path):
+    if not base.strip('0'):
+        return None
+    git(root, 'rev-parse', '--verify', f'{base}^{{commit}}')
+    present = subprocess.run(['git', 'cat-file', '-e', f'{base}:{path}'], cwd=root, capture_output=True)
+    if present.returncode:
+        return None
+    data = tomllib.loads(git(root, 'show', f'{base}:{path}'))
+    return data['package']['version'] if path.endswith('Cargo.toml') else data['version']
+
+
+def release_changes(base, head='HEAD', root=ROOT):
+    # Read the checked-out head, not a mutable remote branch.
+    if git(root, 'rev-parse', head) != git(root, 'rev-parse', 'HEAD'):
+        raise ValueError('Release selection requires the checked-out source SHA')
+    paths = changed_paths(base, head, root=root)
+    releases = []
+    for component, manifest_path in projects(root).items():
+        if manifest_path.parent.parent == root / 'crates':
+            continue
+        relative = str(manifest_path.relative_to(root))
+        addon = component != 'editor'
+        addon_path = str(manifest_path.with_name('addon.toml').relative_to(root))
+        watched = (relative, addon_path) if addon else (relative,)
+        if not any(path in paths for path in watched):
+            continue
+        package = tomllib.loads(manifest_path.read_text())['package']
+        current = package['version']
+        stable(current)
+        old = previous_version(root, base, relative)
+        if old is not None and stable(current) < stable(old):
+            raise ValueError(f'{component}: version must not decrease ({old} -> {current})')
+        lock = tomllib.loads(manifest_path.with_name('Cargo.lock').read_text())['package']
+        local = [p for p in lock if p['name'] == package['name'] and 'source' not in p]
+        if len(local) != 1 or local[0]['version'] != current:
+            raise ValueError(f'{component}: committed manifest and local lockfile versions differ')
+        if addon:
+            definition = tomllib.loads(manifest_path.with_name('addon.toml').read_text())
+            check_metadata(manifest_path.with_name('addon.toml'), definition)
+            previous_addon = previous_version(root, base, addon_path)
+            if previous_addon != old:
+                raise ValueError(f'{component}: previous Cargo/addon versions differ')
+        if old != current:
+            releases.append({'component': component, 'version': current, 'kind': 'addon' if addon else 'editor',
+                             'tag': f'addon_{component}_{current}' if addon else f'v{current}'})
+    return releases
+
+
+def plan(base, head='HEAD', main=False, merge_base=False, root=ROOT):
     try:
-        affected, tooling = select(changed_paths(args.base, args.head, args.merge_base))
+        paths = changed_paths(base, head, merge_base, root)
+        affected, tooling = select(paths, root)
     except (ValueError, subprocess.CalledProcessError):
-        affected, tooling = sorted(projects(ROOT)), True
+        if main:
+            raise ValueError('Cannot establish main push range; refusing release selection')
+        paths, affected, tooling = [], sorted(projects(root)), True
+    releases = release_changes(base, head, root) if main else []
+    releasing = {r['component']: r for r in releases}
+    affected = sorted(set(affected) | releasing.keys())
     matrix = []
+    manifests = projects(root)
     for component in affected:
-        for runner, target in [('ubuntu-24.04', 'x86_64-unknown-linux-gnu'), ('ubuntu-24.04-arm', 'aarch64-unknown-linux-gnu')]:
-            matrix.append(dict(component=component, runner=runner, target=target))
-    from sys import path as module_path
-    module_path.insert(0, str(ROOT / 'scripts/release'))
-    from addon_release import build_matrix
-    for component in affected:
-        manifest = ROOT / 'addons' / component / 'addon.toml'
-        if manifest.is_file():
-            definition = tomllib.loads(manifest.read_text())
-            if definition.get('execution') == 'workspace':
-                matrix.extend(dict(component=component, **item) for item in build_matrix(definition)['include'] if item['target'].endswith('-musl'))
-    result = {'matrix': {'include': matrix}, 'has_checks': bool(matrix), 'tooling': tooling,
-              'addons': [a for a in affected if (ROOT / 'addons' / a / 'addon.toml').is_file()]}
+        manifest = manifests[component]
+        definition = tomllib.loads(manifest.with_name('addon.toml').read_text()) if component != 'editor' and manifest.parent.parent == root / 'addons' else {}
+        kind = 'editor' if component == 'editor' else 'addon' if definition else 'crate'
+        for target in build_matrix(definition)['include']:
+            matrix.append(dict(target, component=component, kind=kind, release=component in releasing,
+                               tag=releasing.get(component, {}).get('tag', '')))
+    container = 'editor' in affected and any(p.startswith(('src/dev_container/', 'src/addons/container', 'crates/addon-support/src/container')) for p in paths)
+    return {'matrix': {'include': matrix}, 'has_checks': bool(matrix), 'tooling': tooling,
+            'releases': {'include': releases}, 'has_releases': bool(releases), 'container': container}
+
+
+def emit(result):
     if os.environ.get('GITHUB_OUTPUT'):
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
             for key, value in result.items():
@@ -106,7 +150,18 @@ def main():
     print(json.dumps(result, indent=2))
     if os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
-            output.write('Selected checks: ' + ', '.join(affected) + ('; Python tooling' if tooling else '') + '\n')
+            output.write('### Selected tests and version-driven releases\n\n```json\n' + json.dumps(result, indent=2) + '\n```\n')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--base', required=True)
+    parser.add_argument('--head', default='HEAD')
+    parser.add_argument('--merge-base', action='store_true')
+    parser.add_argument('--main', action='store_true')
+    args = parser.parse_args()
+    validate_source(ROOT)
+    emit(plan(args.base, args.head, args.main, args.merge_base))
 
 
 if __name__ == '__main__':
