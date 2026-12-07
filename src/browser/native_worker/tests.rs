@@ -97,28 +97,29 @@ fn replace_text(worker: &Worker, epoch: u64, text: &str) {
                 physical_key: Some(egui::Key::A),
                 pressed: true,
                 repeat: false,
-                modifiers: Modifiers {
-                    ctrl: true,
-                    command: true,
-                    ..Modifiers::NONE
-                },
+                modifiers: command_modifiers(),
             },
             egui::Event::Key {
                 key: egui::Key::A,
                 physical_key: Some(egui::Key::A),
                 pressed: false,
                 repeat: false,
-                modifiers: Modifiers {
-                    ctrl: true,
-                    command: true,
-                    ..Modifiers::NONE
-                },
+                modifiers: command_modifiers(),
             },
             egui::Event::Text(text.into()),
         ],
     );
     next.focused = true;
     worker.sender.send(Command::Input(next)).unwrap();
+}
+
+fn command_modifiers() -> Modifiers {
+    Modifiers::COMMAND
+        | if cfg!(target_os = "macos") {
+            Modifiers::MAC_CMD
+        } else {
+            Modifiers::CTRL
+        }
 }
 
 #[test]
@@ -270,11 +271,7 @@ fn native_session_idle_delivery_backpressure_input_close_and_cleanup() {
                 physical_key: Some(egui::Key::A),
                 pressed: true,
                 repeat: false,
-                modifiers: Modifiers {
-                    ctrl: true,
-                    command: true,
-                    ..Modifiers::NONE
-                },
+                modifiers: command_modifiers(),
             },
             egui::Event::Copy,
             egui::Event::Key {
@@ -288,12 +285,39 @@ fn native_session_idle_delivery_backpressure_input_close_and_cleanup() {
     );
     copy.focused = true;
     worker.sender.send(Command::Input(copy)).unwrap();
-    assert_eq!(
-        close_result(&worker, CloseAction::Check),
-        CloseResult::Allowed
-    );
+    worker
+        .sender
+        .send(Command::Close(CloseAction::Check))
+        .unwrap();
     acknowledge(&worker, false);
-    let copied = frame(&worker);
+    // A snapshot can arrive before the close reply. Unlike close_result, retain
+    // its one-shot commands instead of acknowledging and discarding them.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut checked = false;
+    let mut copied = None;
+    while !checked || copied.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match worker
+            .incoming
+            .recv_timeout(remaining)
+            .expect("Copy frame or close reply was never delivered")
+        {
+            Event::Close(result) => {
+                assert_eq!(result, CloseResult::Allowed);
+                checked = true;
+            }
+            Event::Frame(next) if !next.output.commands.is_empty() => {
+                assert!(
+                    copied.replace(next).is_none(),
+                    "Clipboard command delivered twice"
+                );
+            }
+            Event::Frame(_) => acknowledge(&worker, false),
+            Event::Failed(error) => panic!("{error}"),
+            _ => panic!("Unexpected copy event"),
+        }
+    }
+    let copied = copied.unwrap();
     assert_eq!(
         copied.output.commands,
         [egui::OutputCommand::CopyText("second edit".into())]
