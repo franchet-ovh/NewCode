@@ -86,11 +86,10 @@ mv -f "$temporary" "$directory/auth.json"
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     #[test]
-    #[cfg(target_os = "linux")]
     fn authentication_transfer_is_private_and_preserves_other_files() {
         use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("focus-addon-auth-{}", std::process::id()));

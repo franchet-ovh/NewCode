@@ -40,18 +40,41 @@ fn texts(output: &egui::FullOutput) -> Vec<&egui::epaint::TextShape> {
     }
     out
 }
-fn key(key: egui::Key) -> egui::Event {
+fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
     egui::Event::Key {
         key,
         physical_key: Some(key),
         pressed: true,
         repeat: false,
-        modifiers: egui::Modifiers::CTRL,
+        modifiers,
     }
 }
 
 #[test]
 fn long_drafts_scroll_to_both_ends_without_moving_controls_or_losing_text() {
+    for os in [
+        egui::os::OperatingSystem::Nix,
+        egui::os::OperatingSystem::Mac,
+        egui::os::OperatingSystem::Windows,
+    ] {
+        assert_long_draft_layout(os);
+    }
+}
+
+fn assert_long_draft_layout(os: egui::os::OperatingSystem) {
+    let (start, end, modifiers) = if os == egui::os::OperatingSystem::Mac {
+        (
+            egui::Key::ArrowUp,
+            egui::Key::ArrowDown,
+            egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND,
+        )
+    } else {
+        (
+            egui::Key::Home,
+            egui::Key::End,
+            egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        )
+    };
     for size in [
         egui::vec2(260.0, 420.0),
         egui::vec2(260.0, 700.0),
@@ -59,6 +82,7 @@ fn long_drafts_scroll_to_both_ends_without_moving_controls_or_losing_text() {
         egui::vec2(700.0, 800.0),
     ] {
         let ctx = egui::Context::default();
+        ctx.set_os(os);
         theme::apply(&ctx);
         ctx.style_mut_of(egui::Theme::Light, |style| {
             style.scroll_animation = egui::style::ScrollAnimation::none();
@@ -110,8 +134,8 @@ fn long_drafts_scroll_to_both_ends_without_moving_controls_or_losing_text() {
         };
         frame(&ctx, size, vec![], &mut draw);
         ctx.memory_mut(|m| m.request_focus(id));
-        frame(&ctx, size, vec![key(egui::Key::Home)], &mut draw);
-        frame(&ctx, size, vec![key(egui::Key::End)], &mut draw);
+        frame(&ctx, size, vec![key(start, modifiers)], &mut draw);
+        frame(&ctx, size, vec![key(end, modifiers)], &mut draw);
         let output = frame(&ctx, size, vec![], &mut draw);
         let viewport = ctx
             .data(|d| d.get_temp::<egui::Rect>(id.with("viewport")))
@@ -125,7 +149,8 @@ fn long_drafts_scroll_to_both_ends_without_moving_controls_or_losing_text() {
                 .unwrap()
                 .offset
                 .y
-                > 100.0
+                > 100.0,
+            "The last line must be visible on {os:?} at {size:?}"
         );
         let send = texts(&output)
             .into_iter()
@@ -133,7 +158,7 @@ fn long_drafts_scroll_to_both_ends_without_moving_controls_or_losing_text() {
             .unwrap()
             .visual_bounding_rect();
         assert!(send.top() >= viewport.bottom());
-        frame(&ctx, size, vec![key(egui::Key::Home)], &mut draw);
+        frame(&ctx, size, vec![key(start, modifiers)], &mut draw);
         frame(&ctx, size, vec![], &mut draw);
         assert!(
             egui::scroll_area::State::load(&ctx, scroll_id)
@@ -146,7 +171,12 @@ fn long_drafts_scroll_to_both_ends_without_moving_controls_or_losing_text() {
                 .unwrap()
                 .offset
         );
-        frame(&ctx, size, vec![key(egui::Key::Enter)], &mut draw);
+        frame(
+            &ctx,
+            size,
+            vec![key(egui::Key::Enter, egui::Modifiers::CTRL)],
+            &mut draw,
+        );
         drop(draw);
         assert_eq!(sent, 1);
         assert_eq!(input, original);
