@@ -8,6 +8,7 @@ import sys
 import tomllib
 import base64
 import uuid
+import copy
 
 from addon_release import next_version, stable, editor_compatibility, version_files
 from addon_index import remote, entry, planned, encode, validate
@@ -34,7 +35,7 @@ def contents(repo, sha, path):
               '-H', 'Accept: application/vnd.github.raw+json')
 
 
-def create_pr(repo, sha, changes, releases):
+def create_pr(repo, sha, changes, releases, title=None):
     # A single tree/commit publishes the complete batch to the new branch.
     tree = []
     for path, content in sorted(changes.items()):
@@ -42,12 +43,12 @@ def create_pr(repo, sha, changes, releases):
         tree.append({'path': path, 'mode': '100644', 'type': 'blob', 'sha': blob['sha']})
     base = api(repo, f'git/commits/{sha}')
     tree = api(repo, 'git/trees', {'base_tree': base['tree']['sha'], 'tree': tree})
-    title = 'chore: release addons ' + ', '.join(f'{addon} {version}' for addon, version in releases)
+    title = title or 'chore: release addons ' + ', '.join(f'{addon} {version}' for addon, version in releases)
     commit = api(repo, 'git/commits', {'message': title, 'tree': tree['sha'], 'parents': [sha]})
     branch = f'release/addons-{sha[:12]}-{uuid.uuid4().hex[:12]}'
     api(repo, 'git/refs', {'ref': f'refs/heads/{branch}', 'sha': commit['sha']})
     url = f'https://github.com/{repo}/tree/{branch}'
-    body = ('Prepare independently versioned addon releases:\n\n' +
+    body = ('Prepare independently versioned releases:\n\n' +
             '\n'.join(f'- `{addon}`: `{version}`' for addon, version in releases) +
             '\n\nAfter merging, main CI builds the committed versions. The addon index exposes downloads only after successful publication.')
     try:
@@ -165,29 +166,37 @@ def run(argv=None):
     for addon in selected:
         if addon not in addons:
             raise ValueError(f'Unknown addon: {addon}. Available: {", ".join(sorted(addons))}')
-    # Validate every selected manifest/version before creating any remote objects.
+    changes, releases = prepare_changes(args.repo, sha, index, selected, args.bump, args.version, args.editor_from, args.editor_to)
+    print(f'\nRepository: {args.repo}\nSource: main at {sha}')
+    for addon, version in releases:
+        print(f'Addon: {addon}  Version: {version}  Tag: addon_{addon}_{version}')
+    create_pr(args.repo, sha, changes, releases)
+
+
+def prepare_changes(repo, sha, index, selected, bump=None, explicit=None, lower='', upper=''):
+    index = copy.deepcopy(index)
     releases = []
     changes = {}
     for addon in selected:
-        path = addons[addon]
-        files = {name: contents(args.repo, sha, f'{path}/{name}')
+        path = entry(index, addon)['path']
+        files = {name: contents(repo, sha, f'{path}/{name}')
                  for name in ('addon.toml', 'Cargo.toml', 'Cargo.lock')}
         manifest = tomllib.loads(files['addon.toml'])
         if manifest['id'] != addon:
             raise ValueError('Addon manifest ID does not match its directory')
         current = manifest['version']
         stable(current)
-        editor_compatibility(manifest, args.editor_from, args.editor_to)
+        editor_compatibility(manifest, lower, upper)
         versions = sorted((v['version'] for v in entry(index, addon)['versions']), key=stable)
-        if args.version:
-            version = next_version(current, [current, *versions], args.version)
-        elif args.bump:
-            version = bump_version(current, versions, args.bump)
+        if explicit:
+            version = next_version(current, [current, *versions], explicit)
+        elif bump:
+            version = bump_version(current, versions, bump)
         else:
             print(f'\nAddon: {addon}')
             version = select_version(current, [current, *versions])
         prepared = version_files(files['addon.toml'], files['Cargo.toml'], files['Cargo.lock'],
-                                 version, args.editor_from, args.editor_to)
+                                 version, lower, upper)
         changes.update({f'{path}/{name}': text for name, text in prepared.items()})
         manifest = tomllib.loads(prepared['addon.toml'])
         for old in entry(index, addon)['versions']:
@@ -197,10 +206,7 @@ def run(argv=None):
         releases.append((addon, version))
     validate(index)
     changes['addons.json'] = encode(index)
-    print(f'\nRepository: {args.repo}\nSource: main at {sha}')
-    for addon, version in releases:
-        print(f'Addon: {addon}  Version: {version}  Tag: addon_{addon}_{version}')
-    create_pr(args.repo, sha, changes, releases)
+    return changes, releases
 
 
 def main(argv=None):

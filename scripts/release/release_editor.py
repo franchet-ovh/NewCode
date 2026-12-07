@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
-"""Release the editor from main, optionally releasing all addons with minor bumps."""
+"""Prepare an editor version-bump PR, optionally including addon minor bumps."""
 import argparse
-from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
 import tomllib
 
 from publish_addon import next_version, release_pages, stable
-from release_addon import DEFAULT_REPO, bump_version, gh
-
-
-WORKFLOW = 'release.yml'
-ADDON_SCRIPT = Path(__file__).resolve().with_name('release_addon.py')
-
+from github_api import api
+from release_addon import DEFAULT_REPO, bump_version, gh, contents, create_pr, prepare_changes
+from addon_index import remote
+from prepare_version import editor_version_files
 
 def validate_version(version):
     if not isinstance(version, str):
@@ -53,64 +49,43 @@ def release_versions(repo):
     return sorted(versions, key=stable)
 
 
-def release_addons(repo, editor_url):
-    command = [sys.executable, str(ADDON_SCRIPT), '--all', '--minor', '--repo', repo]
-    print('\nPreparing an addon release PR with independent minor version bumps…', flush=True)
-    try:
-        result = subprocess.run(command, check=False)
-    except OSError as error:
-        raise RuntimeError(f'Editor release was created: {editor_url}\n'
-                           f'Could not start the addon release helper: {error}') from error
-    if result.returncode:
-        raise RuntimeError(f'Editor release was created: {editor_url}\n'
-                           f'Addon release helper exited with status {result.returncode}. '
-                           'An addon release branch may already exist; inspect its output before retrying. '
-                           'Recover the addon PR with release_addon.py rather than recreating the editor release.')
-
-
 def run(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     version = parser.add_mutually_exclusive_group()
-    version.add_argument('--version', help='Explicit stable x.y.z editor version; defaults to the current main version')
+    version.add_argument('--version', help='Explicit stable editor version; defaults to the next patch')
     for bump in ('major', 'minor', 'patch'):
         version.add_argument(f'--{bump}', action='store_const', dest='bump', const=bump,
                              help=f'Apply a SemVer {bump} bump using the highest source or released/reserved version')
     parser.add_argument('--with-addon', action='store_true',
-                        help='After creating the editor release, prepare an addon PR with release_addon.py --all --minor')
+                        help='Include independent minor addon bumps in the same version PR')
     parser.add_argument('--repo', default=DEFAULT_REPO, help=f'GitHub owner/repo (default: {DEFAULT_REPO})')
     args = parser.parse_args(argv)
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', args.repo):
         parser.error('--repo must be owner/repo')
     if args.version:
         validate_version(args.version)
-    if args.with_addon and not ADDON_SCRIPT.is_file():
-        raise ValueError(f'Addon release helper not found: {ADDON_SCRIPT}')
     if not shutil.which('gh'):
         raise RuntimeError('GitHub CLI (gh) is required; install it and run gh auth login')
     gh('auth', 'status')
     sha, current = source_version(args.repo)
     versions = release_versions(args.repo)
-    if args.bump:
-        chosen = bump_version(current, versions, args.bump)
-    else:
-        try:
-            chosen = next_version(current, versions, args.version or current)
-        except ValueError as error:
-            raise ValueError(f'{error}. Select a newer version with --version, --patch, --minor, or --major.') from error
-    tag = f'v{chosen}'
-    url = f'https://github.com/{args.repo}/releases/tag/{tag}'
-    workflow_url = f'https://github.com/{args.repo}/actions/workflows/{WORKFLOW}'
-    print(f'\nRepository: {args.repo}\nSource: main at {sha}\nVersion: {chosen}\nTag: {tag}\n', flush=True)
-    try:
-        gh('release', 'create', tag, '--repo', args.repo, '--target', sha, '--title', tag, '--generate-notes')
-    except (RuntimeError, OSError) as error:
-        raise RuntimeError(f'Could not confirm editor release creation: {error}\n'
-                           f'Check {url} before retrying. No addon releases were attempted.') from error
-    print(f'Editor release created: {url}\n'
-          f'The release workflow will commit the version to main and build/upload the downloads; publishing has not finished.\n'
-          f'{workflow_url}', flush=True)
+    chosen = args.version or bump_version(current, versions, args.bump or 'patch')
+    if stable(chosen) <= stable(current):
+        raise ValueError('Select a newer version than the current main package')
+    next_version(current, versions, chosen)
+    changes = editor_version_files(contents(args.repo, sha, 'Cargo.toml'), contents(args.repo, sha, 'Cargo.lock'), chosen)
+    releases = [('editor', chosen)]
     if args.with_addon:
-        release_addons(args.repo, url)
+        index, _ = remote(args.repo, sha)
+        tree = api(args.repo, f'git/trees/{sha}?recursive=1')
+        if tree.get('truncated'):
+            raise ValueError('GitHub truncated the source tree')
+        paths = {item['path'] for item in tree['tree'] if item['type'] == 'blob'}
+        selected = sorted(a['id'] for a in index['addons'] if a['path'] + '/addon.toml' in paths)
+        addon_changes, addon_releases = prepare_changes(args.repo, sha, index, selected, bump='minor')
+        changes.update(addon_changes)
+        releases.extend(addon_releases)
+    create_pr(args.repo, sha, changes, releases, title=f'chore: release editor {chosen}')
 
 
 def main(argv=None):

@@ -9,7 +9,7 @@ import re
 import subprocess
 import tomllib
 from addon_release import release_targets, build_matrix, ALL_ADDON_TARGETS, manifests, package_addons, RELEASE_TARGETS, index_name, digest, archive_name, stable, next_version
-from addon_index import load, record, check_metadata, validate_source
+from addon_index import load, record, check_metadata, validate_source, ensure_plan
 from github_api import gh, api
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,7 +48,7 @@ def definition(addon):
 def check(addon, tag=None):
     path, manifest = definition(addon)
     check_metadata(path, manifest)
-    item = record(load(ROOT), addon, manifest['version'])
+    item = record(ensure_plan(load(ROOT), manifest), addon, manifest['version'])
     if item['status'] not in ('planned', 'published') or any(
             item[key] != manifest[key] for key in ('version', 'protocol', 'editor_version_req')):
         raise ValueError('Addon is not a matching committed release plan')
@@ -87,7 +87,7 @@ def fingerprint(addon, sha):
         if selected == previous:
             break
     inputs = [str(available[k].parent.relative_to(ROOT)) for k in sorted(selected)]
-    inputs += ['scripts/addons.py', 'scripts/release', 'LICENSE', 'THIRD_PARTY_NOTICES.txt', '.github/actions/linux-checks', '.github/actions/macos-checks', '.github/workflows/addon-release.yml']
+    inputs += ['scripts/addons.py', 'scripts/release', 'LICENSE', 'THIRD_PARTY_NOTICES.txt', '.github/actions/linux-checks', '.github/actions/macos-checks', '.github/workflows/test.yml']
     tree = subprocess.check_output(['git', 'ls-tree', '-r', sha, '--', *inputs], cwd=ROOT)
     # README edits do not change addon executables or release assets.
     tree = b'\n'.join(line for line in tree.splitlines() if not line.endswith(b'.md'))

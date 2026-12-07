@@ -1,59 +1,61 @@
-# Release version commits
+# Release permissions
 
-The release workflow commits the editor and addon versions to `main` before
-building. Its `prepare` job uses a dedicated GitHub App owned by `franchet-ovh`,
-installed only on `NewCode`, with repository **Contents: read and write**
-permission (plus mandatory Metadata read permission). Webhooks are disabled;
-no additional permissions are needed.
+`test.yml` tests affected components on pushes and pull requests. Only a main
+push that increases a committed editor or addon version can publish. Version
+preparation goes through a pull request; CI never commits source versions.
 
-The `release-version` environment stores the `RELEASE_APP_CLIENT_ID` variable
-and `RELEASE_APP_PRIVATE_KEY` secret. That environment
-allows tag refs only; branch and pull-request workflows cannot use its secret.
-The preparation job generates a short-lived installation token scoped to this
-repository with Contents write permission and passes it to checkout for HTTPS
-pushes. The token action revokes it when the job ends. Neither the private key
-nor the token is passed to build or publish jobs. The preparation job's normal
-`GITHUB_TOKEN` has read-only contents permission.
+Test jobs have read-only permissions. The cancellation job alone receives
+`actions: write` to stop superseded branch runs when a PR opens or their work
+reaches main. Fork PRs do not run that job. Publication uses `GITHUB_TOKEN` with
+`contents: write` for immutable tags, draft releases, and verified assets.
 
-Two active rulesets apply to `refs/heads/main`:
+The publish job uses the `release-version` environment. Its deployment rules
+must allow the exact **Branch** `main`; a tag rule such as `*` does not allow
+branch runs. Environment approvals, if configured, happen after tests/builds.
+Editor publication requires no App credential.
 
-- `main` keeps deletion and force-push protection, Code Quality error checks, and
+Addon publication uses a dedicated GitHub App installed only on `NewCode`, with
+repository **Contents: read and write** permission (plus mandatory Metadata read).
+The environment stores the `RELEASE_APP_CLIENT_ID` variable and
+`RELEASE_APP_PRIVATE_KEY` secret. The short-lived token is created only for addon
+publication, is passed only to addon plan/registration steps, and is revoked
+when the job ends. It updates only `addons.json` on main, using file-SHA conflict
+checks and retries to preserve concurrent records. Index-only pushes run checks
+without scheduling another release. Build jobs receive no App credential.
+
+Two rulesets protect `refs/heads/main`:
+
+- `main` retains deletion and force-push protection, Code Quality checks, and
   Copilot reviews, with no bypass actors.
-- `main - pull requests` keeps the existing pull-request requirements and allows
-  only the release App to bypass those requirements, using an Integration bypass
-  actor with mode `always`. Normal users and workflow tokens
-  still need a pull request.
+- `main - pull requests` retains pull-request requirements and allows only the
+  release App to bypass them, using an Integration actor with mode `always`.
+  Normal users and workflow tokens still need a pull request.
 
-GitHub rulesets cannot limit a bypass by workflow name or changed file. The
-environment limits access to the credential; `scripts/release/commit_version.py`
-requires a clean `main` checkout, stages only the editor/addon Cargo manifests,
-addon manifests, and matching lockfiles, and pushes without force. Changes to the
-workflow and release scripts still go through the ordinary pull-request rules.
+GitHub rulesets cannot limit an App bypass by workflow name or changed file.
+The environment restricts credential access; the plan and registration helpers
+write only `addons.json`. Workflow/script changes use ordinary pull requests.
 
-## Initial setup
+## Setup
 
-1. In the `franchet-ovh` organization settings, register a private GitHub App
-   named `NewCode Release` (use a unique suffix if unavailable). Use the repository
-   URL as its homepage, disable webhooks, and grant only repository Contents read
-   and write permission. Install it only on `NewCode`.
-2. Copy its Client ID into the `RELEASE_APP_CLIENT_ID` variable in the repository's
-   `release-version` environment. Generate and download an App private key, then
-   upload the PEM file as the `RELEASE_APP_PRIVATE_KEY` environment secret.
-   Do not commit the key or paste it into logs or chat. For example:
+1. Register a private GitHub App in the organization, disable webhooks, grant
+   repository Contents read/write, and install it only on `NewCode`.
+2. Set its Client ID and private key in the `release-version` environment:
 
    ```sh
    gh variable set RELEASE_APP_CLIENT_ID --repo franchet-ovh/NewCode --env release-version --body '<client-id>'
    gh secret set RELEASE_APP_PRIVATE_KEY --repo franchet-ovh/NewCode --env release-version < /path/to/private-key.pem
    ```
 
-3. Add the App to the bypass list of `main - pull requests` with mode `always`.
-   Keep the separate `main` ruleset unchanged.
-4. Merge the workflow change through a pull request, then validate a release
-   using the updated workflow. Confirm preparation pushes the version commit
-   and builds use the resulting SHA before publication.
-5. After successful validation, delete the obsolete release deploy key and the
-   `RELEASE_VERSION_DEPLOY_KEY` environment secret.
+3. Allow the **Branch** `main` in the environment. Add the App to the bypass
+   list of `main - pull requests` with mode `always`; retain the separate `main`
+   ruleset unchanged.
+4. Merge the workflow changes, then prepare a version-bump PR with
+   `release_editor.py` or `release_addon.py`. After merging, verify that the
+   main run tests the merge SHA and publishes only the bumped components.
+5. Remove obsolete release deploy keys and the
+   `RELEASE_VERSION_DEPLOY_KEY` environment secret if still configured.
 
-To revoke the exception, remove the App bypass from `main - pull requests`,
-uninstall the App, revoke its private key, and delete the environment variable
-and secret. Never disable the `main` ruleset to publish a release.
+To revoke addon index writes, remove the App bypass, uninstall the App, revoke
+its key, and delete the environment variable/secret. Keep main protection in
+place. Failed publication can be retried from its original main workflow run;
+existing tags are never moved.

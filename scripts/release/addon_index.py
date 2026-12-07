@@ -114,10 +114,6 @@ def remote(repo, ref='main'):
 def validate_source(root=ROOT, index=None):
     index = load(root) if index is None else validate(index)
     definitions = {manifest['id']: (path, manifest) for path, manifest in manifests(root)}
-    # Historical records for removed addons remain discoverable; their source
-    # directory cannot contain a planned release until it exists again.
-    if set(definitions) - {addon['id'] for addon in index['addons']}:
-        raise ValueError('Every source addon must have an addons.json entry')
     for path, manifest in definitions.values():
         check_metadata(path, manifest)
     selected = []
@@ -128,11 +124,56 @@ def validate_source(root=ROOT, index=None):
             if addon['id'] not in definitions:
                 raise ValueError(f"Planned addon has no source: {addon['id']}")
             path, manifest = definitions[addon['id']]
+            # A TOML-only bump may supersede an earlier plan; publishing prepares
+            # its new index entry atomically after tests, not during branch CI.
+            if stable(version['version']) < stable(manifest['version']):
+                continue
             if any(version[key] != manifest[key] for key in ('version', 'protocol', 'editor_version_req')):
                 raise ValueError(f"Planned addon differs from committed manifest: {addon['id']}")
-            check_metadata(path, manifest)
             selected.append(addon['id'])
     return sorted(selected)
+
+
+def ensure_plan(index, manifest):
+    """Derive release intent from validated source without altering existing history."""
+    result = copy.deepcopy(validate(index))
+    try:
+        addon = entry(result, manifest['id'])
+    except ValueError:
+        addon = {'id': manifest['id'], 'path': f"addons/{manifest['id']}", 'versions': []}
+        result['addons'].append(addon)
+    expected = planned(manifest)
+    for item in addon['versions']:
+        if item['version'] == manifest['version']:
+            if item['status'] not in ('planned', 'published') or any(item[k] != expected[k] for k in ('release', 'protocol', 'editor_version_req')):
+                raise ValueError('Addon is not a matching committed release plan')
+            return result
+    if any(stable(manifest['version']) <= stable(v['version']) for v in addon['versions']):
+        raise ValueError('Release version was superseded; prepare a newer version')
+    for item in addon['versions']:
+        if item['status'] == 'planned':
+            item['status'] = 'reserved'
+    addon['versions'].append(expected)
+    validate(result)
+    return result
+
+
+def ensure_remote_plan(repo, manifest):
+    for attempt in range(5):
+        index, blob_sha = remote(repo)
+        updated = ensure_plan(index, manifest)
+        if updated == index:
+            return
+        body = {'message': f"chore: plan addon_{manifest['id']}_{manifest['version']}",
+                'branch': 'main', 'sha': blob_sha,
+                'content': base64.b64encode(encode(updated).encode()).decode()}
+        try:
+            gh('api', f'repos/{repo}/contents/addons.json', '--method', 'PUT', '--input', '-', input_data=json.dumps(body))
+            return
+        except GitHubError as error:
+            if error.status != 409 or attempt == 4:
+                raise
+            time.sleep(attempt + 1)
 
 
 def check_metadata(path, manifest):
@@ -173,6 +214,18 @@ def validate_transition(before, after):
             if new['version'] not in old_versions and (new['status'] != 'planned' or
                     any(stable(new['version']) <= stable(v) for v in old_versions)):
                 raise ValueError('New addon releases must be planned above every indexed version')
+
+
+def validate_history(index, base, merge_base=False, root=ROOT):
+    if merge_base:
+        # A branch need not contain index registrations made on main since it
+        # diverged. Validate its own changes, just like affected-project selection.
+        base = subprocess.check_output(['git', 'merge-base', base, 'HEAD'], cwd=root, text=True).strip()
+    # Bootstrap can introduce the index once; subsequent revisions preserve history.
+    exists = subprocess.run(['git', 'cat-file', '-e', f'{base}:addons.json'], cwd=root, capture_output=True)
+    if exists.returncode == 0:
+        before = json.loads(subprocess.check_output(['git', 'show', f'{base}:addons.json'], cwd=root))
+        validate_transition(before, index)
 
 
 def register(index, addon_id, tag, catalog):
@@ -234,9 +287,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=['check', 'select', 'register'])
     parser.add_argument('--base', help='Validate history against this Git revision')
+    parser.add_argument('--merge-base', action='store_true',
+                        help='Compare branch history with its common ancestor with --base')
     parser.add_argument('--addon')
     parser.add_argument('--tag')
     args = parser.parse_args()
+    if args.merge_base and not args.base:
+        parser.error('--merge-base requires --base')
     if args.command == 'register':
         if not args.addon or not args.tag:
             parser.error('register requires --addon and --tag')
@@ -245,11 +302,7 @@ def main():
     index = load()
     selected = validate_source(index=index)
     if args.base:
-        # Bootstrap can introduce the index once; subsequent revisions preserve history.
-        exists = subprocess.run(['git', 'cat-file', '-e', f'{args.base}:addons.json'], cwd=ROOT, capture_output=True)
-        if exists.returncode == 0:
-            before = json.loads(subprocess.check_output(['git', 'show', f'{args.base}:addons.json'], cwd=ROOT))
-            validate_transition(before, index)
+        validate_history(index, args.base, args.merge_base)
     if args.command == 'select':
         if os.environ.get('GITHUB_OUTPUT'):
             with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
