@@ -9,6 +9,14 @@ import sys
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
+CHECK_PLATFORMS = {
+    'x86_64-unknown-linux-gnu': 'linux_amd64',
+    'x86_64-unknown-linux-musl': 'linux_amd64',
+    'aarch64-unknown-linux-gnu': 'linux_arm64',
+    'aarch64-unknown-linux-musl': 'linux_arm64',
+    'x86_64-apple-darwin': 'macos_amd64',
+    'aarch64-apple-darwin': 'macos_arm64',
+}
 sys.path.insert(0, str(ROOT / 'scripts/release'))
 from addon_release import build_matrix, stable
 from addon_index import check_metadata, validate_source
@@ -138,8 +146,15 @@ def plan(base, head='HEAD', main=False, merge_base=False, root=ROOT):
             matrix.append(dict(target, component=component, kind=kind, release=component in releasing,
                                tag=releasing.get(component, {}).get('tag', '')))
     container = 'editor' in affected and any(p.startswith(('src/dev_container/', 'src/addons/container', 'crates/addon-support/src/container')) for p in paths)
-    return {'matrix': {'include': matrix}, 'has_checks': bool(matrix), 'tooling': tooling,
-            'releases': {'include': releases}, 'has_releases': bool(releases), 'container': container}
+    result = {'matrix': {'include': matrix}, 'has_checks': bool(matrix), 'tooling': tooling,
+              'releases': {'include': releases}, 'has_releases': bool(releases), 'container': container}
+    grouped = {platform: [] for platform in dict.fromkeys(CHECK_PLATFORMS.values())}
+    for row in matrix:
+        grouped[CHECK_PLATFORMS[row['target']]].append(row)
+    for platform, rows in grouped.items():
+        result[f'{platform}_matrix'] = {'include': rows}
+        result[f'has_{platform}_checks'] = bool(rows)
+    return result
 
 
 def emit(result):

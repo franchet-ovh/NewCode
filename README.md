@@ -89,7 +89,7 @@ Branches with an open PR run the PR checks; their push run only routes the event
 | Shared build/workflow configuration | All projects and tooling |
 | Documentation only | No Rust compilation |
 
-Selected projects test Linux amd64/arm64 and macOS Intel/Apple Silicon. Workspace addons also test both Linux musl targets. Feature branches never build or publish release artifacts; main pushes without version increases stop after testing. Container integration checks run when their editor/shared implementation changes.
+Selected projects test in four independent groups: Linux amd64, Linux arm64, macOS Intel, and macOS Apple Silicon. Each group tests and, for main version increases, packages its selected components through the shared `component-checks.yml` workflow. Workspace addons also test both Linux musl targets in the corresponding Linux groups. Publication waits for all required groups and the complete package set. Feature branches never build or publish release artifacts; main pushes without version increases stop after testing. Container integration checks run when their editor/shared implementation changes.
 
 macOS checks use Rust **1.99.1**, cache the pinned Zig toolchain, and save Cargo dependency caches after test failures. Test compilation, test execution, and optimized compilation have separate deadlines of 20, 5, and 40 minutes; failures print immediately. Timed-out phases terminate their process trees and upload process listings and macOS stack samples as `macos-diagnostics-*` artifacts. Optimized editor builds also upload Cargo timing reports. Platform jobs have a 90-minute limit; publication has a 15-minute limit. Runner queues and environment approvals add elapsed time.
 
