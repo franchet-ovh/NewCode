@@ -188,7 +188,13 @@ jobs:
   publish-addons:
     name: Release addon ${{ matrix.addon }}
     needs: [changes, summary]
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      needs.changes.result == 'success' &&
+      needs.summary.result == 'success' &&
+      needs.changes.outputs.addons != '' &&
+      needs.changes.outputs.addons != '[]'
     permissions:
       contents: write
     secrets: inherit
