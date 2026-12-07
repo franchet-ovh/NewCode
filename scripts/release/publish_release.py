@@ -74,17 +74,33 @@ def publish(component, sha, directory):
            *(str(p) for p in sorted(directory.iterdir())), '--clobber')
         gh('release', 'edit', tag, '--repo', repo, '--draft=false', '--latest=false')
     if component == 'editor':
-        # Repair latest even when an older release finishes after a newer one.
-        releases = [r for page in publish_addon.release_pages(repo) for r in page
-                    if not r['draft'] and not r['prerelease']]
+        repair_latest(repo)
+
+
+def repair_latest(repo):
+    def newest():
         versions = []
-        for release in releases:
-            try:
-                versions.append((stable(release['tag_name'].removeprefix('v')), release['tag_name']))
-            except ValueError:
-                continue
-        if versions:
-            gh('release', 'edit', max(versions)[1], '--repo', repo, '--latest=true')
+        for page in publish_addon.release_pages(repo):
+            for release in page:
+                if release['draft'] or release['prerelease']:
+                    continue
+                try:
+                    versions.append((stable(release['tag_name'].removeprefix('v')), release['tag_name']))
+                except ValueError:
+                    continue
+        return max(versions) if versions else None
+
+    selected = newest()
+    for _ in range(5):
+        if selected is None:
+            return
+        gh('release', 'edit', selected[1], '--repo', repo, '--latest=true')
+        # A newer version may publish between listing releases and marking latest.
+        observed = newest()
+        if observed is None or observed[0] <= selected[0]:
+            return
+        selected = observed
+    raise RuntimeError('Editor latest changed repeatedly; retry publication to reconcile it')
 
 
 def main():
@@ -93,6 +109,8 @@ def main():
     parser.add_argument('--component', required=True)
     parser.add_argument('--source-sha')
     parser.add_argument('--target')
+    from platform_release import PLATFORMS
+    parser.add_argument('--platform', choices=PLATFORMS)
     args = parser.parse_args()
     manifest, tag = definition(args.component)
     if args.command == 'package':
@@ -104,11 +122,20 @@ def main():
     source(args.source_sha)
     if args.command == 'plan':
         if args.component != 'editor':
-            addon_index.ensure_remote_plan(os.environ['GH_REPO'], manifest)
+            addon_index.ensure_remote_plan(os.environ['GH_REPO'], manifest, incremental=bool(args.platform))
     elif args.command == 'publish':
-        publish(args.component, args.source_sha, ROOT / 'dist')
+        if args.platform:
+            import platform_release
+            platform_release.publish(args.component, args.source_sha, ROOT / 'dist', args.platform, sys.modules[__name__])
+        else:
+            publish(args.component, args.source_sha, ROOT / 'dist')
     elif args.component != 'editor':
-        addon_index.update_remote(os.environ['GH_REPO'], args.component, tag)
+        if args.platform:
+            from platform_release import catalog
+            data, _ = catalog(args.component, manifest, tag, ROOT / 'dist', args.platform)
+            addon_index.update_remote(os.environ['GH_REPO'], args.component, tag, data)
+        else:
+            addon_index.update_remote(os.environ['GH_REPO'], args.component, tag)
 
 
 if __name__ == '__main__':

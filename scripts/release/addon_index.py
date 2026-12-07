@@ -5,6 +5,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import random
 import re
 import subprocess
 import time
@@ -15,6 +16,7 @@ from github_api import api, gh, GitHubError
 
 ROOT = Path(__file__).resolve().parents[2]
 STATES = {'planned', 'published', 'reserved'}
+INDEX_WRITE_ATTEMPTS = 12
 
 
 def encode(index):
@@ -43,6 +45,12 @@ def validate(index):
             if version['version'] in versions or version['release'] != f"addon_{addon_id}_{version['version']}" or version['status'] not in STATES:
                 raise ValueError('Invalid or duplicate addon index version')
             versions.add(version['version'])
+            if 'expected_targets' in version:
+                expected = version['expected_targets']
+                if (not isinstance(expected, list) or not expected or len(set(expected)) != len(expected)
+                        or not set(expected).issubset(set(RELEASE_TARGETS + MACOS_TARGETS + CONTAINER_TARGETS))
+                        or any(p['target'] not in expected for p in version['packages'])):
+                    raise ValueError('Invalid incremental release targets')
             if version['status'] == 'published':
                 validate_packages(addon_id, version)
             elif version['packages']:
@@ -158,10 +166,18 @@ def ensure_plan(index, manifest):
     return result
 
 
-def ensure_remote_plan(repo, manifest):
-    for attempt in range(5):
+def ensure_remote_plan(repo, manifest, incremental=False):
+    for attempt in range(INDEX_WRITE_ATTEMPTS):
         index, blob_sha = remote(repo)
         updated = ensure_plan(index, manifest)
+        if incremental:
+            item = record(updated, manifest['id'], manifest['version'])
+            expected = sorted(release_targets(manifest))
+            if item.get('expected_targets', expected) != expected:
+                raise ValueError('Incremental release targets differ from the original plan')
+            if item['status'] == 'published' and 'expected_targets' not in item:
+                raise ValueError('Historical published releases cannot gain targets')
+            item['expected_targets'] = expected
         if updated == index:
             return
         body = {'message': f"chore: plan addon_{manifest['id']}_{manifest['version']}",
@@ -171,9 +187,9 @@ def ensure_remote_plan(repo, manifest):
             gh('api', f'repos/{repo}/contents/addons.json', '--method', 'PUT', '--input', '-', input_data=json.dumps(body))
             return
         except GitHubError as error:
-            if error.status != 409 or attempt == 4:
+            if error.status != 409 or attempt == INDEX_WRITE_ATTEMPTS - 1:
                 raise
-            time.sleep(attempt + 1)
+            time.sleep(min(2 ** attempt, 10) + random.random())
 
 
 def check_metadata(path, manifest):
@@ -206,6 +222,17 @@ def validate_transition(before, after):
                 raise ValueError('Addon version history cannot be removed') from error
             if old == new:
                 continue
+            if 'expected_targets' in old:
+                if set(old) != set(new) or any(old[k] != new.get(k) for k in old if k not in ('status', 'packages')):
+                    raise ValueError('Incremental release metadata is immutable')
+                if old['status'] == 'published':
+                    preserved = {p['target']: p for p in new['packages']}
+                    if new['status'] != 'published' or any(preserved.get(p['target']) != p for p in old['packages']):
+                        raise ValueError('Published packages cannot be removed or replaced')
+                    continue
+            if old['status'] == new['status'] == 'planned' and 'expected_targets' not in old:
+                if old == {k: v for k, v in new.items() if k != 'expected_targets'}:
+                    continue
             if old['status'] != 'planned' or new['status'] not in ('published', 'reserved') or any(
                     old[key] != new[key] for key in ('version', 'release', 'protocol', 'editor_version_req')):
                 raise ValueError('Existing addon version records are immutable except publication or retirement of a plan')
@@ -235,6 +262,19 @@ def register(index, addon_id, tag, catalog):
     item = record(result, addon_id, version)
     if item['release'] != tag or item['status'] not in ('planned', 'published') or catalog['schema'] != 2 or catalog['release'] != tag:
         raise ValueError('Release is not a matching planned/published index entry')
+    if 'expected_targets' in item:
+        packages = {p['target']: p for p in item['packages']}
+        incoming = catalog['packages']
+        if not incoming or len({p['target'] for p in incoming}) != len(incoming):
+            raise ValueError('Expected unique verified incremental packages')
+        for package in incoming:
+            target = package['target']
+            if target not in item['expected_targets'] or (target in packages and packages[target] != package):
+                raise ValueError('Published packages cannot be replaced or unexpected targets added')
+            packages[target] = package
+        item.update(status='published', packages=sorted(packages.values(), key=lambda p: p['target']))
+        validate(result)
+        return result
     source = ROOT / 'addons' / addon_id / 'addon.toml'
     definition = tomllib.loads(source.read_text()) if source.is_file() else {}
     targets = {p['target'] for p in catalog['packages']}
@@ -261,13 +301,14 @@ def register(index, addon_id, tag, catalog):
     return result
 
 
-def update_remote(repo, addon_id, tag):
+def update_remote(repo, addon_id, tag, catalog=None):
     release = api(repo, f'releases/tags/{tag}')
     if release['draft'] or release['prerelease']:
         raise ValueError('Cannot index an unpublished release')
     # Read only the known release asset, never the repository release list.
-    catalog = json.loads(gh('release', 'download', tag, '--repo', repo, '--pattern', 'addons.json', '--output', '-'))
-    for attempt in range(5):
+    if catalog is None:
+        catalog = json.loads(gh('release', 'download', tag, '--repo', repo, '--pattern', 'addons.json', '--output', '-'))
+    for attempt in range(INDEX_WRITE_ATTEMPTS):
         index, blob_sha = remote(repo)
         updated = register(index, addon_id, tag, catalog)
         if updated == index:
@@ -278,9 +319,9 @@ def update_remote(repo, addon_id, tag):
             gh('api', f'repos/{repo}/contents/addons.json', '--method', 'PUT', '--input', '-', input_data=json.dumps(body))
             return
         except GitHubError as error:
-            if error.status != 409 or attempt == 4:
+            if error.status != 409 or attempt == INDEX_WRITE_ATTEMPTS - 1:
                 raise
-            time.sleep(attempt + 1)
+            time.sleep(min(2 ** attempt, 10) + random.random())
 
 
 def main():

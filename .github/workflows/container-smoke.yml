@@ -1,0 +1,51 @@
+name: Container architecture smoke checks
+on:
+  workflow_call:
+    inputs:
+      source-sha:
+        type: string
+        required: true
+      runner:
+        type: string
+        required: true
+      native:
+        type: string
+        required: true
+      target:
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ inputs.source-sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/linux-checks
+        with:
+          target: ${{ inputs.native }}
+          component: editor
+          run-tests: 'false'
+      - name: Build portable assistants and exercise isolated containers
+        env:
+          TARGET: ${{ inputs.target }}
+          NATIVE: ${{ inputs.native }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add "$TARGET"
+          for addon in codex opencode; do
+            cargo build --locked --manifest-path "addons/$addon/Cargo.toml" --target-dir target --target "$TARGET"
+          done
+          for image in debian:trixie alpine:3.21; do
+            docker pull "$image"
+            FOCUS_CONTAINER_SMOKE_IMAGE="$image" cargo test --locked --lib --target "$NATIVE" addons::container::tests::live_container_assistants_smoke -- --ignored --exact --nocapture
+          done

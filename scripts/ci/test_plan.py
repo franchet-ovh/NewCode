@@ -69,6 +69,17 @@ class PlanTests(unittest.TestCase):
         self.assertEqual({r['tag'] for r in result['releases']['include']}, {'v1.1.0', 'addon_second_1.0.1'})
         self.assertEqual(len(result['matrix']['include']), 10)  # 4 native editor + 6 workspace addon
         self.assertTrue(all(m['release'] for m in result['matrix']['include']))
+        expected = {'linux_amd64': 3, 'linux_arm64': 3, 'macos_amd64': 2, 'macos_arm64': 2}
+        grouped = []
+        for platform, count in expected.items():
+            rows = result[f'{platform}_matrix']['include']
+            self.assertTrue(result[f'has_{platform}_checks'])
+            self.assertEqual(len(rows), count)
+            for row in rows:
+                self.assertEqual('apple' in row['target'], platform.startswith('macos'))
+                self.assertEqual(row['target'].startswith('aarch64'), platform.endswith('arm64'))
+            grouped.extend(rows)
+        self.assertCountEqual(grouped, result['matrix']['include'])
 
     def test_mixed_push_tests_code_changes_but_packages_only_version_bumps(self):
         self.project('', 'focus-editor', '1.0.1')
@@ -96,6 +107,9 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(result['tooling'])
         self.assertFalse(result['has_checks'])
         self.assertFalse(result['has_releases'])
+        for platform in ('linux_amd64', 'linux_arm64', 'macos_amd64', 'macos_arm64'):
+            self.assertFalse(result[f'has_{platform}_checks'])
+            self.assertEqual(result[f'{platform}_matrix'], {'include': []})
         self.base = self.git('rev-parse', 'HEAD')
         (self.root / 'README.md').write_text('documentation')
         self.commit()

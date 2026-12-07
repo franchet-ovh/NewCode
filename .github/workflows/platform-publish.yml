@@ -1,0 +1,78 @@
+name: Publish architecture packages
+on:
+  workflow_call:
+    inputs:
+      source-sha:
+        type: string
+        required: true
+      releases:
+        type: string
+        required: true
+      platform:
+        type: string
+        required: true
+      artifact-target:
+        type: string
+        required: true
+permissions:
+  contents: write
+jobs:
+  publish:
+    name: Publish ${{ matrix.component }} ${{ inputs.platform }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release-version
+    env:
+      PLATFORM: ${{ inputs.platform }}
+    concurrency:
+      group: release-${{ matrix.component }}-${{ matrix.version }}-${{ inputs.platform }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.releases) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ inputs.source-sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: release-${{ matrix.component }}-${{ inputs.artifact-target }}
+          path: dist
+          merge-multiple: true
+      - name: Create index App token
+        if: matrix.kind == 'addon'
+        id: release-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+      - name: Record selected addon targets
+        if: matrix.kind == 'addon'
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          COMPONENT: ${{ matrix.component }}
+          SOURCE_SHA: ${{ inputs.source-sha }}
+        run: python3 scripts/release/publish_release.py plan --component "$COMPONENT" --source-sha "$SOURCE_SHA" --platform "$PLATFORM"
+      - name: Verify architecture assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMPONENT: ${{ matrix.component }}
+          SOURCE_SHA: ${{ inputs.source-sha }}
+        run: python3 scripts/release/publish_release.py publish --component "$COMPONENT" --source-sha "$SOURCE_SHA" --platform "$PLATFORM"
+      - name: Register verified addon packages
+        if: matrix.kind == 'addon'
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          COMPONENT: ${{ matrix.component }}
+          SOURCE_SHA: ${{ inputs.source-sha }}
+        run: python3 scripts/release/publish_release.py index --component "$COMPONENT" --source-sha "$SOURCE_SHA" --platform "$PLATFORM"

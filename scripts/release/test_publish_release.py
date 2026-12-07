@@ -82,3 +82,11 @@ class PublicationTests(unittest.TestCase):
         with patch.object(release.subprocess,'check_output',return_value=SHA),patch.object(release.subprocess,'run') as command:
             release.source(SHA)
             self.assertEqual(command.call_args.args[0][-2:],[SHA,'origin/main'])
+
+    def test_latest_rechecks_when_a_newer_editor_publishes_concurrently(self):
+        older = {'tag_name': 'v1.0.0', 'draft': False, 'prerelease': False}
+        newer = dict(older, tag_name='v2.0.0')
+        with patch.object(release.publish_addon, 'release_pages', side_effect=[[[older]], [[older, newer]], [[older, newer]]]), \
+             patch.object(release, 'gh') as gh:
+            release.repair_latest('owner/repo')
+            self.assertEqual([call.args[2] for call in gh.call_args_list], ['v1.0.0', 'v2.0.0'])
