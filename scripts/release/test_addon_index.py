@@ -3,6 +3,7 @@ import base64
 import copy
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -200,9 +201,6 @@ class IndexTests(unittest.TestCase):
             registry.register(after, 'fixture', 'addon_fixture_1.0.0', catalog())
 
 
-if __name__ == '__main__':
-    unittest.main()
-
 class AutomaticPlanTests(unittest.TestCase):
     def test_manifest_bump_creates_a_plan_without_mutating_history(self):
         index = fixture()
@@ -233,3 +231,75 @@ class AutomaticPlanTests(unittest.TestCase):
             updated=json.loads(base64.b64decode(body['content']))
             self.assertEqual(body['sha'],'new')
             self.assertEqual(registry.entry(updated,'other')['id'],'other')
+
+
+class HistoryTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.git('init', '-b', 'main')
+        self.git('config', 'user.name', 'Index test')
+        self.git('config', 'user.email', 'index@example.test')
+
+    def git(self, *args):
+        return subprocess.check_output(['git', *args], cwd=self.root, text=True, stderr=subprocess.PIPE).strip()
+
+    def commit_index(self, index):
+        (self.root / 'addons.json').write_text(registry.encode(index))
+        self.git('add', '.')
+        self.git('commit', '-m', 'index fixture')
+        return self.git('rev-parse', 'HEAD')
+
+    def diverge(self, before, main):
+        self.commit_index(before)
+        self.git('checkout', '-b', 'feature')
+        (self.root / 'feature.txt').write_text('branch code change')
+        self.commit_index(before)
+        self.git('checkout', 'main')
+        (self.root / 'main.txt').write_text('main change')
+        tip = self.commit_index(main)
+        self.git('checkout', 'feature')
+        return tip
+
+    def test_branch_ignores_publications_on_main_since_it_diverged(self):
+        before = fixture()
+        published = registry.register(before, 'fixture', 'addon_fixture_1.0.0', catalog())
+        main = self.diverge(before, published)
+        registry.validate_history(before, main, merge_base=True, root=self.root)
+        # A main push that actually reverts publication must still be rejected.
+        self.git('checkout', 'main')
+        self.commit_index(before)
+        with self.assertRaisesRegex(ValueError, 'immutable'):
+            registry.validate_history(before, main, root=self.root)
+
+    def test_branch_cannot_change_published_history_from_its_ancestor(self):
+        published = registry.register(fixture(), 'fixture', 'addon_fixture_1.0.0', catalog())
+        main = self.diverge(published, published)
+        for change in ('revert', 'checksum'):
+            with self.subTest(change=change):
+                changed = fixture() if change == 'revert' else copy.deepcopy(published)
+                if change == 'checksum':
+                    changed['addons'][0]['versions'][0]['packages'][0]['sha256'] = 'b'*64
+                self.commit_index(changed)
+                with self.assertRaisesRegex(ValueError, 'immutable'):
+                    registry.validate_history(changed, main, merge_base=True, root=self.root)
+
+    def test_branch_can_add_a_new_plan_after_main_advances(self):
+        before = fixture()
+        published = registry.register(before, 'fixture', 'addon_fixture_1.0.0', catalog())
+        main = self.diverge(before, published)
+        definition = dict(before['addons'][0]['versions'][0], id='fixture', version='1.0.1')
+        changed = registry.ensure_plan(before, definition)
+        self.commit_index(changed)
+        registry.validate_history(changed, main, merge_base=True, root=self.root)
+
+    def test_main_allows_registration_of_a_planned_release(self):
+        before = self.commit_index(fixture())
+        published = registry.register(fixture(), 'fixture', 'addon_fixture_1.0.0', catalog())
+        self.commit_index(published)
+        registry.validate_history(published, before, root=self.root)
+
+
+if __name__ == '__main__':
+    unittest.main()

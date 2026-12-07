@@ -216,6 +216,18 @@ def validate_transition(before, after):
                 raise ValueError('New addon releases must be planned above every indexed version')
 
 
+def validate_history(index, base, merge_base=False, root=ROOT):
+    if merge_base:
+        # A branch need not contain index registrations made on main since it
+        # diverged. Validate its own changes, just like affected-project selection.
+        base = subprocess.check_output(['git', 'merge-base', base, 'HEAD'], cwd=root, text=True).strip()
+    # Bootstrap can introduce the index once; subsequent revisions preserve history.
+    exists = subprocess.run(['git', 'cat-file', '-e', f'{base}:addons.json'], cwd=root, capture_output=True)
+    if exists.returncode == 0:
+        before = json.loads(subprocess.check_output(['git', 'show', f'{base}:addons.json'], cwd=root))
+        validate_transition(before, index)
+
+
 def register(index, addon_id, tag, catalog):
     """Merge one verified release without overwriting newer plans or other addons."""
     result = copy.deepcopy(index)
@@ -275,9 +287,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=['check', 'select', 'register'])
     parser.add_argument('--base', help='Validate history against this Git revision')
+    parser.add_argument('--merge-base', action='store_true',
+                        help='Compare branch history with its common ancestor with --base')
     parser.add_argument('--addon')
     parser.add_argument('--tag')
     args = parser.parse_args()
+    if args.merge_base and not args.base:
+        parser.error('--merge-base requires --base')
     if args.command == 'register':
         if not args.addon or not args.tag:
             parser.error('register requires --addon and --tag')
@@ -286,11 +302,7 @@ def main():
     index = load()
     selected = validate_source(index=index)
     if args.base:
-        # Bootstrap can introduce the index once; subsequent revisions preserve history.
-        exists = subprocess.run(['git', 'cat-file', '-e', f'{args.base}:addons.json'], cwd=ROOT, capture_output=True)
-        if exists.returncode == 0:
-            before = json.loads(subprocess.check_output(['git', 'show', f'{args.base}:addons.json'], cwd=ROOT))
-            validate_transition(before, index)
+        validate_history(index, args.base, args.merge_base)
     if args.command == 'select':
         if os.environ.get('GITHUB_OUTPUT'):
             with open(os.environ['GITHUB_OUTPUT'], 'a') as output:

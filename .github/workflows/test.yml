@@ -81,7 +81,13 @@ jobs:
       - name: Validate index history
         env:
           BASE: ${{ needs.route.outputs.base }}
-        run: python3 scripts/release/addon_index.py check --base "$BASE"
+          MAIN: ${{ needs.route.outputs.main }}
+        run: |
+          if [ "$MAIN" = true ]; then
+            python3 scripts/release/addon_index.py check --base "$BASE"
+          else
+            python3 scripts/release/addon_index.py check --base "$BASE" --merge-base
+          fi
       - name: Resolve Linux CI image
         id: ci-image
         run: python3 scripts/ci/image.py resolve
