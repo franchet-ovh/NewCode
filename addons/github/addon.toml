@@ -3,7 +3,7 @@ description = "GitHub issues, pull requests, and issue branch workflows."
 publisher = "Focus Editor project"
 id = "github"
 name = "GitHub"
-version = "0.8.1"
+version = "0.8.2"
 editor_version_req = ">=0.6.0, <0.8.0"
 protocol = 1
 executable = "focus-addon-github"
