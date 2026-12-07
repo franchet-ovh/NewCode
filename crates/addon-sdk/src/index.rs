@@ -24,6 +24,9 @@ pub struct IndexedVersion {
     pub protocol: Option<u32>,
     pub editor_version_req: Option<String>,
     pub packages: Vec<Package>,
+    /// Frozen target set for an incrementally published release; absent in historical records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_targets: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +94,29 @@ impl AddonIndex {
                     || version.release != format!("addon_{}_{}", addon.id, version.version)
                 {
                     return Err("Invalid or duplicate addon index version".into());
+                }
+                if let Some(expected) = &version.expected_targets {
+                    let unique: HashSet<_> = expected.iter().collect();
+                    let supported = [
+                        "x86_64-unknown-linux-gnu",
+                        "aarch64-unknown-linux-gnu",
+                        "x86_64-unknown-linux-musl",
+                        "aarch64-unknown-linux-musl",
+                        "x86_64-apple-darwin",
+                        "aarch64-apple-darwin",
+                    ];
+                    if expected.is_empty()
+                        || unique.len() != expected.len()
+                        || expected
+                            .iter()
+                            .any(|target| !supported.contains(&target.as_str()))
+                        || version
+                            .packages
+                            .iter()
+                            .any(|package| !unique.contains(&package.target))
+                    {
+                        return Err("Invalid incremental release targets".into());
+                    }
                 }
                 if version.status != PublicationStatus::Reserved {
                     if version.protocol.is_none_or(|protocol| protocol == 0) {
@@ -246,6 +272,30 @@ mod tests {
     fn imported_repository_history_is_valid() {
         let index: AddonIndex = serde_json::from_str(include_str!("../../../addons.json")).unwrap();
         index.validate().unwrap();
+    }
+
+    #[test]
+    fn partial_release_is_available_only_for_its_published_architecture() {
+        let mut value = serde_json::to_value(index()).unwrap();
+        for addon in value["addons"].as_array_mut().unwrap() {
+            let newest = &mut addon["versions"][0];
+            newest["expected_targets"] =
+                serde_json::json!(["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]);
+            newest["packages"].as_array_mut().unwrap().truncate(1);
+        }
+        let index: AddonIndex = serde_json::from_value(value).unwrap();
+        assert!(
+            serde_json::to_value(&index).unwrap()["addons"][0]["versions"][0]["expected_targets"]
+                .is_array()
+        );
+        let amd64 = index
+            .catalog_for("0.4.9", "x86_64-unknown-linux-gnu")
+            .unwrap();
+        assert!(amd64.packages.iter().all(|p| p.version == "0.5.5"));
+        let arm64 = index
+            .catalog_for("0.4.9", "aarch64-unknown-linux-gnu")
+            .unwrap();
+        assert!(arm64.packages.iter().all(|p| p.version == "0.5.4"));
     }
 
     #[test]

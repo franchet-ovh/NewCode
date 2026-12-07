@@ -144,54 +144,27 @@ jobs:
     with:
       source-sha: ${{ needs.route.outputs.head }}
       matrix: ${{ needs.changes.outputs.macos_arm64_matrix }}
-  container-smoke:
-    name: Container assistants (${{ matrix.target }})
+  container-smoke-linux-amd64:
     needs: [route, changes]
     if: needs.changes.outputs.container == 'true'
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            native: x86_64-unknown-linux-gnu
-            target: x86_64-unknown-linux-musl
-          - runner: ubuntu-24.04-arm
-            native: aarch64-unknown-linux-gnu
-            target: aarch64-unknown-linux-musl
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: ${{ needs.route.outputs.head }}
-          persist-credentials: false
-      - uses: ./.github/actions/linux-checks
-        with:
-          target: ${{ matrix.native }}
-          component: editor
-          run-tests: 'false'
-      - name: Build portable assistants and exercise isolated containers
-        env:
-          TARGET: ${{ matrix.target }}
-          NATIVE: ${{ matrix.native }}
-          CC_x86_64_unknown_linux_musl: musl-gcc
-          CC_aarch64_unknown_linux_musl: musl-gcc
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-          rustup target add "$TARGET"
-          for addon in codex opencode; do
-            cargo build --locked --manifest-path "addons/$addon/Cargo.toml" --target-dir target --target "$TARGET"
-          done
-          for image in debian:trixie alpine:3.21; do
-            docker pull "$image"
-            FOCUS_CONTAINER_SMOKE_IMAGE="$image" cargo test --locked --lib --target "$NATIVE" addons::container::tests::live_container_assistants_smoke -- --ignored --exact --nocapture
-          done
+    uses: ./.github/workflows/container-smoke.yml
+    with:
+      source-sha: ${{ needs.route.outputs.head }}
+      runner: ubuntu-24.04
+      native: x86_64-unknown-linux-gnu
+      target: x86_64-unknown-linux-musl
+  container-smoke-linux-arm64:
+    needs: [route, changes]
+    if: needs.changes.outputs.container == 'true'
+    uses: ./.github/workflows/container-smoke.yml
+    with:
+      source-sha: ${{ needs.route.outputs.head }}
+      runner: ubuntu-24.04-arm
+      native: aarch64-unknown-linux-gnu
+      target: aarch64-unknown-linux-musl
   summary:
     name: CI summary
-    needs: [route, changes, tooling, check-linux-amd64, check-linux-arm64, check-macos-amd64, check-macos-arm64, container-smoke, cancel-integrated]
+    needs: [route, changes, tooling, check-linux-amd64, check-linux-arm64, check-macos-amd64, check-macos-arm64, container-smoke-linux-amd64, container-smoke-linux-arm64, cancel-integrated]
     if: ${{ !cancelled() && needs.route.outputs.run == 'true' }}
     runs-on: ubuntu-24.04
     steps:
@@ -200,65 +173,77 @@ jobs:
         run: |
           echo "$RESULTS" >> "$GITHUB_STEP_SUMMARY"
           echo "$RESULTS" | jq -e 'all(.[]; .result == "success" or .result == "skipped")'
-  publish:
-    name: Publish ${{ matrix.component }} ${{ matrix.version }}
-    needs: [route, changes, summary]
+  publish-linux-amd64:
+    needs: [route, changes, tooling, check-linux-amd64, container-smoke-linux-amd64]
     if: >-
-      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      needs.changes.result == 'success' && needs.summary.result == 'success' &&
-      needs.changes.outputs.has_releases == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    environment: release-version
-    concurrency:
-      group: release-${{ matrix.component }}-${{ matrix.version }}
-      cancel-in-progress: false
+      !cancelled() &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      needs.changes.result == 'success' &&
+      needs.check-linux-amd64.result == 'success' &&
+      (needs.tooling.result == 'success' || needs.tooling.result == 'skipped') &&
+      needs.changes.outputs.has_releases == 'true' &&
+      (needs.container-smoke-linux-amd64.result == 'success' || needs.container-smoke-linux-amd64.result == 'skipped')
     permissions:
       contents: write
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.changes.outputs.releases) }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: ${{ needs.route.outputs.head }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-        with:
-          pattern: release-${{ matrix.component }}-*
-          path: dist
-          merge-multiple: true
-      - name: Create index App token
-        if: matrix.kind == 'addon'
-        id: release-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510
-        with:
-          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
-          permission-contents: write
-      - name: Record selected addon plan
-        if: matrix.kind == 'addon'
-        env:
-          GH_TOKEN: ${{ steps.release-token.outputs.token }}
-          GH_REPO: ${{ github.repository }}
-          COMPONENT: ${{ matrix.component }}
-          SOURCE_SHA: ${{ needs.route.outputs.head }}
-        run: python3 scripts/release/publish_release.py plan --component "$COMPONENT" --source-sha "$SOURCE_SHA"
-      - name: Verify all assets and publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          COMPONENT: ${{ matrix.component }}
-          SOURCE_SHA: ${{ needs.route.outputs.head }}
-        run: python3 scripts/release/publish_release.py publish --component "$COMPONENT" --source-sha "$SOURCE_SHA"
-      - name: Register verified addon packages
-        if: matrix.kind == 'addon'
-        env:
-          GH_TOKEN: ${{ steps.release-token.outputs.token }}
-          GH_REPO: ${{ github.repository }}
-          COMPONENT: ${{ matrix.component }}
-          SOURCE_SHA: ${{ needs.route.outputs.head }}
-        run: python3 scripts/release/publish_release.py index --component "$COMPONENT" --source-sha "$SOURCE_SHA"
+    uses: ./.github/workflows/platform-publish.yml
+    with:
+      source-sha: ${{ needs.route.outputs.head }}
+      releases: ${{ needs.changes.outputs.releases }}
+      platform: linux-amd64
+      artifact-target: 'x86_64-unknown-linux-*'
+  publish-linux-arm64:
+    needs: [route, changes, tooling, check-linux-arm64, container-smoke-linux-arm64]
+    if: >-
+      !cancelled() &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      needs.changes.result == 'success' &&
+      needs.check-linux-arm64.result == 'success' &&
+      (needs.tooling.result == 'success' || needs.tooling.result == 'skipped') &&
+      needs.changes.outputs.has_releases == 'true' &&
+      (needs.container-smoke-linux-arm64.result == 'success' || needs.container-smoke-linux-arm64.result == 'skipped')
+    permissions:
+      contents: write
+    uses: ./.github/workflows/platform-publish.yml
+    with:
+      source-sha: ${{ needs.route.outputs.head }}
+      releases: ${{ needs.changes.outputs.releases }}
+      platform: linux-arm64
+      artifact-target: 'aarch64-unknown-linux-*'
+  publish-macos-amd64:
+    needs: [route, changes, tooling, check-macos-amd64]
+    if: >-
+      !cancelled() &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      needs.changes.result == 'success' &&
+      needs.check-macos-amd64.result == 'success' &&
+      (needs.tooling.result == 'success' || needs.tooling.result == 'skipped') &&
+      needs.changes.outputs.has_releases == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/platform-publish.yml
+    with:
+      source-sha: ${{ needs.route.outputs.head }}
+      releases: ${{ needs.changes.outputs.releases }}
+      platform: macos-amd64
+      artifact-target: 'x86_64-apple-darwin'
+  publish-macos-arm64:
+    needs: [route, changes, tooling, check-macos-arm64]
+    if: >-
+      !cancelled() &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      needs.changes.result == 'success' &&
+      needs.check-macos-arm64.result == 'success' &&
+      (needs.tooling.result == 'success' || needs.tooling.result == 'skipped') &&
+      needs.changes.outputs.has_releases == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/platform-publish.yml
+    with:
+      source-sha: ${{ needs.route.outputs.head }}
+      releases: ${{ needs.changes.outputs.releases }}
+      platform: macos-arm64
+      artifact-target: 'aarch64-apple-darwin'

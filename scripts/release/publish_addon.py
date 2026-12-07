@@ -87,7 +87,7 @@ def fingerprint(addon, sha):
         if selected == previous:
             break
     inputs = [str(available[k].parent.relative_to(ROOT)) for k in sorted(selected)]
-    inputs += ['scripts/addons.py', 'scripts/release', 'LICENSE', 'THIRD_PARTY_NOTICES.txt', '.github/actions/linux-checks', '.github/actions/macos-checks', '.github/workflows/test.yml', '.github/workflows/component-checks.yml']
+    inputs += ['scripts/addons.py', 'scripts/release', 'LICENSE', 'THIRD_PARTY_NOTICES.txt', '.github/actions/linux-checks', '.github/actions/macos-checks', '.github/workflows/test.yml', '.github/workflows/component-checks.yml', '.github/workflows/platform-publish.yml']
     tree = subprocess.check_output(['git', 'ls-tree', '-r', sha, '--', *inputs], cwd=ROOT)
     # README edits do not change addon executables or release assets.
     tree = b'\n'.join(line for line in tree.splitlines() if not line.endswith(b'.md'))

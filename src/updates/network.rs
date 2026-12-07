@@ -91,10 +91,16 @@ pub(super) fn select(
                 }
                 Some(asset.clone())
             };
+            let architecture_checksums = format!("SHA256SUMS-{}", platform.0);
+            let checksums = if r.assets.iter().any(|a| a.name == architecture_checksums) {
+                unique(&architecture_checksums)?
+            } else {
+                unique(platform.2)?
+            };
             Some(Candidate {
                 version,
                 archive: unique(&name)?,
-                checksums: unique(platform.2)?,
+                checksums,
             })
         })
         .max_by(|a, b| a.version.cmp(&b.version))
@@ -281,6 +287,46 @@ mod tests {
             .is_none()
         );
     }
+    #[test]
+    fn architecture_checksums_allow_independent_publication_and_legacy_fallback() {
+        let current = Version::new(0, 7, 0);
+        let linux = ("linux-amd64", "tar.gz", "SHA256SUMS");
+        let mut partial = release("v0.9.0", false, true);
+        partial.assets[1].name = "SHA256SUMS-linux-amd64".into();
+        let selected = select(vec![partial], &current, linux).unwrap();
+        assert_eq!(selected.version, Version::new(0, 9, 0));
+        assert_eq!(selected.checksums.name, "SHA256SUMS-linux-amd64");
+
+        let mut other_arch = release("v0.9.0", false, true);
+        other_arch.assets[0].name = "focus-editor-v0.9.0-linux-arm64.tar.gz".into();
+        other_arch.assets[1].name = "SHA256SUMS-linux-arm64".into();
+        let selected = select(
+            vec![other_arch, release("v0.8.0", false, true)],
+            &current,
+            linux,
+        )
+        .unwrap();
+        assert_eq!(selected.version, Version::new(0, 8, 0));
+        assert_eq!(selected.checksums.name, "SHA256SUMS");
+
+        let mut duplicate = release("v0.9.0", false, true);
+        duplicate.assets[1].name = "SHA256SUMS-linux-amd64".into();
+        duplicate.assets.push(duplicate.assets[1].clone());
+        assert!(select(vec![duplicate], &current, linux).is_none());
+
+        let mut mac = release("v0.9.0", false, true);
+        mac.assets[0].name = "focus-editor-v0.9.0-macos-arm64.dmg".into();
+        mac.assets[1].name = "SHA256SUMS-macos-arm64".into();
+        assert!(
+            select(
+                vec![mac],
+                &current,
+                ("macos-arm64", "dmg", "SHA256SUMS-macos")
+            )
+            .is_some()
+        );
+    }
+
     #[test]
     fn checksum_requires_one_valid_exact_filename() {
         let line = format!("{}  archive.tar.gz\n", "a".repeat(64));

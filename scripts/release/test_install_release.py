@@ -123,6 +123,16 @@ shutil.copyfile(pathlib.Path(os.environ['INSTALL_TEST_FIXTURES']) / name, args[a
         self.assertEqual((self.destination / 'focus-editor').read_text(), 'previous version')
         self.assertEqual((self.destination / 'focus-editor-server').read_text(), 'previous version')
 
+    def test_architecture_can_install_before_combined_checksums_exist(self):
+        self.release['assets'] = [a for a in self.release['assets'] if 'linux-amd64' in a['name']]
+        self.asset('SHA256SUMS-linux-amd64')
+        (self.fixtures / 'SHA256SUMS-linux-amd64').write_text((self.fixtures / 'SHA256SUMS').read_text())
+        (self.fixtures / 'SHA256SUMS').unlink()
+        self.write_release()
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.destination / 'focus-editor').is_file())
+
     def test_unfinished_latest_release_fails_without_falling_back_or_creating_destination(self):
         self.release['assets'] = []
         self.write_release()

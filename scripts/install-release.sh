@@ -77,8 +77,9 @@ asset_url() {
 }
 archive_url=$(asset_url "$archive") \
     || die "Latest release $tag has no $platform binary archive. Its release build may still be running: $repository/releases/tag/$tag"
-checksums_url=$(asset_url SHA256SUMS) \
-    || die "Latest release $tag has no SHA256SUMS. Wait for its release build to finish."
+checksums_url=$(asset_url "SHA256SUMS-$platform") \
+    || checksums_url=$(asset_url SHA256SUMS) \
+    || die "Latest release $tag has no checksums for $platform. Its architecture build may still be running."
 
 printf 'Downloading %s…\n' "$archive"
 download "$archive_url" "$work_dir/$archive"
