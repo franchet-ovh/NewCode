@@ -1,6 +1,4 @@
-use super::{
-    DEFAULT_BIND, DEFAULT_PORT, FileConfig, INVALID_CONFIG, valid_password, valid_username,
-};
+use super::{DEFAULT_BIND, DEFAULT_PORT, FileConfig, INVALID_CONFIG, auth, valid_username};
 use std::{
     fs,
     io::{self, BufRead, IsTerminal, Write},
@@ -37,6 +35,7 @@ fn configure(path: &Path) -> io::Result<()> {
         }
         None => toml::Table::new(),
     };
+    settings.remove("password");
     let saved: FileConfig = toml::Value::Table(settings.clone())
         .try_into()
         .map_err(|_| io::Error::other(INVALID_CONFIG))?;
@@ -74,26 +73,15 @@ fn configure(path: &Path) -> io::Result<()> {
     drop(output);
     drop(input);
 
-    let saved_password = saved.password.filter(|value| valid_password(value));
-    let password = loop {
-        let value = rpassword::prompt_password(if saved_password.is_some() {
-            "Password [Enter to keep current]: "
-        } else {
-            "Password: "
-        })?;
-        if valid_password(&value) {
-            break value;
-        }
-        if let Some(value) = saved_password {
-            break value;
-        }
-        eprintln!("Enter a nonempty password.");
-    };
+    let saved_hash = saved
+        .password_hash
+        .filter(|value| auth::parse_hash(value).is_ok());
+    let password_hash = auth::prompt_hash(saved_hash)?;
 
     settings.insert("bind".into(), bind.to_string().into());
     settings.insert("port".into(), i64::from(port).into());
     settings.insert("username".into(), username.into());
-    settings.insert("password".into(), password.into());
+    settings.insert("password_hash".into(), password_hash.into());
     save(target.as_deref().unwrap_or(path), &settings)
 }
 

@@ -192,15 +192,17 @@ focus-editor-server --config /path/to/server.toml
 cargo run --release --bin focus-editor-server
 ```
 
-Use `--init --config /path/to/server.toml` to configure a custom file. Setup prompts for the bind address, port, username, and password, hides password input, and exits after saving. Run it again to edit the file. Press Enter to keep a displayed default or the saved password. Use `--help` to list server options.
+Use `--init --config /path/to/server.toml` to configure a custom file. Setup prompts for the bind address, port, username, and password. It hides password entry and confirmation, saves an Argon2id verifier, and exits. Run it again to edit the file. Press Enter to keep a displayed default or keep using the current password if a valid verifier is saved. Use `--help` to list server options.
 
-The server stays in the foreground and defaults to **0.0.0.0:8999**. It requires no display or Chromium installation. Configure its HTTP Basic Auth username and password before starting. On Linux, the default file is `$XDG_CONFIG_HOME/focus-editor/server.toml`, normally `~/.config/focus-editor/server.toml`. On macOS it is `~/Library/Application Support/focus-editor/server.toml`:
+The server stays in the foreground and defaults to **0.0.0.0:8999**. It requires no display or Chromium installation. On Linux, the default file is `$XDG_CONFIG_HOME/focus-editor/server.toml`, normally `~/.config/focus-editor/server.toml`. On macOS it is `~/Library/Application Support/focus-editor/server.toml`.
+
+To configure HTTP Basic Auth by hand, run `focus-editor-server --hash-password` in a terminal, enter and confirm your password, and copy the full output into `password_hash`. When upgrading, remove the old `password` field before restarting. You can also run `--init` to update an existing file interactively. Use the original password when signing in through the browser.
 
 ```toml
 bind = "0.0.0.0"
 port = 8999
 username = "nicolas"
-password = "replace-with-your-password"
+password_hash = "<full output from focus-editor-server --hash-password>"
 ```
 
 Keep the file readable only by your user (`chmod 600 /path/to/server.toml`). CLI bind/port values override the file. `FOCUS_EDITOR_SERVER_USERNAME` and `FOCUS_EDITOR_SERVER_PASSWORD` override file credentials. Missing credentials or invalid configuration stop startup; there is no default password. Diagnostics go to `focus-editor/logs/server.log` under the application data root. `--log-level` and `--version` are available on both executables. The old `focus-editor --server` command now reports the separate binary to run.

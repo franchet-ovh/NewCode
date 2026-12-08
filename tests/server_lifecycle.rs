@@ -1,4 +1,5 @@
 //! Real binaries, isolated data, and no desktop or Chromium in the editor environment.
+use argon2::{Argon2, PasswordHasher};
 use reqwest::blocking::{Client, Response};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -215,9 +216,12 @@ fn separate_server_launches_and_reattaches_persistent_editors() {
     let root = tempfile::tempdir().unwrap();
     let canonical_root = root.path().canonicalize().unwrap();
     let root = canonical_root.as_path();
+    let password_hash = Argon2::default()
+        .hash_password(b"fixture-password")
+        .unwrap();
     fs::write(
         root.join("server.toml"),
-        "username='smoke'\npassword='fixture-password'\n[unrelated]\nkeep=true\n",
+        format!("username='smoke'\npassword_hash='{password_hash}'\n[unrelated]\nkeep=true\n"),
     )
     .unwrap();
     assert!(

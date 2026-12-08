@@ -113,7 +113,12 @@ def run(binary, browser):
         opener = build_opener(ProxyHandler({}))
         environment = dict(os.environ, XDG_DATA_HOME=str(root / "data"), XDG_CONFIG_HOME=str(root / "config"), SHELL="/bin/sh")
         config = root / "server.toml"
-        config.write_text("username = 'smoke'\npassword = 'isolated-fixture-password'\n")
+        # Argon2id verifier for the isolated fixture password above.
+        config.write_text(
+            "username = 'smoke'\npassword_hash = '"
+            "$argon2id$v=19$m=19456,t=2,p=1$TDkNSdprgF/6VYJvr8l0IQ"
+            "$mKybO9ymiDIi230WrsSJs4f7qGOEywY5n0lFdLvrNZ8'\n"
+        )
         config.chmod(0o600)
         def launch(arguments, env=environment):
             log = (root / f"process-{len(logs)}.log").open("w+")
@@ -125,6 +130,8 @@ def run(binary, browser):
             env = dict(environment, PATH="/no-browser-installed")
             env.pop("DISPLAY", None)
             env.pop("WAYLAND_DISPLAY", None)
+            env.pop("FOCUS_EDITOR_SERVER_USERNAME", None)
+            env.pop("FOCUS_EDITOR_SERVER_PASSWORD", None)
             proc = launch([str(binary.with_name("focus-editor-server")), "--port", "0", "--config", str(config)], env)
             assert select.select([proc.stdout], [], [], 15)[0], "Server did not start"
             line = proc.stdout.readline().strip()

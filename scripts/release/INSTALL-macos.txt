@@ -52,7 +52,10 @@ Auth login in focus-editor/server.toml in the user configuration directory
   bind = "0.0.0.0"
   port = 8999
   username = "your-login"
-  password = "your-password"
+  password_hash = "<output from focus-editor-server --hash-password>"
+Run focus-editor-server --hash-password in a terminal to generate the verifier.
+When upgrading, replace the old password field before restarting. You can also
+run focus-editor-server --init to configure or update the file interactively.
 Use chmod 600 on this file. FOCUS_EDITOR_SERVER_USERNAME/PASSWORD override file
 credentials; CLI bind/port override file values. The old focus-editor --server
 flag directs you to the separate binary.

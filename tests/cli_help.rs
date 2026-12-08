@@ -38,6 +38,8 @@ fn help_exits_without_runtime_dependencies_or_state_files() {
             } else {
                 for detail in [
                     "--init",
+                    "--hash-password",
+                    "password_hash",
                     "0.0.0.0",
                     "8999",
                     "focus-editor/server.toml",
