@@ -8,7 +8,7 @@ use focus_addon_sdk::{
     GitOperation, Service,
 };
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub(crate) fn has_label(issue: &serde_json::Value, name: &str) -> bool {
     issue["labels"]
@@ -95,6 +95,7 @@ impl App {
                 status: status.into(),
                 message: message.into(),
                 pr_url,
+                checkpoint: None,
             },
         )
         .and_then(|r| r.result())
@@ -286,30 +287,23 @@ impl App {
         if self.repos.is_empty()
             || self
                 .automation_checked
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+                .is_some_and(|t| t.elapsed() < crate::issue_workflow::ISSUE_POLL_INTERVAL)
         {
             return Ok(());
         }
         self.automation_checked = Some(Instant::now());
-        let jobs: Vec<AgentRecord> = serde_json::from_str(
-            &host
-                .service(self.context.generation, Service::Agents)?
-                .result()?,
-        )
-        .map_err(|e| e.to_string())?;
+        let jobs = self.tracked_jobs(host)?;
         for record in jobs.iter().filter(|r| {
-            r.owner == "github"
-                && matches!(
-                    r.status.as_str(),
-                    "completed" | "publishing" | "needs_input"
-                )
+            r.owner == "github" && matches!(r.status.as_str(), "completed" | "publishing")
         }) {
-            let needs_input = record
+            if record
                 .result
                 .as_ref()
-                .is_some_and(|r| r.status == "needs_input");
-            if !needs_input
-                && record.request.metadata["phase"] == "plan"
+                .is_some_and(|r| r.status == "needs_input")
+            {
+                continue;
+            }
+            if record.request.metadata["phase"] == "plan"
                 && !self.assistants.iter().any(|a| {
                     a.id == record.request.assistant
                         && a.enabled
@@ -325,16 +319,7 @@ impl App {
                 );
                 continue;
             }
-            let result = if needs_input {
-                self.agent_update(
-                    host,
-                    record,
-                    "publishing",
-                    "Posting clarification to the issue",
-                    record.pr_url.clone(),
-                )?;
-                self.publish_clarification(host, record)
-            } else if record.request.metadata["phase"] == "plan" {
+            let result = if record.request.metadata["phase"] == "plan" {
                 self.publish_plan(host, record)
             } else {
                 self.publish_agent(host, record)
@@ -452,6 +437,7 @@ impl App {
                             .and_then(|m| m.default_reasoning.clone());
                         selection.mode = "plan".into();
                         caps.validate(&selection)?;
+                        let launcher = self.issue_launcher(host, &repo, number, Some(label))?;
                         let request = AgentRequest {
                             key: plan_key,
                             assistant: harness.clone(),
@@ -469,11 +455,10 @@ impl App {
                                 ),
                             },
                             skill: include_str!("../skills/plan-issue/SKILL.md").into(),
-                            metadata: json!({"repo":repo,"number":number,"title":string(issue,"title"),"phase":"plan","queued":true}),
+                            metadata: json!({"repo":repo,"number":number,"title":string(issue,"title"),"phase":"plan","queued":true,"workflow_launcher":launcher}),
                             retry: false,
                         };
-                        host.service(self.context.generation, Service::StartAgent { request })?
-                            .result()?;
+                        self.start_issue_job(host, request)?;
                         eprintln!("INFO Agents requested planning for {key} with {harness}");
                         return Ok(());
                     }

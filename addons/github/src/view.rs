@@ -50,6 +50,12 @@ impl App {
                 .items
                 .iter()
                 .filter(|item| {
+                    self.pulls
+                        || item["number"]
+                            .as_u64()
+                            .is_none_or(|number| !self.issue_finished(&repo, number))
+                })
+                .filter(|item| {
                     format!("{} {}", item["number"], string(item, "title"))
                         .to_lowercase()
                         .contains(&needle)

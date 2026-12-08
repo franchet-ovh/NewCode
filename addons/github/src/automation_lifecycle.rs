@@ -112,72 +112,13 @@ impl App {
         )
     }
 
-    pub(crate) fn publish_clarification(
-        &mut self,
-        host: &mut impl Host,
-        record: &AgentRecord,
-    ) -> Result<(), String> {
-        let result = record
-            .result
-            .as_ref()
-            .filter(|result| result.status == "needs_input")
-            .ok_or("Missing clarification result")?;
-        let repo: Repo = serde_json::from_value(record.request.metadata["repo"].clone())
-            .map_err(|e| e.to_string())?;
-        let number = record.request.metadata["number"]
-            .as_u64()
-            .ok_or("Missing issue number")?;
-        let endpoint = format!("{}/issues/{number}", repo.endpoint());
-        let issue = self
-            .api
-            .request(host, self.context.generation, "GET", &endpoint, None)?;
-        if issue["state"] != "open" {
-            return Err("Issue closed before clarification could be posted".into());
-        }
-
-        let detail = result.body.trim();
-        // Codex plan mode can return a structured request for user input.
-        let questions = serde_json::from_str::<Vec<serde_json::Value>>(detail)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|question| question["question"].as_str())
-            .map(|question| format!("- {question}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let detail = if !questions.is_empty() {
-            &questions
-        } else if detail.is_empty() {
-            result.summary.trim()
-        } else {
-            detail
-        };
-        let body = format!(
-            "<!-- focus-agent-clarification:{} -->\nThe agent needs more information to continue.\n\n{detail}",
-            record.id
-        );
-        self.post_agent_comment(host, &endpoint, &body, |existing| {
-            existing.trim() == body.trim()
-        })?;
-        eprintln!(
-            "INFO Agents clarification is available on {}#{number}",
-            repo.slug()
-        );
-        self.agent_update(
-            host,
-            record,
-            "blocked",
-            "Clarification posted on the issue; retry with the answer",
-            record.pr_url.clone(),
-        )
-    }
-
-    fn post_agent_comment(
+    pub(crate) fn post_agent_comment(
         &mut self,
         host: &mut impl Host,
         endpoint: &str,
         body: &str,
         matches: impl Fn(&str) -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<serde_json::Value, String> {
         for page in 1..=100 {
             let comments = self.api.request(
                 host,
@@ -187,11 +128,11 @@ impl App {
                 None,
             )?;
             let comments = comments.as_array().ok_or("Invalid comments response")?;
-            if comments
+            if let Some(comment) = comments
                 .iter()
-                .any(|c| c["body"].as_str().is_some_and(&matches))
+                .find(|c| c["body"].as_str().is_some_and(&matches))
             {
-                return Ok(());
+                return Ok(comment.clone());
             }
             if comments.len() < 100 {
                 break;
@@ -206,11 +147,10 @@ impl App {
             "POST",
             &format!("{endpoint}/comments"),
             Some(json!({"body":body})),
-        )?;
-        Ok(())
+        )
     }
 
-    fn ensure_label(
+    pub(crate) fn ensure_label(
         &mut self,
         host: &mut impl Host,
         repo: &Repo,
@@ -490,8 +430,7 @@ impl App {
                 "Starting merge/check repair",
                 record.pr_url.clone(),
             )?;
-            host.service(self.context.generation, Service::StartAgent { request })?
-                .result()?;
+            self.start_issue_job(host, request)?;
             return Ok(true);
         }
         if state["node"]["mergeable"] != "MERGEABLE" {
