@@ -1,4 +1,5 @@
 background_agents = true
+agent_session_deletion = true
 category = "IA Harness"
 execution = "workspace"
 id = "codex"

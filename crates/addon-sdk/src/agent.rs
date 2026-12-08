@@ -40,10 +40,37 @@ pub struct AgentRecord {
     pub status: String,
     pub message: String,
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_history: Vec<String>,
     pub result: Option<AgentResult>,
     pub pr_url: Option<String>,
     #[serde(default)]
     pub tree_fingerprint: Option<String>,
+}
+
+impl AgentRecord {
+    pub fn remember_session(&mut self, id: String) {
+        self.session_history.retain(|previous| previous != &id);
+        if let Some(previous) = self.session_id.replace(id)
+            && self.session_id.as_ref() != Some(&previous)
+            && !self.session_history.contains(&previous)
+        {
+            self.session_history.push(previous);
+        }
+    }
+
+    pub fn session_ids(&self) -> impl Iterator<Item = &str> {
+        self.session_history
+            .iter()
+            .chain(self.session_id.iter())
+            .map(String::as_str)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AgentSessionDeletion {
+    pub settings: Value,
+    pub sessions: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

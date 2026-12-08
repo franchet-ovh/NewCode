@@ -5,7 +5,6 @@ use focus_addon_sdk::{
 };
 use focus_addon_support::agent::{self as services, Lease, Worker, worktree_fingerprint};
 use focus_addon_support::host::Host;
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
@@ -23,6 +22,23 @@ use std::{
 
 fn active(status: &str) -> bool {
     matches!(status, "preparing" | "running")
+}
+
+fn issue_group(record: &AgentRecord) -> String {
+    services::job_id(
+        &record.owner,
+        services::issue_key(&record.owner, &record.request.key),
+    )
+}
+
+pub fn ensure_issue_available(root: &Path, owner: &str, key: &str) -> Result<(), String> {
+    if services::issue_deletion(root, owner, key)
+        .try_exists()
+        .map_err(|error| error.to_string())?
+    {
+        return Err("Finish deleting this issue in Agents first".into());
+    }
+    Ok(())
 }
 #[cfg(test)]
 fn command(directory: &Path, args: &[&str]) -> Result<String, String> {
@@ -98,6 +114,7 @@ impl Manager {
                 continue;
             }
             if active(&record.status)
+                && ensure_issue_available(&root, &record.owner, &record.request.key).is_ok()
                 && let Ok(_lease) = Lease::acquire(&root, &record.id, false)
             {
                 // Re-read after the lease check in case a worker just finished.
@@ -117,25 +134,53 @@ impl Manager {
             }
             self.records.insert(record.id.clone(), record);
         }
+        self.load_deletions(&root);
         let (sender, events) = mpsc::channel();
         self.sender = Some(sender);
         self.events = Some(events);
         self.root = Some(root.clone());
         Ok(root)
     }
-    pub fn poll(&mut self) {
-        if self.root.is_none() {
+    fn load_deletions(&mut self, root: &Path) {
+        let Ok(entries) = fs::read_dir(root.join("deletions")) else {
             return;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let Ok(bytes) = fs::read(entry.path()) else {
+                continue;
+            };
+            let Ok(records) = serde_json::from_slice::<Vec<AgentRecord>>(&bytes) else {
+                continue;
+            };
+            for mut record in records {
+                if entry.file_name().to_str() == Some(&issue_group(&record))
+                    && record.id == services::job_id(&record.owner, &record.request.key)
+                {
+                    record.status = "deleting".into();
+                    record.message = "Issue deletion pending".into();
+                    self.records.insert(record.id.clone(), record);
+                }
+            }
         }
+    }
+    pub fn poll(&mut self) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
         self.removing
-            .retain(|id, receiver| match receiver.try_recv() {
+            .retain(|group, receiver| match receiver.try_recv() {
                 Ok(reply) if reply.ok => {
-                    self.records.remove(id);
+                    self.records
+                        .retain(|_, record| issue_group(record) != *group);
                     self.error = None;
                     false
                 }
                 Ok(reply) => {
                     self.error = Some(services::scrub(&reply.output, None));
+                    self.refreshed = None;
                     false
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -148,33 +193,36 @@ impl Manager {
             .refreshed
             .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
         {
-            if let Some(root) = &self.root {
-                self.records.retain(|id, record| {
-                    if self.running.contains_key(id)
-                        || self.publishing.contains_key(id)
-                        || self.removing.contains_key(id)
-                    {
-                        return true;
-                    }
-                    match fs::read(root.join("jobs").join(id).join("job.json")) {
-                        Ok(bytes) => {
-                            if let Ok(fresh) = serde_json::from_slice::<AgentRecord>(&bytes) {
-                                if fresh.id == record.id {
-                                    *record = fresh;
-                                }
+            self.records.retain(|id, record| {
+                if self.running.contains_key(id)
+                    || self.publishing.contains_key(id)
+                    || self.removing.contains_key(&issue_group(record))
+                {
+                    return true;
+                }
+                match fs::read(root.join("jobs").join(id).join("job.json")) {
+                    Ok(bytes) => {
+                        if let Ok(fresh) = serde_json::from_slice::<AgentRecord>(&bytes) {
+                            if fresh.id == record.id {
+                                *record = fresh;
                             }
                         }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
-                        Err(_) => (),
                     }
-                    true
-                });
-            }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+                    Err(_) => (),
+                }
+                true
+            });
+            self.load_deletions(&root);
             self.refreshed = Some(Instant::now());
         }
         if let Some(events) = &self.events {
             for record in events.try_iter() {
-                self.records.insert(record.id.clone(), record);
+                if root.join("jobs").join(&record.id).join("job.json").exists()
+                    && ensure_issue_available(&root, &record.owner, &record.request.key).is_ok()
+                {
+                    self.records.insert(record.id.clone(), record);
+                }
             }
         }
         self.running.retain(|_, running| {
@@ -199,10 +247,12 @@ impl Manager {
     ) -> Result<AgentRecord, String> {
         let root = self.load()?;
         let mut workspace = workspace;
-        let id: String = Sha256::digest(format!("{owner}:{}", request.key))
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let id = services::job_id(&owner, &request.key);
+        ensure_issue_available(&root, &owner, &request.key)?;
+        let job_file = root.join("jobs").join(&id).join("job.json");
+        if !job_file.try_exists().map_err(|error| error.to_string())? {
+            self.records.remove(&id);
+        }
         if let Some(record) = self.records.get(&id) {
             if !request.retry
                 || active(&record.status)
@@ -220,32 +270,48 @@ impl Manager {
         }
         // Serialize planning and implementation across editor instances, not just per issue.
         let queue_lease = Lease::acquire(&root, "issue-queue", false)?;
-        if !self.records.contains_key(&id) && root.join("worktrees").join(&id).exists() {
-            return Err("An untracked worktree already exists for this issue; inspect it before starting again".into());
-        }
         let lease = Lease::acquire(&root, &id, false)?;
-        if let Ok(bytes) = fs::read(root.join("jobs").join(&id).join("job.json")) {
-            let fresh: AgentRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            if matches!(fresh.status.as_str(), "planned" | "merged")
-                || (fresh.status == "published"
-                    && request.metadata["repair"].as_bool() != Some(true))
-                || active(&fresh.status)
-                || !request.retry
-            {
-                self.records.insert(id.clone(), fresh.clone());
-                return Ok(fresh);
+        ensure_issue_available(&root, &owner, &request.key)?;
+        match fs::read(&job_file) {
+            Ok(bytes) => {
+                let fresh: AgentRecord =
+                    serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                if matches!(fresh.status.as_str(), "planned" | "merged")
+                    || (fresh.status == "published"
+                        && request.metadata["repair"].as_bool() != Some(true))
+                    || active(&fresh.status)
+                    || !request.retry
+                {
+                    self.records.insert(id.clone(), fresh.clone());
+                    return Ok(fresh);
+                }
+                if fresh.request.assistant != request.assistant
+                    || fresh.request.remote != request.remote
+                    || fresh.request.branch != request.branch
+                {
+                    return Err("Retry cannot change the job's assistant, remote or branch".into());
+                }
+                workspace = fresh.workspace.clone();
+                self.records.insert(id.clone(), fresh);
             }
-            if fresh.request.assistant != request.assistant
-                || fresh.request.remote != request.remote
-                || fresh.request.branch != request.branch
-            {
-                return Err("Retry cannot change the job's assistant, remote or branch".into());
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.records.remove(&id);
+                if request.retry {
+                    return Err("The job no longer exists".into());
+                }
+                if root.join("worktrees").join(&id).exists() {
+                    return Err("An untracked worktree already exists for this issue; inspect it before starting again".into());
+                }
             }
-            workspace = fresh.workspace.clone();
-            self.records.insert(id.clone(), fresh);
+            Err(error) => return Err(error.to_string()),
         }
         let workspace = workspace.canonicalize().map_err(|e| e.to_string())?;
         let previous_session = self.records.get(&id).and_then(|r| r.session_id.clone());
+        let session_history = self
+            .records
+            .get(&id)
+            .map(|r| r.session_history.clone())
+            .unwrap_or_default();
         let previous_pr = self.records.get(&id).and_then(|r| r.pr_url.clone());
         let planning = request.session.selection.mode == "plan";
         let record = AgentRecord {
@@ -266,6 +332,7 @@ impl Manager {
             }
             .into(),
             session_id: previous_session,
+            session_history,
             result: None,
             pr_url: previous_pr,
             tree_fingerprint: None,
@@ -349,19 +416,43 @@ impl Manager {
         }
     }
     pub fn is_removing(&self, id: &str) -> bool {
-        self.removing.contains_key(id)
+        self.records
+            .get(id)
+            .is_some_and(|record| self.removing.contains_key(&issue_group(record)))
+    }
+    pub fn can_delete(&self, record: &AgentRecord) -> bool {
+        !self.is_removing(&record.id)
+            && !self.issue_records(record).any(|job| {
+                matches!(
+                    job.status.as_str(),
+                    "preparing" | "running" | "publishing" | "merging"
+                ) || self.running.contains_key(&job.id)
+                    || self.publishing.contains_key(&job.id)
+            })
     }
     pub fn remove(&mut self, id: String) -> Result<(), String> {
-        if self.removing.contains_key(&id)
-            || self.running.contains_key(&id)
-            || self.publishing.contains_key(&id)
-        {
+        let record = self.records.get(&id).ok_or("Unknown agent job")?;
+        if !self.can_delete(record) {
             return Err("Another operation is using this job".into());
         }
         let host = self.host.as_ref().ok_or("Host service is unavailable")?;
-        let receiver = host.request(Service::RemoveAgentJob { id: id.clone() });
-        self.removing.insert(id, receiver);
+        let group = issue_group(record);
+        let receiver = host.request(Service::DeleteAgentIssue {
+            id,
+            group: group.clone(),
+        });
+        self.removing.insert(group, receiver);
         Ok(())
+    }
+    pub fn issue_records<'a>(
+        &'a self,
+        record: &'a AgentRecord,
+    ) -> impl Iterator<Item = &'a AgentRecord> {
+        let owner = &record.owner;
+        let key = services::issue_key(owner, &record.request.key);
+        self.records.values().filter(move |r| {
+            &r.owner == owner && services::issue_key(&r.owner, &r.request.key) == key
+        })
     }
     pub fn update(
         &mut self,
@@ -382,15 +473,15 @@ impl Manager {
         }
         if !self.publishing.contains_key(id) {
             let lease = Lease::acquire(&root, id, false)?;
-            if let Ok(bytes) = fs::read(root.join("jobs").join(id).join("job.json")) {
-                let fresh: AgentRecord =
-                    serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-                if fresh.status != existing.status
-                    || matches!(fresh.status.as_str(), "planned" | "merged")
-                    || active(&fresh.status)
-                {
-                    return Err("Another editor has already claimed or published this job".into());
-                }
+            ensure_issue_available(&root, owner, &existing.request.key)?;
+            let bytes = fs::read(root.join("jobs").join(id).join("job.json"))
+                .map_err(|error| format!("Cannot read agent job: {error}"))?;
+            let fresh: AgentRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            if fresh.status != existing.status
+                || matches!(fresh.status.as_str(), "planned" | "merged")
+                || active(&fresh.status)
+            {
+                return Err("Another editor has already claimed or published this job".into());
             }
             self.publishing.insert(id.into(), lease);
         }
@@ -658,7 +749,7 @@ fn run(
                 record.message = services::scrub(&message, None).chars().take(8192).collect();
             }
             if let Some(session) = event.session_id {
-                record.session_id = Some(session);
+                record.remember_session(session);
             }
             if let Some(result) = event.result {
                 record.result = Some(scrub_result(services::validate(result)?));
@@ -687,7 +778,7 @@ fn run(
             // stdout closes after the worker exits. Drain the final result before deciding success.
             while let Ok(event) = events.recv_timeout(Duration::from_secs(1)) {
                 if let Some(session) = event.session_id {
-                    record.session_id = Some(session);
+                    record.remember_session(session);
                 }
                 if let Some(result) = event.result {
                     record.result = Some(scrub_result(services::validate(result)?));
@@ -792,7 +883,7 @@ mod tests {
         }
     }
     #[test]
-    fn removal_replies_preserve_failed_jobs_and_clear_successful_jobs() {
+    fn deletion_replies_keep_both_jobs_on_failure_and_clear_both_on_success() {
         let (_temp, repo, _worker, mut manager, _manifest, request) = fixture();
         let root = manager.root.clone().unwrap();
         let id = "a".repeat(64);
@@ -805,14 +896,25 @@ mod tests {
             status: "published".into(),
             message: "Published".into(),
             session_id: None,
+            session_history: vec![],
             result: None,
             pr_url: None,
             tree_fingerprint: None,
         };
         save(&root, &record).unwrap();
+        let mut plan = record.clone();
+        plan.request.key.push_str(":plan");
+        plan.id = services::job_id(&plan.owner, &plan.request.key);
+        plan.worktree.clear();
+        plan.status = "planned".into();
+        save(&root, &plan).unwrap();
+        let plan_id = plan.id.clone();
+        manager.records.insert(plan_id.clone(), plan);
         manager.records.insert(id.clone(), record);
         let (sender, receiver) = mpsc::channel();
-        manager.removing.insert(id.clone(), receiver);
+        manager
+            .removing
+            .insert(issue_group(&manager.records[&id]), receiver);
         sender
             .send(focus_addon_sdk::ServiceReply::error(
                 "agent",
@@ -821,14 +923,18 @@ mod tests {
             .unwrap();
         manager.poll();
         assert!(manager.records.contains_key(&id));
+        assert!(manager.records.contains_key(&plan_id));
         assert!(manager.error.as_ref().unwrap().contains("local changes"));
         let (sender, receiver) = mpsc::channel();
-        manager.removing.insert(id.clone(), receiver);
+        manager
+            .removing
+            .insert(issue_group(&manager.records[&id]), receiver);
         sender
-            .send(focus_addon_sdk::ServiceReply::success("Job removed"))
+            .send(focus_addon_sdk::ServiceReply::success("Issue deleted"))
             .unwrap();
         manager.poll();
         assert!(!manager.records.contains_key(&id));
+        assert!(!manager.records.contains_key(&plan_id));
         assert!(!manager.is_removing(&id));
         assert!(manager.error.is_none());
     }

@@ -254,11 +254,17 @@ impl AppServer {
 
     #[cfg(test)]
     pub(crate) fn scripted_events(&mut self, values: Vec<Value>) {
-        let (sender, events) = mpsc::channel();
+        let sender = self.reply_channel();
         for value in values {
             sender.send(value).unwrap();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reply_channel(&mut self) -> mpsc::Sender<Value> {
+        let (sender, events) = mpsc::channel();
         self.events = events;
+        sender
     }
 
     pub(crate) fn request(&mut self, method: &str, params: Value) -> Result<u64, String> {

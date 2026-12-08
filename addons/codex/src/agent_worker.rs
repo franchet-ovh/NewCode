@@ -6,8 +6,60 @@ use std::{
     process::{Command, Stdio},
 };
 
-use crate::app_server::LaunchSecurity;
+use crate::app_server::{AppServer, LaunchSecurity};
 use focus_addon_support::agent::{emit, plan_schema, prompt, schema, validate};
+
+pub fn delete_sessions(input: focus_addon_sdk::AgentSessionDeletion) -> Result<(), String> {
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    let mut server = AppServer::spawn(
+        Some(&cwd),
+        egui::Context::default(),
+        LaunchSecurity::UseConfig,
+    )?;
+    delete_session_threads(&mut server, input.sessions)
+}
+
+fn delete_session_threads(server: &mut AppServer, sessions: Vec<String>) -> Result<(), String> {
+    fn wait(server: &AppServer, id: u64) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            for event in server.drain() {
+                if event.get("_closed").is_some() || event.get("_error").is_some() {
+                    return Err("Codex disconnected during session deletion".into());
+                }
+                if event["id"].as_u64() == Some(id) {
+                    if let Some(error) = event["error"]["message"].as_str() {
+                        return Err(error.into());
+                    }
+                    return if event.get("result").is_some() {
+                        Ok(())
+                    } else {
+                        Err("Codex returned an invalid session deletion response".into())
+                    };
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("Codex session deletion timed out".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    let initialize = server.request(
+        "initialize",
+        json!({
+            "clientInfo": {"name": "focus-agent-cleanup", "version": env!("CARGO_PKG_VERSION")}
+        }),
+    )?;
+    wait(server, initialize)?;
+    server.notify("initialized", json!({}))?;
+    for session in sessions {
+        let id = server.request("thread/delete", json!({"threadId": session}))?;
+        wait(server, id)
+            .map_err(|error| format!("Codex could not delete session {session}. Check that your Codex CLI supports thread/delete. {error}"))?;
+    }
+    Ok(())
+}
+
 fn plan_turn(input: &AgentWorkerInput, thread: &str) -> Value {
     json!({"threadId":thread,"approvalPolicy":"never","sandboxPolicy":{"type":"readOnly"},
         "collaborationMode":{"mode":"plan","settings":{"model":input.session.selection.model,
@@ -232,6 +284,33 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deletion_initializes_and_targets_only_the_recorded_thread() {
+        let (mut server, requests) = AppServer::capture_requests();
+        let replies = server.reply_channel();
+        let transport = std::thread::spawn(move || {
+            let request = || {
+                requests
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap()
+            };
+            let initialize = request();
+            assert_eq!(initialize["method"], "initialize");
+            replies
+                .send(json!({"id": initialize["id"], "result": {}}))
+                .unwrap();
+            assert_eq!(request()["method"], "initialized");
+            let deletion = request();
+            assert_eq!(deletion["method"], "thread/delete");
+            assert_eq!(deletion["params"], json!({"threadId": "thread-42"}));
+            replies
+                .send(json!({"id": deletion["id"], "result": {}}))
+                .unwrap();
+        });
+        delete_session_threads(&mut server, vec!["thread-42".into()]).unwrap();
+        transport.join().unwrap();
+    }
+
     #[test]
     fn unattended_permissions_are_scoped_to_the_worker_invocation() {
         let input = AgentWorkerInput {

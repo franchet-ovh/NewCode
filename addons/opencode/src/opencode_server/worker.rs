@@ -237,6 +237,7 @@ pub(super) fn execute(
 ) -> Result<Value, String> {
     let url = endpoint(base, path, cwd)?;
     let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+    let deleting_session = method == reqwest::Method::DELETE && path.starts_with("/session/");
     let mut request = authorize(client.request(method, url)).timeout(Duration::from_secs(10));
     if let Some(body) = body {
         request = request.json(body);
@@ -252,7 +253,14 @@ pub(super) fn execute(
     let status = response.status();
     let text = response.text().map_err(|e| e.to_string())?;
     if !status.is_success() {
-        let detail = serde_json::from_str::<Value>(&text).ok().and_then(|v| {
+        let body = serde_json::from_str::<Value>(&text).ok();
+        if deleting_session
+            && status == reqwest::StatusCode::NOT_FOUND
+            && body.as_ref().and_then(|value| value["name"].as_str()) == Some("NotFoundError")
+        {
+            return Ok(Value::Null);
+        }
+        let detail = body.and_then(|v| {
             v.get("message")
                 .or_else(|| v.pointer("/data/message"))
                 .and_then(Value::as_str)

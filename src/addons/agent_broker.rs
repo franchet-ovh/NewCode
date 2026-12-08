@@ -2,7 +2,7 @@
 mod removal;
 use super::*;
 use focus_addon_sdk::{AgentCall, AgentEnvironment, AgentGitContext, AgentHarness};
-pub(super) use removal::remove_published;
+pub(super) use removal::{delete_issue, remove_published};
 use std::time::Instant;
 #[derive(Default)]
 pub(super) struct Broker {
@@ -284,6 +284,7 @@ mod tests {
                 name: id.into(),
                 category: category.into(),
                 background_agents: true,
+                agent_session_deletion: false,
                 executable: "worker".into(),
                 ..Default::default()
             },

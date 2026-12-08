@@ -1,8 +1,17 @@
-//! Guarded published-job cleanup across addon and editor ownership boundaries.
-use crate::addons::services;
-use focus_addon_sdk::AgentRecord;
-use focus_addon_support::agent::Lease;
-use std::{fs, path::Path, process::Command};
+//! Guarded cleanup across addon and editor ownership boundaries.
+use crate::addons::{packages, process, services};
+use focus_addon_sdk::{AgentRecord, AgentSessionDeletion, Manifest};
+use focus_addon_support::agent::{Lease, issue_deletion, issue_key, job_id};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+type Harnesses = BTreeMap<String, (PathBuf, Manifest)>;
 
 pub(in crate::addons) fn remove_published(
     root: &Path,
@@ -11,70 +20,352 @@ pub(in crate::addons) fn remove_published(
 ) -> Result<(), String> {
     let _lease = Lease::acquire(root, id, false)?;
     let directory = root.join("jobs").join(id);
-    let record: AgentRecord =
-        serde_json::from_slice(&fs::read(directory.join("job.json")).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+    let record = read_record(&directory)?.ok_or("Unknown agent job")?;
     if record.id != id || record.status != "published" {
         return Err("Only published jobs can be removed".into());
     }
-    if id.len() != 64
-        || !id.bytes().all(|b| b.is_ascii_hexdigit())
-        || record.worktree != root.join("worktrees").join(id)
-        || record
-            .worktree
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink())
-        || root
-            .join("worktrees")
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return Err("Invalid agent worktree path".into());
+    if issue_deletion(root, &record.owner, &record.request.key).exists() {
+        return Err("Issue deletion is pending in Agents".into());
     }
-    // Git and the editor registry use canonical paths (notably /private/var on macOS).
-    // Resolve the root rather than the worktree so retries also work after removal.
-    let worktree = root
-        .canonicalize()
-        .map_err(|e| e.to_string())?
-        .join("worktrees")
-        .join(id);
-    if workspace.is_some_and(|path| path.starts_with(&worktree))
-        || crate::browser::registry::records()
-            .map_err(|e| e.to_string())?
+    Worktree::prepare(root, &record, workspace)?.remove()?;
+    fs::remove_dir_all(directory).map_err(|error| error.to_string())
+}
+
+pub(in crate::addons) fn delete_issue(
+    root: &Path,
+    id: &str,
+    group: &str,
+    workspace: Option<&Path>,
+    harnesses: &Harnesses,
+) -> Result<(), String> {
+    delete_issue_with(root, id, group, workspace, |record, sessions| {
+        let harness = &record.request.assistant;
+        let (directory, manifest) = harnesses.get(harness).ok_or_else(|| {
+            format!("Install or update the {harness} addon to delete its saved sessions")
+        })?;
+        let _package = packages::Lease::acquire(
+            directory
+                .parent()
+                .ok_or("Missing addon installation directory")?,
+            harness,
+            true,
+        )?;
+        let cwd = if record.worktree.is_dir() {
+            &record.worktree
+        } else if record.workspace.is_dir() {
+            &record.workspace
+        } else {
+            root
+        };
+        let mut command = Command::new(directory.join(&manifest.executable));
+        command.arg("--agent-delete-sessions").current_dir(cwd);
+        process::restrict_credentials(&mut command, manifest);
+        let source = record
+            .workspace
+            .is_dir()
+            .then_some(record.workspace.as_path());
+        let (mut settings, _) = crate::settings::load_workspace(source)?;
+        let settings = settings.addon_state.remove(harness).unwrap_or(Value::Null);
+        let input = AgentSessionDeletion { settings, sessions };
+        let input = serde_json::to_string(&input).map_err(|error| error.to_string())?;
+        let output = focus_addon_support::agent::run(command, Some(input), None).result()?;
+        if output.trim() != "Sessions deleted" {
+            return Err(format!("{harness} did not confirm session deletion"));
+        }
+        Ok(())
+    })
+}
+
+fn delete_issue_with(
+    root: &Path,
+    id: &str,
+    group: &str,
+    workspace: Option<&Path>,
+    mut delete_sessions: impl FnMut(&AgentRecord, Vec<String>) -> Result<(), String>,
+) -> Result<(), String> {
+    if !valid_job_id(id) || !valid_job_id(group) {
+        return Err("Invalid agent job ID".into());
+    }
+    let jobs = root.join("jobs");
+    let deletions = root.join("deletions");
+    reject_symlink(&jobs)?;
+    reject_symlink(&deletions)?;
+    let journal = deletions.join(group);
+    reject_symlink(&journal)?;
+
+    // Start and publish also hold per-job leases. A group lease protects the journal
+    // while discovering both job IDs, including when the selected job was already removed.
+    let _issue = Lease::acquire(root, &format!("delete-{group}"), false)?;
+    let saved: Option<Vec<AgentRecord>> = match fs::read(&journal) {
+        Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|error| error.to_string())?),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error.to_string()),
+    };
+    let selected = match &saved {
+        Some(records) => records.iter().find(|r| r.id == id).cloned(),
+        None => read_record(&jobs.join(id))?,
+    }
+    .filter(|r| r.id == id && job_id(&r.owner, &r.request.key) == id)
+    .ok_or("Unknown agent job")?;
+    let owner = &selected.owner;
+    let key = issue_key(owner, &selected.request.key);
+    if job_id(owner, key) != group {
+        return Err("Agent job belongs to another issue".into());
+    }
+    let mut keys = vec![key.to_owned()];
+    if owner == "github" {
+        keys.push(format!("{key}:plan"));
+    }
+    let ids: BTreeMap<_, _> = keys
+        .into_iter()
+        .map(|key| (job_id(owner, &key), key))
+        .collect();
+    let _jobs = ids
+        .keys()
+        .map(|id| Lease::acquire(root, id, false))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut records = if let Some(records) = saved {
+        records
+    } else {
+        let mut records = Vec::new();
+        for id in ids.keys() {
+            if let Some(record) = read_record(&jobs.join(id))? {
+                if record.id != *id {
+                    return Err("Agent job record has an invalid ID".into());
+                }
+                records.push(record);
+            }
+        }
+        if !records.iter().any(|record| record.id == id) {
+            return Err("The selected job was already removed".into());
+        }
+        records
+    };
+    let mut worktree = None;
+    for record in &records {
+        if record.owner != *owner || ids.get(&record.id) != Some(&record.request.key) {
+            return Err("Agent job belongs to another issue".into());
+        }
+        if matches!(
+            record.status.as_str(),
+            "preparing" | "running" | "publishing" | "merging"
+        ) {
+            return Err(
+                "Wait for the issue's running job or publication to finish before deleting it"
+                    .into(),
+            );
+        }
+        if !record.worktree.as_os_str().is_empty() {
+            if worktree.is_some() || (owner == "github" && record.id != group) {
+                return Err("Unexpected worktree for the issue".into());
+            }
+            let candidate = Worktree::prepare(root, record, workspace)?;
+            candidate.check_clean()?;
+            worktree = Some(candidate);
+        }
+    }
+
+    fs::create_dir_all(&deletions).map_err(|error| error.to_string())?;
+    write_journal(&journal, &records)?;
+
+    let mut deleted = BTreeSet::new();
+    for index in 0..records.len() {
+        let record = &records[index];
+        let sessions: Vec<_> = record
+            .session_ids()
+            .filter(|id| deleted.insert((record.request.assistant.clone(), (*id).to_owned())))
+            .map(str::to_owned)
+            .collect();
+        if !sessions.is_empty() {
+            delete_sessions(record, sessions)?;
+        }
+        if record.session_ids().next().is_some() {
+            records[index].session_id = None;
+            records[index].session_history.clear();
+            write_journal(&journal, &records)?;
+        }
+    }
+    if let Some(worktree) = worktree {
+        worktree.check_clean()?;
+        worktree.remove()?;
+    }
+    for record in records {
+        let directory = jobs.join(record.id);
+        reject_symlink(&directory)?;
+        match fs::remove_dir_all(directory) {
+            Ok(()) => (),
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    fs::remove_file(journal).map_err(|error| error.to_string())
+}
+
+fn write_journal(path: &Path, records: &[AgentRecord]) -> Result<(), String> {
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())
+        .map_err(|error| error.to_string())?;
+    serde_json::to_writer(&mut file, records).map_err(|error| error.to_string())?;
+    file.as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    file.persist(path).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn reject_symlink(path: &Path) -> Result<(), String> {
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_symlink() => {
+            Err("Invalid agent data path (symbolic link)".into())
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn read_record(directory: &Path) -> Result<Option<AgentRecord>, String> {
+    reject_symlink(directory)?;
+    let path = directory.join("job.json");
+    reject_symlink(&path)?;
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| error.to_string()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn valid_job_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+struct Worktree {
+    path: PathBuf,
+    repository: PathBuf,
+    registered: bool,
+    _repository_lease: Option<crate::repository_jobs::Lease>,
+    _worktree_lease: Option<crate::repository_jobs::Lease>,
+}
+
+impl Worktree {
+    fn prepare(
+        root: &Path,
+        record: &AgentRecord,
+        workspace: Option<&Path>,
+    ) -> Result<Self, String> {
+        let id = &record.id;
+        let worktrees = root.join("worktrees");
+        if !valid_job_id(id)
+            || record.worktree != worktrees.join(id)
+            || reject_symlink(&record.worktree).is_err()
+            || reject_symlink(&worktrees).is_err()
+        {
+            return Err("Invalid agent worktree path".into());
+        }
+        // Git and the editor registry use canonical paths. The worktree itself may be gone.
+        let path = root
+            .canonicalize()
+            .map_err(|error| error.to_string())?
+            .join("worktrees")
+            .join(id);
+        if workspace.is_some_and(|workspace| workspace.starts_with(&path)) {
+            return Err("Close editors using this worktree before removing the job; save any unsaved changes first".into());
+        }
+        Self::check_closed(&path)?;
+        let repository = record.workspace.clone();
+        let _repository_lease = if repository.exists() || path.exists() {
+            Some(crate::repository_jobs::acquire(&repository)?)
+        } else {
+            None
+        };
+        let _worktree_lease = if path.exists() {
+            Some(crate::repository_jobs::acquire(&path)?)
+        } else {
+            None
+        };
+        let name = path.to_str().ok_or("Unsupported worktree path")?;
+        let listed = if _repository_lease.is_some() {
+            git(&repository, &["worktree", "list", "--porcelain", "-z"])?
+        } else {
+            String::new()
+        };
+        let entry = listed.split("\0\0").find(|entry| {
+            entry
+                .split('\0')
+                .next()
+                .and_then(|field| field.strip_prefix("worktree "))
+                == Some(name)
+        });
+        if entry.is_some_and(|entry| {
+            entry
+                .split('\0')
+                .any(|field| field == "locked" || field.starts_with("locked "))
+        }) {
+            return Err("Unlock the issue worktree before removing it".into());
+        }
+        let registered = entry.is_some();
+        if !registered && path.exists() {
+            return Err("The job path is no longer a registered Git worktree; inspect it before removing this job".into());
+        }
+        Ok(Self {
+            path,
+            repository,
+            registered,
+            _repository_lease,
+            _worktree_lease,
+        })
+    }
+    fn check_closed(path: &Path) -> Result<(), String> {
+        if crate::browser::registry::records()
+            .map_err(|error| error.to_string())?
             .iter()
             .any(|editor| {
                 editor
                     .workspace
                     .as_ref()
-                    .is_some_and(|path| path.starts_with(&worktree))
+                    .is_some_and(|workspace| workspace.starts_with(path))
             })
-    {
-        return Err("Close editors using this worktree before removing the job; save any unsaved changes first".into());
+        {
+            return Err("Close editors using this worktree before removing the job; save any unsaved changes first".into());
+        }
+        Ok(())
     }
-    let _repository = crate::repository_jobs::acquire(&record.workspace)?;
-    let _worktree = if worktree.exists() {
-        Some(crate::repository_jobs::acquire(&worktree)?)
-    } else {
-        None
-    };
-    let git = |args: &[&str]| -> Result<String, String> {
-        let mut command = Command::new("git");
-        command.current_dir(&record.workspace).args(args);
-        services::run_cancelled(command, None, None, None).result()
-    };
-    let path = worktree.to_str().ok_or("Unsupported worktree path")?;
-    let registered = git(&["worktree", "list", "--porcelain", "-z"])?
-        .split('\0')
-        .any(|field| field.strip_prefix("worktree ") == Some(path));
-    if registered {
-        // Never force removal: Git protects local changes and locked worktrees.
-        git(&["worktree", "remove", "--", path])?;
-    } else if worktree.exists() {
-        return Err("The job path is no longer a registered Git worktree; inspect it before removing this job".into());
+
+    fn check_clean(&self) -> Result<(), String> {
+        reject_symlink(&self.path)?;
+        if self.path.is_dir()
+            && !git(
+                &self.path,
+                &[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                    "--ignored=matching",
+                ],
+            )?
+            .is_empty()
+        {
+            return Err("Save or move local worktree files before deleting the issue".into());
+        }
+        Ok(())
     }
-    crate::workspaces::forget(&worktree).map_err(|e| e.to_string())?;
-    fs::remove_dir_all(directory).map_err(|e| e.to_string())?;
-    Ok(())
+    fn remove(self) -> Result<(), String> {
+        Self::check_closed(&self.path)?;
+        if self.registered {
+            // Let Git protect any changes or locks that appeared after preflight.
+            let name = self.path.to_str().ok_or("Unsupported worktree path")?;
+            git(&self.repository, &["worktree", "remove", "--", name])?;
+        }
+        crate::workspaces::forget(&self.path).map_err(|error| error.to_string())
+    }
+}
+
+fn git(workspace: &Path, args: &[&str]) -> Result<String, String> {
+    let mut command = Command::new("git");
+    command.current_dir(workspace).args(args);
+    services::run_cancelled(command, None, None, None).result()
 }
 
 #[cfg(test)]
@@ -113,7 +404,7 @@ mod tests {
         command(&repo, &["add", "."]).unwrap();
         command(&repo, &["commit", "-m", "initial"]).unwrap();
         let root = path.join("agents");
-        let id = "a".repeat(64);
+        let id = job_id("github", "owner/repo#1");
         fs::create_dir_all(root.join("worktrees")).unwrap();
         let worktree = root.join("worktrees").join(&id);
         command(
@@ -148,6 +439,7 @@ mod tests {
             status: "published".into(),
             message: "Published".into(),
             session_id: None,
+            session_history: vec![],
             result: None,
             pr_url: Some("https://example.test/pr/1".into()),
             tree_fingerprint: None,
@@ -178,6 +470,113 @@ mod tests {
         );
         true
     }
+
+    #[test]
+    fn issue_deletion_checks_both_jobs_and_resumes_after_partial_session_cleanup() {
+        if isolated_removal_test(
+            "issue_deletion_checks_both_jobs_and_resumes_after_partial_session_cleanup",
+        ) {
+            return;
+        }
+        let (_temp, repo, root, mut implementation) = fixture();
+        implementation.session_id = Some("implementation".into());
+        implementation.session_history = vec!["early-implementation".into()];
+        let mut plan = implementation.clone();
+        plan.request.key.push_str(":plan");
+        plan.id = job_id(&plan.owner, &plan.request.key);
+        plan.worktree.clear();
+        plan.status = "planned".into();
+        plan.session_history.clear();
+        plan.session_id = Some("plan".into());
+        let mut other = plan.clone();
+        other.request.key = "owner/other#1:plan".into();
+        other.id = job_id(&other.owner, &other.request.key);
+        for job in [&implementation, &plan, &other] {
+            save(&root, job).unwrap();
+        }
+        let group = &implementation.id;
+        let workspace = crate::workspaces::remember(&implementation.worktree).unwrap();
+        let blocked =
+            |_: &AgentRecord, _: Vec<String>| panic!("preflight must precede session deletion");
+        let lease = Lease::acquire(&root, &implementation.id, false).unwrap();
+        assert!(delete_issue_with(&root, &plan.id, group, None, blocked).is_err());
+        drop(lease);
+        fs::write(implementation.worktree.join("file"), "unsaved work").unwrap();
+        assert!(delete_issue_with(&root, &plan.id, group, None, blocked).is_err());
+        fs::write(implementation.worktree.join("file"), "base").unwrap();
+        assert!(
+            delete_issue_with(
+                &root,
+                &plan.id,
+                group,
+                Some(&implementation.worktree),
+                blocked
+            )
+            .is_err()
+        );
+        let marker = issue_deletion(&root, &plan.owner, &plan.request.key);
+        assert!(!marker.exists());
+
+        let mut deleted = BTreeSet::new();
+        let mut pending = Vec::new();
+        let error = delete_issue_with(&root, &plan.id, group, None, |_, sessions| {
+            if deleted.is_empty() {
+                deleted.extend(sessions);
+                Ok(())
+            } else {
+                pending = sessions;
+                Err("fixture provider unavailable".into())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error, "fixture provider unavailable");
+        assert!(marker.exists());
+        assert!(implementation.worktree.exists());
+        assert!(root.join("jobs").join(&plan.id).exists());
+        assert!(root.join("jobs").join(&implementation.id).exists());
+
+        delete_issue_with(&root, &implementation.id, group, None, |_, sessions| {
+            assert_eq!(sessions, pending);
+            deleted.extend(sessions);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            deleted,
+            [
+                "early-implementation".into(),
+                "implementation".into(),
+                "plan".into()
+            ]
+            .into()
+        );
+        assert!(!marker.exists());
+        assert!(!root.join("jobs").join(&plan.id).exists());
+        assert!(!root.join("jobs").join(&implementation.id).exists());
+        assert!(root.join("jobs").join(&other.id).exists());
+        assert!(!implementation.worktree.exists());
+        assert!(!crate::workspaces::list().unwrap().contains(&workspace));
+        command(&repo, &["rev-parse", "ai/issue-1"]).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_planning_only_issue_needs_no_repository_or_harness_without_a_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (_fixture, _, _, mut plan) = fixture();
+        plan.request.key.push_str(":plan");
+        plan.id = job_id(&plan.owner, &plan.request.key);
+        plan.worktree.clear();
+        plan.status = "cancelled".into();
+        save(root, &plan).unwrap();
+        let group = job_id(&plan.owner, issue_key(&plan.owner, &plan.request.key));
+        delete_issue_with(root, &plan.id, &group, None, |_, _| {
+            panic!("there is no recorded session")
+        })
+        .unwrap();
+        assert!(!root.join("jobs").join(&plan.id).exists());
+    }
+
     #[test]
     fn published_job_removal_cleans_worktree_and_saved_workspace() {
         if isolated_removal_test("published_job_removal_cleans_worktree_and_saved_workspace") {

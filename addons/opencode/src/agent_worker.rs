@@ -1,6 +1,6 @@
 //! OpenCode adapter for the shared, noninteractive agent-worker protocol.
 use crate::opencode_server::{Event, Server};
-use focus_addon_sdk::{AgentResult, AgentWorkerEvent, AgentWorkerInput};
+use focus_addon_sdk::{AgentResult, AgentSessionDeletion, AgentWorkerEvent, AgentWorkerInput};
 use focus_addon_support::agent::{emit, plan_schema, prompt, schema, validate};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -137,16 +137,9 @@ pub fn run() -> Result<(), String> {
         result => result,
     }
 }
-fn run_inner() -> Result<(), String> {
-    let input: AgentWorkerInput =
-        serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
-    let body = prompt_body(&input)?;
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let binary = input.settings["binary_path"]
-        .as_str()
-        .unwrap_or_default()
-        .into();
-    let mut server = Server::spawn(&cwd, binary, egui::Context::default());
+fn start_server(cwd: &std::path::Path, settings: &Value) -> Result<Server, String> {
+    let binary = settings["binary_path"].as_str().unwrap_or_default().into();
+    let server = Server::spawn(cwd, binary, egui::Context::default());
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let mut ready = false;
@@ -158,13 +151,51 @@ fn run_inner() -> Result<(), String> {
             }
         }
         if ready {
-            break;
+            return Ok(server);
         }
         if Instant::now() >= deadline {
             return Err("OpenCode startup timed out".into());
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+pub fn delete_sessions(input: AgentSessionDeletion) -> Result<(), String> {
+    if input.sessions.iter().any(|id| {
+        !id.starts_with("ses_")
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    }) {
+        return Err("Invalid OpenCode session ID".into());
+    }
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    let mut server = start_server(&cwd, &input.settings)?;
+    for session in input.sessions {
+        let path = format!("/session/{session}");
+        match request(&mut server, "DELETE", path, None) {
+            Ok(Value::Bool(true) | Value::Null) => (),
+            Err(error) => {
+                return Err(format!(
+                    "OpenCode could not delete session {session}. {error}"
+                ));
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "OpenCode did not confirm deletion of session {session}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_inner() -> Result<(), String> {
+    let input: AgentWorkerInput =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
+    let body = prompt_body(&input)?;
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let mut server = start_server(&cwd, &input.settings)?;
     let session = if let Some(id) = input
         .resume
         .as_ref()

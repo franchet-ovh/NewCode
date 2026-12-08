@@ -557,6 +557,7 @@ fn agent_record(status: &str) -> focus_addon_sdk::AgentRecord {
         status: status.into(),
         message: "completed".into(),
         session_id: Some("session-42".into()),
+        session_history: vec![],
         pr_url: None,
         tree_fingerprint: None,
         result: Some(focus_addon_sdk::AgentResult {

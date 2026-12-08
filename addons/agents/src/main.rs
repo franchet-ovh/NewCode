@@ -59,6 +59,7 @@ fn job_row(ui: &mut egui::Ui, record: &AgentRecord, details: impl FnOnce(&mut eg
         "needs_input" => ("Needs input", theme.warning),
         "interrupted" => ("Interrupted", theme.warning),
         "cancelled" => ("Cancelled", theme.muted),
+        "deleting" => ("Deletion pending", theme.warning),
         other => (other, theme.muted),
     };
     let id = ui.make_persistent_id(("agent-job", &record.id));
@@ -151,6 +152,7 @@ impl App {
         if !recode && record.result.as_ref().is_some_and(|r| r.status == "ready") {
             let root = self.jobs.load()?;
             let _lease = Lease::acquire(&root, &record.id, false)?;
+            jobs::ensure_issue_available(&root, &record.owner, &record.request.key)?;
             let mut fresh: AgentRecord = serde_json::from_slice(
                 &std::fs::read(root.join("jobs").join(&record.id).join("job.json"))
                     .map_err(|e| e.to_string())?,
@@ -326,6 +328,7 @@ impl Panel for App {
             for record in records {
                 ui.separator();
                 job_row(ui, &record, |ui| {
+                    let deleting = self.jobs.is_removing(&record.id);
                     ui.strong(job_title(&record));
                     ui.label(format!("{} · {}", record.request.assistant, record.status));
                     ui.label(&record.message);
@@ -333,17 +336,20 @@ impl Panel for App {
                     if record.request.session.selection.mode == "plan" { ui.label("Planning · no worktree"); } else { ui.label("Worktree:"); ui.monospace(record.worktree.display().to_string()); }
                     ui.horizontal_wrapped(|ui| {
                         if !record.worktree.as_os_str().is_empty() && ui.button("Copy path").clicked() { ctx.copy_text(record.worktree.display().to_string()); }
-                        if ui.add_enabled(!self.jobs.is_removing(&record.id) && record.worktree.is_dir(), egui::Button::new("Open worktree")).clicked() { if let Some(host) = &self.host { host.request(Service::OpenWorkspace { path: record.worktree.clone() }); } }
-                        if record.status == "published" {
-                            if self.jobs.is_removing(&record.id) { ui.spinner(); ui.label("Removing job…"); }
-                            else if ui.button("Remove job").clicked() { self.pending_remove = Some(record.id.clone()); }
+                        if ui.add_enabled(!deleting && record.status != "deleting" && record.worktree.is_dir(), egui::Button::new("Open worktree")).clicked() { if let Some(host) = &self.host { host.request(Service::OpenWorkspace { path: record.worktree.clone() }); } }
+                        if deleting {
+                            ui.spinner();
+                            ui.label("Deleting issue…");
+                        } else if self.jobs.can_delete(&record) {
+                            let label = if record.status == "deleting" { "Retry deletion…" } else { "Delete issue…" };
+                            if ui.button(label).clicked() { self.pending_remove = Some(record.id.clone()); }
                         }
                         if matches!(record.status.as_str(), "running" | "preparing") {
                             if self.jobs.owns(&record.id) { if ui.button("Stop").clicked() { cancel = Some(record.id.clone()); } }
                             else { ui.label("Running in another editor instance"); }
                         }
                     });
-                    if matches!(record.status.as_str(), "blocked" | "needs_input" | "interrupted" | "cancelled") {
+                    if !deleting && matches!(record.status.as_str(), "blocked" | "needs_input" | "interrupted" | "cancelled") {
                         if record.result.as_ref().is_none_or(|r| r.status != "ready") { ui.label("Additional instructions for retry (optional)"); ui.text_edit_multiline(self.notes.entry(record.id.clone()).or_default()); }
                         if ui.button("Retry / resume").clicked() { retry = Some((record.clone(), false)); }
                         if record.result.as_ref().is_some_and(|r| r.status == "ready") && ui.button("Re-run coding and checks").clicked() { retry = Some((record.clone(), true)); }
@@ -364,13 +370,24 @@ impl Panel for App {
             let mut confirm = false;
             let mut dismiss = false;
             egui::Modal::new(egui::Id::new("remove_agent_job")).show(ctx, |ui| {
-                ui.heading("Remove published job?");
+                ui.heading("Delete issue from Agents?");
                 if let Some(record) = self.jobs.records.get(&id) {
-                    ui.label(record.request.metadata["title"].as_str().unwrap_or(&record.request.key));
-                    ui.monospace(record.worktree.display().to_string());
+                    ui.label(job_title(record));
+                    for job in self.jobs.issue_records(record) {
+                        for session in job.session_ids() {
+                            ui.label(format!("{} session {session}", job.request.assistant));
+                        }
+                        if !job.worktree.as_os_str().is_empty() {
+                            ui.monospace(job.worktree.display().to_string());
+                        }
+                    }
                 }
-                ui.label("Remove the local job history, worktree, and saved workspace entry. The pull request and branch are kept. Close editors using the worktree first; local changes must be saved elsewhere or committed before removal.");
-                ui.horizontal(|ui| { confirm = ui.button("Remove job and worktree").clicked(); dismiss = ui.button("Cancel").clicked(); });
+                ui.label("Delete the local jobs for this issue, their saved sessions, and any clean worktree. The GitHub issue, pull request, and branches are kept. If the issue is still eligible, the queue can pick it up again.");
+                ui.horizontal(|ui| {
+                    let available = self.jobs.records.get(&id).is_some_and(|job| self.jobs.can_delete(job));
+                    confirm = ui.add_enabled(available, egui::Button::new("Delete issue")).clicked();
+                    dismiss = ui.button("Cancel").clicked();
+                });
             });
             if confirm || dismiss {
                 self.pending_remove = None;
@@ -474,6 +491,7 @@ mod tests {
             status: status.into(),
             message: message.into(),
             session_id: None,
+            session_history: vec![],
             result: None,
             pr_url: None,
             tree_fingerprint: None,

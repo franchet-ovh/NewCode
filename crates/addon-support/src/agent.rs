@@ -5,10 +5,46 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+
+pub fn job_id(owner: &str, key: &str) -> String {
+    Sha256::digest(format!("{owner}:{key}"))
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub fn issue_key<'a>(owner: &str, key: &'a str) -> &'a str {
+    if owner == "github" {
+        key.strip_suffix(":plan").unwrap_or(key)
+    } else {
+        key
+    }
+}
+
+pub fn issue_deletion(root: &Path, owner: &str, key: &str) -> PathBuf {
+    root.join("deletions")
+        .join(job_id(owner, issue_key(owner, key)))
+}
+
+pub fn session_deletion_entrypoint(
+    delete: impl FnOnce(focus_addon_sdk::AgentSessionDeletion) -> Result<(), String>,
+) {
+    let result = serde_json::from_reader(std::io::stdin().lock())
+        .map_err(|error| error.to_string())
+        .and_then(delete);
+    match result {
+        Ok(()) => println!("Sessions deleted"),
+        Err(error) => {
+            eprintln!("{}", scrub(&error, None));
+            std::process::exit(1);
+        }
+    }
+}
+
 pub struct Lease(File);
 impl Lease {
     pub fn acquire(addons: &Path, id: &str, shared: bool) -> Result<Self, String> {

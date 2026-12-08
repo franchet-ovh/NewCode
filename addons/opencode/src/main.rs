@@ -131,12 +131,20 @@ fn main() {
             }
         }
     }
-    if std::env::args().nth(1).as_deref() == Some("--agent-worker") {
+    let command = std::env::args().nth(1);
+    if matches!(
+        command.as_deref(),
+        Some("--agent-worker" | "--agent-delete-sessions")
+    ) {
         // Startup only: keep the server in the outer worker's process group.
         unsafe {
             std::env::set_var("FOCUS_AGENT_WORKER", "1");
         }
-        focus_addon_support::agent::entrypoint(agent_worker::run);
+        if command.as_deref() == Some("--agent-worker") {
+            focus_addon_support::agent::entrypoint(agent_worker::run);
+        } else {
+            focus_addon_support::agent::session_deletion_entrypoint(agent_worker::delete_sessions);
+        }
         return;
     }
     if std::env::args().any(|arg| arg == "--version") {
