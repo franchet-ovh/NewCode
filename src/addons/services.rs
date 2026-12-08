@@ -34,6 +34,7 @@ pub(super) fn execute(
     let started = Instant::now();
     let reply = match service {
         Service::RemoveAgentJob { .. }
+        | Service::DeleteAgentIssue { .. }
         | Service::AgentFetch { .. }
         | Service::CancelAgentFetch
         | Service::ManageAddons

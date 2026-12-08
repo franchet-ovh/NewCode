@@ -13,6 +13,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) fn restrict_credentials(command: &mut Command, manifest: &Manifest) {
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if ["TOKEN", "PASSWORD", "SECRET", "API_KEY", "CREDENTIAL"]
+            .iter()
+            .any(|word| name.contains(word))
+            && !manifest
+                .environment
+                .iter()
+                .any(|allowed| std::ffi::OsStr::new(allowed) == key)
+        {
+            command.env_remove(key);
+        }
+    }
+}
+
 struct Launch {
     child: Option<Child>,
     remote: Option<super::container::Handle>,
@@ -119,19 +135,7 @@ impl Process {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            for (key, _) in std::env::vars_os() {
-                let name = key.to_string_lossy().to_ascii_uppercase();
-                if ["TOKEN", "PASSWORD", "SECRET", "API_KEY", "CREDENTIAL"]
-                    .iter()
-                    .any(|word| name.contains(word))
-                    && !manifest
-                        .environment
-                        .iter()
-                        .any(|allowed| std::ffi::OsStr::new(allowed) == key)
-                {
-                    command.env_remove(key);
-                }
-            }
+            restrict_credentials(&mut command, &manifest);
             command.env("FOCUS_ADDON_LOG_LEVEL", log::max_level().as_str());
             if worker_cancel.load(Ordering::Relaxed) {
                 return Err("Addon launch cancelled".into());

@@ -116,6 +116,10 @@ fn main() {
         focus_addon_support::agent::entrypoint(agent_worker::run);
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("--agent-delete-sessions") {
+        focus_addon_support::agent::session_deletion_entrypoint(agent_worker::delete_sessions);
+        return;
+    }
     if std::env::args().any(|arg| arg == "--version") {
         println!("focus-addon-codex {}", ADDON_BUILD_VERSION);
         return;

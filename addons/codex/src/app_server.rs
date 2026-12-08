@@ -57,10 +57,15 @@ impl LaunchSecurity {
         }
     }
 
-    fn command(self) -> Result<Command, String> {
+    pub(crate) fn validate(self) -> Result<(), String> {
         if matches!(self, Self::Invalid) {
             return Err("Invalid Launch security setting. Choose a mode in Addons → Codex → Workspace settings, then restart the addon.".into());
         }
+        Ok(())
+    }
+
+    fn command(self) -> Result<Command, String> {
+        self.validate()?;
         let mut command = Command::new("codex");
         command.args(["app-server", "--listen", "stdio://"]);
         if let Some(policy) = self.approval_policy() {
@@ -249,11 +254,17 @@ impl AppServer {
 
     #[cfg(test)]
     pub(crate) fn scripted_events(&mut self, values: Vec<Value>) {
-        let (sender, events) = mpsc::channel();
+        let sender = self.reply_channel();
         for value in values {
             sender.send(value).unwrap();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reply_channel(&mut self) -> mpsc::Sender<Value> {
+        let (sender, events) = mpsc::channel();
         self.events = events;
+        sender
     }
 
     pub(crate) fn request(&mut self, method: &str, params: Value) -> Result<u64, String> {

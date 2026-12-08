@@ -6,7 +6,60 @@ use std::{
     process::{Command, Stdio},
 };
 
+use crate::app_server::{AppServer, LaunchSecurity};
 use focus_addon_support::agent::{emit, plan_schema, prompt, schema, validate};
+
+pub fn delete_sessions(input: focus_addon_sdk::AgentSessionDeletion) -> Result<(), String> {
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    let mut server = AppServer::spawn(
+        Some(&cwd),
+        egui::Context::default(),
+        LaunchSecurity::UseConfig,
+    )?;
+    delete_session_threads(&mut server, input.sessions)
+}
+
+fn delete_session_threads(server: &mut AppServer, sessions: Vec<String>) -> Result<(), String> {
+    fn wait(server: &AppServer, id: u64) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            for event in server.drain() {
+                if event.get("_closed").is_some() || event.get("_error").is_some() {
+                    return Err("Codex disconnected during session deletion".into());
+                }
+                if event["id"].as_u64() == Some(id) {
+                    if let Some(error) = event["error"]["message"].as_str() {
+                        return Err(error.into());
+                    }
+                    return if event.get("result").is_some() {
+                        Ok(())
+                    } else {
+                        Err("Codex returned an invalid session deletion response".into())
+                    };
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("Codex session deletion timed out".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    let initialize = server.request(
+        "initialize",
+        json!({
+            "clientInfo": {"name": "focus-agent-cleanup", "version": env!("CARGO_PKG_VERSION")}
+        }),
+    )?;
+    wait(server, initialize)?;
+    server.notify("initialized", json!({}))?;
+    for session in sessions {
+        let id = server.request("thread/delete", json!({"threadId": session}))?;
+        wait(server, id)
+            .map_err(|error| format!("Codex could not delete session {session}. Check that your Codex CLI supports thread/delete. {error}"))?;
+    }
+    Ok(())
+}
+
 fn plan_turn(input: &AgentWorkerInput, thread: &str) -> Value {
     json!({"threadId":thread,"approvalPolicy":"never","sandboxPolicy":{"type":"readOnly"},
         "collaborationMode":{"mode":"plan","settings":{"model":input.session.selection.model,
@@ -18,7 +71,7 @@ fn run_plan(input: &AgentWorkerInput) -> Result<(), String> {
     let mut server = crate::app_server::AppServer::spawn(
         Some(&cwd),
         egui::Context::default(),
-        crate::app_server::LaunchSecurity::UseConfig,
+        LaunchSecurity::UseConfig,
     )?;
     plan_session(input, &mut server, &cwd, &mut emit)
 }
@@ -120,21 +173,26 @@ fn plan_session(
         thread::sleep(Duration::from_millis(25));
     }
 }
-fn configure(command: &mut Command, input: &AgentWorkerInput) {
+fn implementation_command(input: &AgentWorkerInput) -> Result<Command, String> {
+    let security = LaunchSecurity::from_state(&input.settings);
+    security.validate()?;
+    let sandbox = security.sandbox_mode().unwrap_or("workspace-write");
+    let mut command = Command::new("codex");
     command.args([
         "exec",
         "--json",
         "--sandbox",
-        "workspace-write",
+        sandbox,
         "-c",
         "approval_policy=\"never\"",
-        "-c",
-        "sandbox_workspace_write.network_access=true",
     ]);
-    command.arg("-c").arg(format!(
-        "sandbox_workspace_write.writable_roots={}",
-        serde_json::to_string(&input.writable_roots).unwrap()
-    ));
+    if sandbox == "workspace-write" {
+        command.args(["-c", "sandbox_workspace_write.network_access=true"]);
+        command.arg("-c").arg(format!(
+            "sandbox_workspace_write.writable_roots={}",
+            serde_json::to_string(&input.writable_roots).unwrap()
+        ));
+    }
     command
         .arg("--output-schema")
         .arg(input.directory.join("result-schema.json"));
@@ -158,6 +216,7 @@ fn configure(command: &mut Command, input: &AgentWorkerInput) {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    Ok(command)
 }
 pub fn run() -> Result<(), String> {
     let input: AgentWorkerInput =
@@ -165,6 +224,7 @@ pub fn run() -> Result<(), String> {
     if input.session.selection.mode == "plan" {
         return run_plan(&input);
     }
+    let mut command = implementation_command(&input)?;
     std::fs::write(
         input.directory.join("result-schema.json"),
         schema().to_string(),
@@ -175,8 +235,6 @@ pub fn run() -> Result<(), String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => return Err(format!("Cannot clear previous agent result: {error}")),
     }
-    let mut command = Command::new("codex");
-    configure(&mut command, &input);
     let mut child = command
         .spawn()
         .map_err(|e| format!("Cannot start codex exec: {e}"))?;
@@ -227,6 +285,33 @@ pub fn run() -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
+    fn deletion_initializes_and_targets_only_the_recorded_thread() {
+        let (mut server, requests) = AppServer::capture_requests();
+        let replies = server.reply_channel();
+        let transport = std::thread::spawn(move || {
+            let request = || {
+                requests
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap()
+            };
+            let initialize = request();
+            assert_eq!(initialize["method"], "initialize");
+            replies
+                .send(json!({"id": initialize["id"], "result": {}}))
+                .unwrap();
+            assert_eq!(request()["method"], "initialized");
+            let deletion = request();
+            assert_eq!(deletion["method"], "thread/delete");
+            assert_eq!(deletion["params"], json!({"threadId": "thread-42"}));
+            replies
+                .send(json!({"id": deletion["id"], "result": {}}))
+                .unwrap();
+        });
+        delete_session_threads(&mut server, vec!["thread-42".into()]).unwrap();
+        transport.join().unwrap();
+    }
+
+    #[test]
     fn unattended_permissions_are_scoped_to_the_worker_invocation() {
         let input = AgentWorkerInput {
             settings: Value::Null,
@@ -239,32 +324,69 @@ mod tests {
                 prompt: "issue".into(),
             },
         };
-        let mut command = Command::new("codex");
-        configure(&mut command, &input);
-        let args: Vec<_> = command
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(args.contains(&"approval_policy=\"never\"".into()));
-        assert!(args.contains(&"workspace-write".into()));
-        assert!(args.contains(&"sandbox_workspace_write.network_access=true".into()));
-        assert!(args.iter().any(|a| a.contains("/tmp/repo/.git")));
-        assert!(!args.iter().any(|a| a.contains("danger")));
+        for (settings, sandbox) in [
+            (Value::Null, "workspace-write"),
+            (json!({"launch_security": ""}), "workspace-write"),
+            (
+                json!({"launch_security": "no-approvals"}),
+                "workspace-write",
+            ),
+            (
+                json!({"launch_security": "workspace-write"}),
+                "workspace-write",
+            ),
+            (
+                json!({"launch_security": "full-access"}),
+                "danger-full-access",
+            ),
+        ] {
+            let mut input = AgentWorkerInput {
+                settings,
+                ..input.clone()
+            };
+            for resume in [None, Some("session-42".into())] {
+                input.resume = resume;
+                let command = implementation_command(&input).unwrap();
+                let args: Vec<_> = command
+                    .get_args()
+                    .map(|arg| arg.to_str().unwrap())
+                    .collect();
+                assert_eq!(
+                    &args[..6],
+                    &[
+                        "exec",
+                        "--json",
+                        "--sandbox",
+                        sandbox,
+                        "-c",
+                        "approval_policy=\"never\""
+                    ]
+                );
+                let scoped = sandbox == "workspace-write";
+                assert_eq!(
+                    args.contains(&"sandbox_workspace_write.network_access=true"),
+                    scoped
+                );
+                assert_eq!(
+                    args.iter().any(|arg| arg.contains("/tmp/repo/.git")),
+                    scoped
+                );
+                if input.resume.is_some() {
+                    assert_eq!(&args[args.len() - 3..], &["resume", "session-42", "-"]);
+                }
+            }
+        }
+        let invalid = AgentWorkerInput {
+            settings: json!({"launch_security": "invalid"}),
+            ..input
+        };
+        assert!(implementation_command(&invalid).is_err());
         assert_eq!(schema()["additionalProperties"], false);
-        let mut input = input;
-        input.resume = Some("session-42".into());
-        let mut resumed = Command::new("codex");
-        configure(&mut resumed, &input);
-        let args: Vec<_> = resumed
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(&args[args.len() - 3..], &["resume", "session-42", "-"]);
     }
     #[test]
     fn planner_uses_native_plan_mode_and_read_only_policy() {
         let input = AgentWorkerInput {
-            settings: Value::Null,
+            settings: json!({"launch_security": "full-access"}),
             resume: None,
             directory: "/tmp/job".into(),
             skill: "/tmp/job/skills/solve-issue/SKILL.md".into(),

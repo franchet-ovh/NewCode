@@ -74,7 +74,9 @@ impl Task {
         self.addon == "agents"
             && matches!(
                 self.call.service,
-                Service::AgentFetch { .. } | Service::CancelAgentFetch
+                Service::AgentFetch { .. }
+                    | Service::CancelAgentFetch
+                    | Service::DeleteAgentIssue { .. }
             )
     }
 }
@@ -387,7 +389,11 @@ impl Addons {
             self.assistant_service(task, ctx);
             return;
         }
-        if matches!(task.call.service, Service::RemoveAgentJob { .. }) && task.addon != "agents" {
+        if matches!(
+            task.call.service,
+            Service::RemoveAgentJob { .. } | Service::DeleteAgentIssue { .. }
+        ) && task.addon != "agents"
+        {
             self.respond(
                 task,
                 ServiceReply::error("scope", "Job removal is restricted to Agents"),
@@ -398,6 +404,25 @@ impl Addons {
         let mut workspace = self.context.workspace.clone();
         let mut runtime = self.runtime.clone();
         let execution_service = task.call.service.clone();
+        let deletion_harnesses = if matches!(execution_service, Service::DeleteAgentIssue { .. }) {
+            self.entries
+                .iter()
+                .filter(|addon| {
+                    addon.manifest.background_agents
+                        && addon.manifest.agent_session_deletion
+                        && addon.manifest.category == "IA Harness"
+                        && !self.installation_pending(&addon.manifest.id)
+                })
+                .map(|addon| {
+                    (
+                        addon.manifest.id.clone(),
+                        (addon.directory.clone(), addon.manifest.clone()),
+                    )
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         let mut manifest = manifest;
         if let Service::AgentFetch {
             owner,
@@ -450,6 +475,20 @@ impl Addons {
                 && !task.background()
             {
                 ServiceReply::error("context", "Workspace changed")
+            } else if let Service::DeleteAgentIssue { id, group } = &execution_service {
+                crate::app_paths::agents()
+                    .map_err(|error| error.to_string())
+                    .and_then(|root| {
+                        agent_broker::delete_issue(
+                            &root,
+                            id,
+                            group,
+                            workspace.as_deref(),
+                            &deletion_harnesses,
+                        )
+                    })
+                    .map(|_| ServiceReply::success("Issue deleted"))
+                    .unwrap_or_else(|error| ServiceReply::error("agent", error))
             } else if let Service::RemoveAgentJob { id } = &execution_service {
                 crate::app_paths::agents()
                     .map_err(|e| e.to_string())

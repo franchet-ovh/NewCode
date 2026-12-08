@@ -567,7 +567,6 @@ dependencies = [
  "focus-addon-support",
  "libc",
  "serde_json",
- "sha2",
  "tempfile",
  "toml",
 ]

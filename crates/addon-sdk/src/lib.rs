@@ -27,6 +27,8 @@ pub struct Manifest {
     #[serde(default)]
     pub background_agents: bool,
     #[serde(default)]
+    pub agent_session_deletion: bool,
+    #[serde(default)]
     pub languages: Vec<language::Language>,
     pub id: String,
     pub name: String,
@@ -485,6 +487,11 @@ pub enum Service {
     /// Restricted to Agents: remove a published job and safely forget its worktree.
     RemoveAgentJob {
         id: String,
+    },
+    /// Restricted to Agents: delete all local jobs and sessions for an issue.
+    DeleteAgentIssue {
+        id: String,
+        group: String,
     },
     /// Cancel the Agents addon’s outstanding preparation fetch.
     CancelAgentFetch,
