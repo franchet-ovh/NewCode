@@ -56,36 +56,17 @@ impl App {
                 "Issue closed or ai:ready label was removed before plan publication".into(),
             );
         }
+        self.ensure_label(host, &repo, "ai:validated")?;
         let marker = format!("<!-- focus-agent-plan:{} -->", record.id);
-        let mut found = false;
-        for page in 1..=100 {
-            let comments = self.api.request(
-                host,
-                self.context.generation,
-                "GET",
-                &format!("{endpoint}/comments?per_page=100&page={page}"),
-                None,
-            )?;
-            let comments = comments.as_array().ok_or("Invalid comments response")?;
-            if comments
-                .iter()
-                .any(|c| c["body"].as_str().is_some_and(|b| b.contains(&marker)))
-            {
-                found = true;
-                break;
-            }
-            if comments.len() < 100 {
-                break;
-            }
-            if page == 100 {
-                return Err("Too many comments to reconcile plan publication".into());
-            }
-        }
-        if !found {
-            self.api.request(host, self.context.generation, "POST", &format!("{endpoint}/comments"), Some(json!({"body":format!(
-                "{marker}\n{}\n\nModel: `{}` · Thinking: `{}`\n\nAdd `ai:validated` after reviewing this plan to start implementation.",
-                result.body.trim(), selection.model, selection.reasoning.as_deref().unwrap_or("default"))})))?;
-        }
+        let body = format!(
+            "{marker}\n{}\n\nModel: `{}` · Thinking: `{}`\n\nAdd `ai:validated` after reviewing this plan to start implementation.",
+            result.body.trim(),
+            selection.model,
+            selection.reasoning.as_deref().unwrap_or("default")
+        );
+        self.post_agent_comment(host, &endpoint, &body, |existing| {
+            existing.contains(&marker)
+        })?;
         let labels = [
             format!("ai:model:{}", selection.model),
             format!(
@@ -94,34 +75,7 @@ impl App {
             ),
         ];
         for name in &labels {
-            let label_endpoint = format!("{}/labels/{}", repo.endpoint(), segment(name));
-            match self
-                .api
-                .request(host, self.context.generation, "GET", &label_endpoint, None)
-            {
-                Ok(_) => (),
-                Err(error) if error.contains("404") => {
-                    if let Err(error) = self.api.request(
-                        host,
-                        self.context.generation,
-                        "POST",
-                        &format!("{}/labels", repo.endpoint()),
-                        Some(json!({"name":name,"color":"c5def5"})),
-                    ) {
-                        if !error.contains("422") {
-                            return Err(error);
-                        }
-                        self.api.request(
-                            host,
-                            self.context.generation,
-                            "GET",
-                            &label_endpoint,
-                            None,
-                        )?;
-                    }
-                }
-                Err(error) => return Err(error),
-            }
+            self.ensure_label(host, &repo, name)?;
         }
         // Add desired labels before removing obsolete recommendations. Preserve all unrelated labels.
         self.api.request(
@@ -156,6 +110,141 @@ impl App {
             "Plan published; waiting for ai:validated",
             None,
         )
+    }
+
+    pub(crate) fn publish_clarification(
+        &mut self,
+        host: &mut impl Host,
+        record: &AgentRecord,
+    ) -> Result<(), String> {
+        let result = record
+            .result
+            .as_ref()
+            .filter(|result| result.status == "needs_input")
+            .ok_or("Missing clarification result")?;
+        let repo: Repo = serde_json::from_value(record.request.metadata["repo"].clone())
+            .map_err(|e| e.to_string())?;
+        let number = record.request.metadata["number"]
+            .as_u64()
+            .ok_or("Missing issue number")?;
+        let endpoint = format!("{}/issues/{number}", repo.endpoint());
+        let issue = self
+            .api
+            .request(host, self.context.generation, "GET", &endpoint, None)?;
+        if issue["state"] != "open" {
+            return Err("Issue closed before clarification could be posted".into());
+        }
+
+        let detail = result.body.trim();
+        // Codex plan mode can return a structured request for user input.
+        let questions = serde_json::from_str::<Vec<serde_json::Value>>(detail)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|question| question["question"].as_str())
+            .map(|question| format!("- {question}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let detail = if !questions.is_empty() {
+            &questions
+        } else if detail.is_empty() {
+            result.summary.trim()
+        } else {
+            detail
+        };
+        let body = format!(
+            "<!-- focus-agent-clarification:{} -->\nThe agent needs more information to continue.\n\n{detail}",
+            record.id
+        );
+        self.post_agent_comment(host, &endpoint, &body, |existing| {
+            existing.trim() == body.trim()
+        })?;
+        eprintln!(
+            "INFO Agents clarification is available on {}#{number}",
+            repo.slug()
+        );
+        self.agent_update(
+            host,
+            record,
+            "blocked",
+            "Clarification posted on the issue; retry with the answer",
+            record.pr_url.clone(),
+        )
+    }
+
+    fn post_agent_comment(
+        &mut self,
+        host: &mut impl Host,
+        endpoint: &str,
+        body: &str,
+        matches: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        for page in 1..=100 {
+            let comments = self.api.request(
+                host,
+                self.context.generation,
+                "GET",
+                &format!("{endpoint}/comments?per_page=100&page={page}"),
+                None,
+            )?;
+            let comments = comments.as_array().ok_or("Invalid comments response")?;
+            if comments
+                .iter()
+                .any(|c| c["body"].as_str().is_some_and(&matches))
+            {
+                return Ok(());
+            }
+            if comments.len() < 100 {
+                break;
+            }
+            if page == 100 {
+                return Err("Too many comments to reconcile agent comment".into());
+            }
+        }
+        self.api.request(
+            host,
+            self.context.generation,
+            "POST",
+            &format!("{endpoint}/comments"),
+            Some(json!({"body":body})),
+        )?;
+        Ok(())
+    }
+
+    fn ensure_label(
+        &mut self,
+        host: &mut impl Host,
+        repo: &Repo,
+        name: &str,
+    ) -> Result<(), String> {
+        let label_endpoint = format!("{}/labels/{}", repo.endpoint(), segment(name));
+        match self
+            .api
+            .request(host, self.context.generation, "GET", &label_endpoint, None)
+        {
+            Ok(_) => (),
+            Err(error) if error.contains("404") => {
+                if let Err(error) = self.api.request(
+                    host,
+                    self.context.generation,
+                    "POST",
+                    &format!("{}/labels", repo.endpoint()),
+                    Some(json!({"name":name,"color":"c5def5"})),
+                ) {
+                    if !error.contains("422") {
+                        return Err(error);
+                    }
+                    self.api.request(
+                        host,
+                        self.context.generation,
+                        "GET",
+                        &label_endpoint,
+                        None,
+                    )?;
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
 
     fn repair_details(

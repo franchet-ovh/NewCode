@@ -33,7 +33,22 @@ fn request(
 fn check_input(event: &Value) -> Result<(), String> {
     match event["type"].as_str().unwrap_or_default() {
         "permission.asked" | "permission.v2.asked" => Err("OpenCode requires permission; unattended work stopped without changing global permissions".into()),
-        "question.asked" | "question.v2.asked" => Err("needs_input: OpenCode requires user input; inspect the retained session and retry with instructions".into()),
+        "question.asked" | "question.v2.asked" => {
+            let questions = event["properties"]["questions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|question| question["question"].as_str())
+                .map(|question| format!("- {question}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let detail = if questions.is_empty() {
+                "OpenCode requires user input; inspect the retained session and retry with instructions"
+            } else {
+                &questions
+            };
+            Err(format!("needs_input: {detail}"))
+        }
         "session.error" => Err("OpenCode session failed; inspect the retained session".into()),
         _ => Ok(()),
     }
@@ -258,7 +273,14 @@ mod tests {
                 .is_err()
         );
         assert!(check_input(&json!({"type":"permission.asked"})).is_err());
-        assert!(check_input(&json!({"type":"question.asked"})).is_err());
+        for kind in ["question.asked", "question.v2.asked"] {
+            let event =
+                json!({"type":kind,"properties":{"questions":[{"question":"Which platform?"}]}});
+            assert_eq!(
+                check_input(&event).unwrap_err(),
+                "needs_input: - Which platform?"
+            );
+        }
         assert!(result(&json!([{"info":{"role":"assistant","structured":{"status":"ready","summary":"Done","tests":[],"title":"Fix","body":"Done"}}}])).unwrap().is_some());
     }
 }

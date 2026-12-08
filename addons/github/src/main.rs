@@ -227,8 +227,18 @@ impl App {
             .position(|r| r.remote == preferred)
             .unwrap_or(0);
         if self.repos.is_empty() {
+            eprintln!("INFO Agents queue unavailable: workspace has no GitHub.com remote");
             return Ok(());
         }
+        eprintln!(
+            "INFO Agents queue for {} is {}",
+            self.repo()?.slug(),
+            if self.automation_enabled() {
+                "enabled"
+            } else {
+                "paused"
+            }
+        );
         self.load_repository(host)
     }
     fn load_repository(&mut self, host: &mut impl Host) -> Result<(), String> {
@@ -457,6 +467,9 @@ fn run() -> Result<(), String> {
                     .unwrap_or(false);
                 if !app.repos.is_empty() && !app.cooldown.is_some_and(|t| t > Instant::now()) {
                     let result = app.automation_tick(&mut connection);
+                    if let Err(error) = &result {
+                        eprintln!("WARN Agents queue check failed: {error}");
+                    }
                     app.report(result);
                     let result = app.check_cleanup(&mut connection);
                     app.report(result);

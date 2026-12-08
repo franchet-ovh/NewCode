@@ -23,6 +23,10 @@ impl App {
     fn environment(&mut self, environment: AgentEnvironment) -> Result<(), String> {
         if self.jobs.root.as_ref() != Some(&environment.root) {
             self.jobs.load_from(environment.root.clone())?;
+            eprintln!("INFO Loaded {} agent jobs", self.jobs.records.len());
+        }
+        if self.jobs.environment.selected != environment.selected {
+            eprintln!("INFO Configured harness: {}", environment.selected);
         }
         self.jobs.environment = environment;
         Ok(())

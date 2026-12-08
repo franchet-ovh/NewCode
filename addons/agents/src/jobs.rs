@@ -271,6 +271,16 @@ impl Manager {
             tree_fingerprint: None,
         };
         save(&root, &record)?;
+        eprintln!(
+            "INFO Job {} preparing {} with {}",
+            record.request.key,
+            if planning {
+                "planning"
+            } else {
+                "implementation"
+            },
+            record.request.assistant
+        );
         self.records.insert(id.clone(), record.clone());
         let mut job = record.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -310,6 +320,17 @@ impl Manager {
                 }
                 .into();
                 job.message = services::scrub(&error, None);
+            }
+            if matches!(job.status.as_str(), "blocked" | "cancelled") {
+                eprintln!(
+                    "WARN Job {} {}: {}",
+                    job.request.key, job.status, job.message
+                );
+            } else {
+                eprintln!(
+                    "INFO Job {} finished with status {}",
+                    job.request.key, job.status
+                );
             }
             update(&job);
         });
@@ -390,6 +411,7 @@ impl Manager {
         record.message = message;
         record.pr_url = pr_url;
         save(&root, record)?;
+        eprintln!("INFO Job {} status: {}", record.request.key, record.status);
         if !matches!(record.status.as_str(), "publishing" | "merging") {
             self.publishing.remove(id);
         }
@@ -621,6 +643,7 @@ fn run(
         }
     });
     record.status = "running".into();
+    eprintln!("INFO Job {} worker started", record.request.key);
     record.message = if planning {
         "Planning issue in read-only mode"
     } else {

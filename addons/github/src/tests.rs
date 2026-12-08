@@ -812,6 +812,82 @@ fn validation_requires_a_published_plan_and_supported_unambiguous_labels() {
     }
 }
 #[test]
+fn clarification_is_published_for_both_phases_and_reconciled_after_restart() {
+    for planning in [true, false] {
+        let mut app = app();
+        app.stored.automation.insert(repo().slug(), false);
+        let mut record = if planning {
+            planned_record("needs_input")
+        } else {
+            agent_record("needs_input")
+        };
+        let result = record.result.as_mut().unwrap();
+        result.status = "needs_input".into();
+        result.summary = "Which platform should we support?".into();
+        result.body = if planning {
+            json!([{"question":result.summary}]).to_string()
+        } else {
+            String::new()
+        };
+
+        let mut host = Fake::from(vec![
+            ok(json!([record])),
+            text("claimed"),
+            ok(queued_issue()),
+            ok(json!([])),
+            ok(json!({})),
+            text("blocked"),
+        ]);
+        app.automation_tick(&mut host).unwrap();
+        let comments: Vec<_> = host
+            .requests
+            .iter()
+            .filter_map(|request| match request {
+                Service::Run {
+                    args,
+                    input: Some(input),
+                    ..
+                } if args.iter().any(|arg| arg.ends_with("/comments")) => {
+                    Some(serde_json::from_str::<Value>(input).unwrap())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(comments.len(), 1);
+        let body = comments[0]["body"].as_str().unwrap();
+        assert!(body.contains("Which platform should we support?"));
+        assert!(!body.contains("\"question\""));
+        assert!(
+            matches!(host.requests.last(), Some(Service::AgentUpdate { status, message, .. })
+            if status == "blocked" && message.contains("Clarification posted"))
+        );
+        assert!(
+            !host
+                .requests
+                .iter()
+                .any(|request| matches!(request, Service::Git { .. } | Service::AgentGit { .. }))
+        );
+
+        record.status = "publishing".into();
+        app.automation_checked = None;
+        let mut host = Fake::from(vec![
+            ok(json!([record])),
+            text("claimed"),
+            ok(queued_issue()),
+            ok(json!([comments[0]])),
+            text("blocked"),
+        ]);
+        app.automation_tick(&mut host).unwrap();
+        assert!(
+            !host
+                .requests
+                .iter()
+                .any(|request| matches!(request, Service::Run { input: Some(_), .. }))
+        );
+    }
+}
+
+#[test]
 fn plan_publication_is_reconciled_and_preserves_unrelated_labels() {
     let mut app = app();
     assistant_ready(&mut app, "codex");
@@ -824,6 +900,7 @@ fn plan_publication_is_reconciled_and_preserves_unrelated_labels() {
     let mut host = Fake::from(vec![
         text("claimed"),
         ok(issue),
+        ok(json!({})),
         ok(json!([{"body":"<!-- focus-agent-plan:plan-42 -->\nExisting plan"}])),
         ok(json!({})),
         ok(json!({})),
@@ -854,6 +931,9 @@ fn plan_is_posted_once_and_missing_recommendation_labels_are_created() {
     let mut host = Fake::from(vec![
         text("claimed"),
         ok(queued_issue()),
+        ServiceReply::error("command", "HTTP 404"),
+        ServiceReply::error("command", "HTTP 422"),
+        ok(json!({})),
         ok(json!([])),
         ok(json!({})),
         ServiceReply::error("command", "HTTP 404"),
@@ -866,7 +946,14 @@ fn plan_is_posted_once_and_missing_recommendation_labels_are_created() {
     app.publish_plan(&mut host, &planned_record("completed"))
         .unwrap();
     assert!(host.requests.iter().any(|r| matches!(r, Service::Run {input:Some(body),..} if body.contains("focus-agent-plan:plan-42") && body.contains("ai:validated"))));
-    assert_eq!(host.requests.iter().filter(|r| matches!(r, Service::Run {input:Some(body),..} if body.contains("\"color\":\"c5def5\""))).count(), 2);
+    assert_eq!(host.requests.iter().filter(|r| matches!(r, Service::Run {input:Some(body),..} if body.contains("\"color\":\"c5def5\""))).count(), 3);
+    assert!(
+        !host
+            .requests
+            .iter()
+            .any(|r| matches!(r, Service::Run {input:Some(body),..}
+        if body.starts_with("{\"labels\":") && body.contains("ai:validated")))
+    );
 }
 #[test]
 fn unsupported_plan_recommendation_cannot_publish() {
