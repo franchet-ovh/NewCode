@@ -1,0 +1,41 @@
+# Focus Editor Agents Addon Workflow
+
+The GitHub addon scans the selected repository for work. Agents tracks and runs the jobs, and the configured Codex or OpenCode harness does the planning and coding. The usual path is **label the issue → review the plan → approve implementation → review the pull request**. Each step leaves a different signal in GitHub or the Agents panel.
+
+## Set up the queue
+
+1. In **Addon Management**, open the installation details for **Agents** and select an **IA Harness**. The choice is saved per workspace. Enable and authenticate that harness, and make sure it can load its model catalog.
+
+2. Open the **GitHub** addon and select the repository with the issue. The GitHub connection needs permission to read the issue and write comments, labels, and pull requests. If the panel says **Enable issue queue**, click it. **Pause issue queue** is the control shown when the queue is enabled.
+
+3. Keep the editor running. The GitHub addon checks roughly once a minute, including when its panel is hidden. Planning, implementation, and automatic repair share one background worker slot across editor instances.
+
+## From issue to pull request
+
+| What you do | What you should see |
+| --- | --- |
+| Add `ai:ready` to an open issue in the selected repository. Create that label in GitHub if the repository doesn't have it yet. | A planning job appears in **Agents**. It reads the existing checkout in Plan mode. Its job card shows **Planning · no worktree**. |
+| Wait for the plan, then review it. | The GitHub addon posts a plan comment, creates any missing model, thinking, or approval labels, and applies `ai:model:<model ID>` and `ai:level:<effort ID>`. The planning job shows `planned`. |
+| Add `ai:validated` once you approve the plan. Keep exactly one supported model label and one supported thinking label. `ai:level:default` selects the backend default. | A separate implementation job creates an isolated host worktree on branch `ai/issue-<number>` and runs the implementation and checks. |
+| Review the pull request. | When implementation returns a ready result, the GitHub addon verifies eligibility, commits and pushes the work, and opens a non-draft PR with validation details and `Closes #<number>`. Keep the issue open and retain `ai:validated` through publication. |
+
+Validated issues take priority, with the oldest eligible issue first within each stage. The queue checks retained job records and existing PRs for the issue branch to avoid duplicates. Adding `ai:validated` before the planning job reaches `planned` leaves the issue waiting. For manual dispatch, open the GitHub issue details and choose **Run unattended in an isolated worktree (Agents)** with an implementation mode.
+
+## Clarifications and merge
+
+- **Clarification.** When a worker asks for more information, the GitHub addon posts the question on the open issue and the job shows `blocked` with a clarification message. Enter the answer under **Additional instructions for retry (optional)** and click **Retry / resume**. A GitHub reply alone leaves the job waiting for that retry. The retry uses the original harness.
+
+- **Merge.** Review and merge the PR yourself, or add `ai:automerge` to opt into automatic squash merge once GitHub checks and protections permit it. Automatic repair can reuse the retained worktree and update the same PR. After three unsuccessful automatic repair attempts, recover the job explicitly.
+
+## Find where an issue stopped
+
+| Symptom | Where to look |
+| --- | --- |
+| No job appears after a queue check | Confirm the selected repository, queue status, harness and label. An active job, a retained job for the same issue, or an existing PR for `ai/issue-<number>` can prevent a new dispatch. |
+| GitHub has a plan comment but coding hasn’t started | Check that the plan job says `planned` and that the issue has `ai:validated` plus exactly one supported model and thinking label. A comment can appear before the label or job-state update succeeds. |
+| The job is blocked or interrupted | Read the job message and **Result and validation**. Use **Retry / resume** after resolving the blocker. A ready result can retry publication. If the worktree changed after validation, use **Re-run coding and checks**. |
+| The PR exists but its job disappeared from the panel | Turn on **Show finished jobs**. It reveals retained jobs in `published` and `merged` states. |
+
+Open **Logs → Addons** and look for entries from both **GitHub** and **Agents**. On a default Linux installation, the host log is `~/.local/share/focus-editor/logs/launch.log`. Search for `Agents scanning the issue queue`, `Agents requested planning`, `worker started`, or `Agents queue check failed`. A queue scan with no eligible issues means the GitHub addon reached the scan. A worker-start entry means Agents launched the job.
+
+These clarification comments and queue diagnostics come from the current source checkout. If your installed build predates those changes, it can lack these signals. If **Configure harness…** in the Agents panel does nothing, use the working entry point in **Addon Management → Agents**. [Harness configuration issue #145](https://github.com/franchet-ovh/NewCode/issues/145)
