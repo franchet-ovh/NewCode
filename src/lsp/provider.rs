@@ -1,4 +1,4 @@
-use super::{Output, SymbolStatus, protocol};
+use super::{Output, ServerState, SymbolStatus, protocol};
 use focus_addon_sdk::{
     Context, Message,
     language::{Packet, Start},
@@ -35,6 +35,49 @@ pub(crate) struct Edit {
     pub after: String,
     pub cursor: usize,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NavigationAction {
+    Definition,
+    References,
+    TypeDefinition,
+}
+impl NavigationAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Definition => "Go to Definition",
+            Self::References => "Find References",
+            Self::TypeDefinition => "Go to Type Definition",
+        }
+    }
+
+    fn capability(self) -> &'static str {
+        match self {
+            Self::Definition => "definitionProvider",
+            Self::References => "referencesProvider",
+            Self::TypeDefinition => "typeDefinitionProvider",
+        }
+    }
+
+    fn method(self) -> &'static str {
+        match self {
+            Self::Definition => "textDocument/definition",
+            Self::References => "textDocument/references",
+            Self::TypeDefinition => "textDocument/typeDefinition",
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Location {
+    pub path: PathBuf,
+    pub position: protocol::Position,
+}
+
+pub(crate) struct NavigationResult {
+    pub action: NavigationAction,
+    pub locations: Result<Vec<Location>, String>,
+}
+
 struct Document {
     path: PathBuf,
     text: Arc<str>,
@@ -50,6 +93,7 @@ enum Kind {
     Symbols,
     Completion(usize),
     Format,
+    Navigation(NavigationAction),
 }
 struct Pending {
     uri: String,
@@ -71,16 +115,16 @@ pub(crate) struct Provider {
     pub selected: usize,
     pub reveal_completion: bool,
     pub changes: VecDeque<Edit>,
+    pub navigation: Option<NavigationResult>,
     pub outgoing: Vec<Message>,
     documents: BTreeMap<String, Document>,
     active: String,
     cursor: usize,
     next_id: u64,
+    document_version: u64,
     pending: BTreeMap<u64, Pending>,
     settings: Value,
     capabilities: Value,
-    ready: bool,
-    failed: bool,
     started: Instant,
     activity: Instant,
     completion_due: Option<Instant>,
@@ -97,6 +141,7 @@ impl Provider {
             context: start.context.clone(),
             output: Output {
                 status: "Preparing language server…".into(),
+                server: ServerState::Starting,
                 ..Default::default()
             },
             diagnostics: BTreeMap::new(),
@@ -104,36 +149,40 @@ impl Provider {
             selected: 0,
             reveal_completion: true,
             changes: VecDeque::new(),
+            navigation: None,
             outgoing: vec![Message::notification("lsp.start", start)],
             documents: BTreeMap::new(),
             active: String::new(),
             cursor: 0,
             next_id: 1,
+            document_version: 0,
             pending: BTreeMap::new(),
             settings: Value::Null,
             capabilities: Value::Null,
-            ready: false,
-            failed: false,
             started: Instant::now(),
             activity: Instant::now(),
             completion_due: None,
         }
     }
+    fn is_ready(&self) -> bool {
+        self.output.server == ServerState::Ready
+    }
     pub fn idle(&self) -> bool {
-        self.activity.elapsed() >= Duration::from_secs(120)
+        self.is_ready() && self.activity.elapsed() >= Duration::from_secs(120)
     }
     pub fn next_wake(&self) -> Duration {
-        let mut delay = Duration::from_secs(120).saturating_sub(self.activity.elapsed());
-        if self.failed || self.stopped {
-            return delay;
+        if self.stopped || self.output.server == ServerState::Failed {
+            return Duration::from_secs(120);
         }
-        if !self.ready {
-            delay = delay.min(Duration::from_secs(330).saturating_sub(self.started.elapsed()));
-        }
+        let mut delay = if self.is_ready() {
+            Duration::from_secs(120).saturating_sub(self.activity.elapsed())
+        } else {
+            Duration::from_secs(330).saturating_sub(self.started.elapsed())
+        };
         for pending in self.pending.values() {
             delay = delay.min(Duration::from_secs(15).saturating_sub(pending.started.elapsed()));
         }
-        if self.ready {
+        if self.is_ready() {
             for doc in self
                 .documents
                 .values()
@@ -163,9 +212,10 @@ impl Provider {
             }
         }
     }
-    pub fn active_diagnostics(&self) -> &[Diagnostic] {
+    pub fn active_diagnostics(&self, text: &str) -> &[Diagnostic] {
         self.documents
             .get(&self.active)
+            .filter(|doc| &*doc.text == text)
             .and_then(|doc| self.diagnostics.get(&doc.path))
             .map_or(&[], Vec::as_slice)
     }
@@ -251,6 +301,7 @@ impl Provider {
             self.activity = Instant::now();
         }
         let active_changed = self.active != active;
+        let mut invalidate_navigation = active_changed;
         self.active = active;
         self.cursor = cursor;
         let mut active_edited = false;
@@ -265,8 +316,10 @@ impl Provider {
             wanted.push(uri.clone());
             if let Some(doc) = self.documents.get_mut(&uri) {
                 if &*doc.text != text {
+                    invalidate_navigation = true;
                     doc.text = Arc::from(text);
-                    doc.version += 1;
+                    self.document_version += 1;
+                    doc.version = self.document_version;
                     doc.changed = Instant::now();
                     self.diagnostics.remove(&path);
                     self.activity = Instant::now();
@@ -286,6 +339,8 @@ impl Provider {
                 }
                 doc.dirty = dirty;
             } else {
+                invalidate_navigation = true;
+                self.document_version += 1;
                 if let Some(diagnostics) = self.diagnostics.get_mut(&path) {
                     let positions = protocol::Positions::new(text);
                     for diagnostic in diagnostics {
@@ -300,7 +355,7 @@ impl Provider {
                         path,
                         text: Arc::from(text),
                         sent_text: Arc::from(""),
-                        version: 1,
+                        version: self.document_version,
                         sent: 0,
                         dirty,
                         save: false,
@@ -331,6 +386,9 @@ impl Provider {
             .filter(|u| !wanted.contains(u))
             .cloned()
             .collect();
+        if invalidate_navigation || !closed.is_empty() {
+            self.cancel_navigation();
+        }
         for uri in closed {
             let ids: Vec<_> = self
                 .pending
@@ -344,11 +402,15 @@ impl Provider {
             }
             if let Some(doc) = self.documents.remove(&uri) {
                 self.diagnostics.remove(&doc.path);
-                if self.ready && doc.sent > 0 {
+                if self.is_ready() && doc.sent > 0 {
                     self.notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}));
                 }
             }
         }
+        self.output.version = self
+            .documents
+            .get(&self.active)
+            .map_or(0, |doc| doc.version);
         active_changed
     }
     fn pending_symbol_request(&self) -> Option<u64> {
@@ -358,7 +420,7 @@ impl Provider {
     }
     fn reset_symbols(&mut self) {
         self.output.symbols = Default::default();
-        self.output.symbol_status = if !self.ready {
+        self.output.symbol_status = if !self.is_ready() {
             SymbolStatus::Unavailable
         } else if enabled(&self.capabilities["documentSymbolProvider"]) {
             SymbolStatus::Loading
@@ -367,12 +429,12 @@ impl Provider {
         };
     }
     fn synchronize(&mut self, uri: &str) {
+        if !self.is_ready() {
+            return;
+        }
         let Some(doc) = self.documents.get_mut(uri) else {
             return;
         };
-        if !self.ready {
-            return;
-        }
         let previous = doc.sent;
         let version = doc.version;
         let text = doc.text.clone();
@@ -404,10 +466,10 @@ impl Provider {
         }
     }
     pub fn tick(&mut self) {
-        if self.failed || self.stopped {
+        if self.stopped || self.output.server == ServerState::Failed {
             return;
         }
-        if !self.ready && self.started.elapsed() > Duration::from_secs(330) {
+        if !self.is_ready() && self.started.elapsed() > Duration::from_secs(330) {
             self.fail("Language server startup timed out; Retry");
             return;
         }
@@ -424,12 +486,17 @@ impl Provider {
                     return;
                 }
                 Some(Kind::Symbols) => self.output.symbol_status = SymbolStatus::Failed,
-                _ => {}
+                Some(Kind::Navigation(action)) => {
+                    self.navigation = Some(NavigationResult {
+                        action,
+                        locations: Err("Language server request timed out".into()),
+                    });
+                }
+                _ => self.output.status = "Language request timed out; Retry".into(),
             }
-            self.output.status = "Language request timed out; Retry".into();
             self.notify("$/cancelRequest", json!({"id":id}));
         }
-        if !self.ready {
+        if !self.is_ready() {
             return;
         }
         let due: Vec<_> = self
@@ -484,7 +551,7 @@ impl Provider {
     }
     pub fn complete(&mut self) {
         self.completion_due = None;
-        if !self.ready || !enabled(&self.capabilities["completionProvider"]) {
+        if !self.is_ready() || !enabled(&self.capabilities["completionProvider"]) {
             return;
         }
         self.activate();
@@ -502,7 +569,10 @@ impl Provider {
         }
     }
     pub fn format(&mut self, tab_size: usize, insert_spaces: bool) {
-        if !self.ready || !enabled(&self.capabilities["documentFormattingProvider"]) {
+        if !self.is_ready() {
+            return;
+        }
+        if !enabled(&self.capabilities["documentFormattingProvider"]) {
             self.output.status = "This language server does not provide formatting".into();
             return;
         }
@@ -515,6 +585,86 @@ impl Provider {
             Kind::Format,
             uri,
         );
+    }
+    pub fn navigation_unavailable(&self, action: NavigationAction) -> Option<&str> {
+        if !self.is_ready() {
+            Some(&self.output.status)
+        } else if !enabled(&self.capabilities[action.capability()]) {
+            Some("The language server does not advertise this capability")
+        } else if !self.documents.contains_key(&self.active) {
+            Some("The active file is not tracked by the language server")
+        } else {
+            None
+        }
+    }
+    pub fn navigate(&mut self, action: NavigationAction) -> Result<(), String> {
+        if let Some(reason) = self.navigation_unavailable(action) {
+            return Err(reason.into());
+        }
+        self.activate();
+        self.cancel_navigation();
+        if self.pending.len() >= 64 {
+            return Err("Too many pending language requests".into());
+        }
+        // Cross-file analysis must see pending edits in other open buffers too.
+        let unsent: Vec<_> = self
+            .documents
+            .iter()
+            .filter(|(_, doc)| doc.sent != doc.version)
+            .map(|(uri, _)| uri.clone())
+            .collect();
+        for uri in unsent {
+            self.synchronize(&uri);
+        }
+        let uri = self.active.clone();
+        let position = protocol::position(&self.documents[&uri].text, self.cursor);
+        let mut params = json!({"textDocument":{"uri":uri},"position":position});
+        if action == NavigationAction::References {
+            params["context"] = json!({"includeDeclaration":false});
+        }
+        self.request(action.method(), params, Kind::Navigation(action), uri);
+        Ok(())
+    }
+    fn cancel_navigation(&mut self) {
+        self.navigation = None;
+        if let Some((&id, _)) = self
+            .pending
+            .iter()
+            .find(|(_, p)| matches!(p.kind, Kind::Navigation(_)))
+        {
+            self.pending.remove(&id);
+            self.notify("$/cancelRequest", json!({"id":id}));
+        }
+    }
+    fn navigation_locations(&self, value: &Value) -> Result<Vec<Location>, String> {
+        if value.is_null() {
+            return Ok(Vec::new());
+        }
+        let items = value
+            .as_array()
+            .map_or_else(|| std::slice::from_ref(value), Vec::as_slice);
+        let mut locations: Vec<_> = items
+            .iter()
+            .take(MAX_RESULTS)
+            .filter_map(|item| {
+                let (uri, start) = if let Some(uri) = item["targetUri"].as_str() {
+                    (uri, &item["targetSelectionRange"]["start"])
+                } else {
+                    (item["uri"].as_str()?, &item["range"]["start"])
+                };
+                Some(Location {
+                    path: self.path(uri)?,
+                    position: serde_json::from_value(start.clone()).ok()?,
+                })
+            })
+            .collect();
+        locations.sort_unstable();
+        locations.dedup();
+        if !items.is_empty() && locations.is_empty() {
+            Err("The server returned no locations accessible in this workspace".into())
+        } else {
+            Ok(locations)
+        }
     }
     pub fn accept_completion(&mut self, index: usize) {
         let Some(completion) = self.completions.get(index) else {
@@ -534,16 +684,16 @@ impl Provider {
         self.dismiss_completion();
     }
     pub fn fail(&mut self, error: &str) {
-        if !self.failed {
+        if self.output.server != ServerState::Failed {
             self.outgoing.push(self.stop_message());
         }
-        self.failed = true;
-        self.ready = false;
         self.output = Output {
             status: error.into(),
+            server: ServerState::Failed,
             ..Default::default()
         };
         self.diagnostics.clear();
+        self.navigation = None;
         self.dismiss_completion();
         self.pending.clear();
     }
@@ -552,7 +702,7 @@ impl Provider {
         if p["generation"] != self.generation || p["session"] != self.session {
             return;
         }
-        if self.failed || self.stopped {
+        if self.stopped || self.output.server == ServerState::Failed {
             return;
         }
         match message.method.as_deref() {
@@ -561,11 +711,12 @@ impl Provider {
                 let status = p["status"].as_str().unwrap_or_default();
                 if p["failed"] == true {
                     self.fail(status);
-                } else if !self.ready {
+                } else if !self.is_ready() {
                     self.output.status = status.into();
                 }
             }
             Some("lsp.started") => {
+                self.output.status = "Initializing language server…".into();
                 self.settings = p["settings"].clone();
                 let root = self
                     .context
@@ -576,7 +727,7 @@ impl Provider {
                 let root_uri = root
                     .and_then(|p| reqwest::Url::from_directory_path(p).ok())
                     .map(String::from);
-                let params = json!({"processId":null,"rootUri":root_uri,"workspaceFolders":root_uri.as_ref().map(|uri|vec![json!({"uri":uri,"name":"workspace"})]),"capabilities":{"general":{"positionEncodings":["utf-16"]},"workspace":{"configuration":true},"textDocument":{"synchronization":{"didSave":true},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"publishDiagnostics":{"versionSupport":true},"completion":{"completionItem":{"snippetSupport":false,"insertReplaceSupport":true}}}},"initializationOptions":p.get("initialization_options").unwrap_or(&self.settings)});
+                let params = json!({"processId":null,"rootUri":root_uri,"workspaceFolders":root_uri.as_ref().map(|uri|vec![json!({"uri":uri,"name":"workspace"})]),"capabilities":{"general":{"positionEncodings":["utf-16"]},"workspace":{"configuration":true},"textDocument":{"synchronization":{"didSave":true},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"publishDiagnostics":{"versionSupport":true},"completion":{"completionItem":{"snippetSupport":false,"insertReplaceSupport":true}},"definition":{"linkSupport":true},"typeDefinition":{"linkSupport":true}}},"initializationOptions":p.get("initialization_options").unwrap_or(&self.settings)});
                 self.request("initialize", params, Kind::Initialize, String::new());
             }
             Some("lsp.message") => self.receive(p["message"].clone()),
@@ -635,12 +786,20 @@ impl Provider {
             return;
         }
         if let Some(error) = message.get("error") {
-            self.output.status = error["message"]
+            let error = error["message"]
                 .as_str()
-                .unwrap_or("Language request failed")
-                .into();
-            if matches!(pending.kind, Kind::Initialize) {
-                self.fail("Language server initialization failed; Retry");
+                .unwrap_or("Language request failed");
+            match pending.kind {
+                Kind::Initialize => {
+                    self.fail(&format!("Language server initialization failed: {error}"))
+                }
+                Kind::Navigation(action) => {
+                    self.navigation = Some(NavigationResult {
+                        action,
+                        locations: Err(error.into()),
+                    })
+                }
+                _ => self.output.status = error.into(),
             }
             if matches!(pending.kind, Kind::Symbols) {
                 self.output.symbol_status = SymbolStatus::Failed;
@@ -665,9 +824,10 @@ impl Provider {
                 self.fail("Language server does not support document synchronization");
                 return;
             }
-            self.ready = true;
+            self.output.server = ServerState::Ready;
             self.reset_symbols();
             self.output.status.clear();
+            self.activate();
             self.notify("initialized", json!({}));
             let settings = self.settings.clone();
             self.notify(
@@ -707,24 +867,34 @@ impl Provider {
                 }),
                 Err(error) => self.output.status = error,
             },
+            Kind::Navigation(action) if pending.uri == self.active => {
+                self.navigation = Some(NavigationResult {
+                    action,
+                    locations: self.navigation_locations(result),
+                });
+            }
             _ => {}
         }
     }
     fn diagnose(&mut self, p: &Value) {
+        if !self.is_ready() {
+            return;
+        }
         let Some(uri) = p["uri"].as_str() else {
             return;
         };
         let Some(path) = self.path(uri) else {
             return;
         };
-        let doc = self.documents.get(uri);
-        if let Some(doc) = doc {
-            if doc.sent != doc.version
-                || p["version"].as_u64().is_some_and(|v| v != doc.version)
-                || doc.dirty && p["version"].is_null()
-            {
-                return;
-            }
+        let doc = self.uri(&path).and_then(|uri| self.documents.get(&uri));
+        // Some servers (including pylsp) omit versions even for unsaved buffers.
+        // Reject publications when we know the server analyzed an older snapshot.
+        if doc.is_some_and(|doc| doc.sent != doc.version)
+            || p["version"]
+                .as_u64()
+                .is_some_and(|version| doc.is_some_and(|doc| version != doc.version))
+        {
+            return;
         }
         let other_count: usize = self
             .diagnostics
@@ -742,7 +912,8 @@ impl Provider {
                 let range: protocol::Range = serde_json::from_value(v["range"].clone()).ok()?;
                 let offsets = positions
                     .as_ref()
-                    .and_then(|p| Some((p.offset(range.start)?, p.offset(range.end)?)));
+                    .and_then(|p| Some((p.offset(range.start)?, p.offset(range.end)?)))
+                    .filter(|(start, end)| start <= end);
                 Some(Diagnostic {
                     path: path.clone(),
                     range,
@@ -881,11 +1052,8 @@ mod tests {
         );
         assert_eq!(result[0].cursor, 20);
     }
-    fn provider() -> Provider {
-        provider_with_symbol_capability(json!(true))
-    }
-    fn provider_with_symbol_capability(capability: Value) -> Provider {
-        let mut p = Provider::new(
+    fn new_provider(runtime: Option<focus_addon_sdk::Runtime>) -> Provider {
+        Provider::new(
             "fixture".into(),
             4,
             Start {
@@ -895,12 +1063,19 @@ mod tests {
                 context: Context {
                     generation: 7,
                     workspace: Some("/workspace".into()),
+                    runtime,
                     ..Default::default()
                 },
                 command: None,
                 args: vec![],
             },
-        );
+        )
+    }
+    fn provider() -> Provider {
+        provider_with_symbol_capability(json!(true))
+    }
+    fn provider_with_symbol_capability(capability: Value) -> Provider {
+        let mut p = new_provider(None);
         p.update(
             Path::new("/workspace/a.py"),
             2,
@@ -933,6 +1108,138 @@ mod tests {
             .unwrap()["id"]
             .clone();
         p.receive(json!({"jsonrpc":"2.0","id":id,"result":result}));
+    }
+    #[test]
+    fn navigation_flushes_unsaved_buffers_and_maps_container_locations() {
+        let mut p = new_provider(Some(focus_addon_sdk::Runtime {
+            host_workspace: "/workspace".into(),
+            container_id: "fixture".into(),
+            workspace_folder: "/container/project".into(),
+            remote_user: None,
+        }));
+        p.event(Message::notification(
+            "lsp.started",
+            json!({"generation":7,"session":9,"settings":{}}),
+        ));
+        let initialize = wire(&mut p).pop().unwrap();
+        assert_eq!(
+            initialize["params"]["workspaceFolders"][0]["uri"],
+            "file:///container/project/"
+        );
+        p.receive(json!({"id":initialize["id"],"result":{"capabilities":{
+            "textDocumentSync":1, "definitionProvider":true,
+            "referencesProvider":{}, "typeDefinitionProvider":{}
+        }}}));
+        let source = Path::new("/workspace/a.py");
+        let documents = |source_text, target_text| {
+            vec![
+                (source.to_path_buf(), source_text, true),
+                ("/workspace/b.py".into(), target_text, true),
+            ]
+        };
+        p.update(
+            source,
+            0,
+            documents("from b import make", "def make(): pass"),
+        );
+        p.tick();
+        wire(&mut p);
+        p.update(
+            source,
+            3,
+            documents("🦀 make()", "def make(): return Greeter()"),
+        );
+        p.navigate(NavigationAction::Definition).unwrap();
+        let wire_messages = wire(&mut p);
+        let request = wire_messages.last().unwrap();
+        assert_eq!(request["method"], "textDocument/definition");
+        assert_eq!(
+            request["params"]["textDocument"]["uri"],
+            "file:///container/project/a.py"
+        );
+        assert_eq!(request["params"]["position"]["character"], 4);
+        let changes = &wire_messages[..wire_messages.len() - 1];
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0]["method"], "textDocument/didChange");
+        assert_eq!(
+            changes[0]["params"]["contentChanges"][0]["text"],
+            "🦀 make()"
+        );
+        assert_eq!(
+            changes[1]["params"]["contentChanges"][0]["text"],
+            "def make(): return Greeter()"
+        );
+        let position = json!({"line":3,"character":4});
+        let link = json!({
+            "targetUri":"file:///container/project/b.py",
+            "targetRange":{"start":{"line":3,"character":0}},
+            "targetSelectionRange":{"start":position}
+        });
+        p.receive(json!({"id":request["id"],"result":[link, link, {
+            "uri":"file:///outside/project/b.py","range":{"start":position}
+        }]}));
+        let result = p.navigation.take().unwrap().locations.unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].path, Path::new("/workspace/b.py"));
+        assert_eq!(result[0].position.character, 4);
+
+        p.navigate(NavigationAction::References).unwrap();
+        let references = wire(&mut p).pop().unwrap();
+        assert_eq!(references["method"], "textDocument/references");
+        assert_eq!(references["params"]["context"]["includeDeclaration"], false);
+        p.update(
+            source,
+            3,
+            documents("🦀 make()", "def make(): return object()"),
+        );
+        p.receive(json!({"id":references["id"],"result":[link]}));
+        assert!(p.navigation.is_none());
+
+        p.navigate(NavigationAction::TypeDefinition).unwrap();
+        response(
+            &mut p,
+            "textDocument/typeDefinition",
+            json!({
+                "uri":"file:///container/project/a.py","range":{"start":position}
+            }),
+        );
+        assert_eq!(
+            p.navigation.take().unwrap().locations.unwrap()[0].path,
+            source
+        );
+        p.capabilities["typeDefinitionProvider"] = json!(false);
+        assert!(p.navigate(NavigationAction::TypeDefinition).is_err());
+        assert!(wire(&mut p).is_empty());
+    }
+
+    #[test]
+    fn server_status_distinguishes_startup_ready_without_diagnostics_and_failure() {
+        let mut p = new_provider(None);
+        p.update(
+            Path::new("/workspace/a.py"),
+            0,
+            vec![("/workspace/a.py".into(), "pr", false)],
+        );
+        p.activity -= Duration::from_secs(120);
+        assert_eq!(p.output.server, ServerState::Starting);
+        assert!(!p.idle());
+        p.event(Message::notification(
+            "lsp.started",
+            json!({"generation":7,"session":9,"settings":{}}),
+        ));
+        p.receive(json!({"id":1,"result":{"capabilities":{"textDocumentSync":1}}}));
+        assert_eq!(p.output.server, ServerState::Ready);
+        assert!(!p.idle());
+        assert!(p.active_diagnostics("pr").is_empty());
+        p.event(Message::notification(
+            "lsp.status",
+            json!({"generation":7,"session":9,"failed":true,"status":"Cannot use Python interpreter python3"}),
+        ));
+        assert_eq!(p.output.server, ServerState::Failed);
+        assert!(p.output.status.contains("python3"));
+        p.activity -= Duration::from_secs(120);
+        assert!(!p.idle());
+        assert!(p.navigate(NavigationAction::Definition).is_err());
     }
     #[test]
     fn open_buffers_sync_incrementally_and_saves_do_not_poll() {
@@ -1026,10 +1333,15 @@ mod tests {
         assert!(!p.diagnostics.contains_key(Path::new("/workspace/a.py")));
         p.complete();
         let mut current = diagnostic.clone();
-        current["version"] = json!(2);
+        current["version"] = json!(p.output.version);
         p.diagnose(&current);
         assert_eq!(p.diagnostics[Path::new("/workspace/a.py")].len(), 1);
-        p.diagnose(&json!({"uri":"file:///workspace/a.py","version":2,"diagnostics":[]}));
+        current.as_object_mut().unwrap().remove("version");
+        current["diagnostics"][0]["message"] = json!("unsaved lint");
+        p.diagnose(&current);
+        assert_eq!(p.active_diagnostics("pri")[0].offsets, Some((0, 2)));
+        assert_eq!(p.active_diagnostics("pri")[0].message, "unsaved lint");
+        p.diagnose(&json!({"uri":"file:///workspace/a.py","diagnostics":[]}));
         assert!(!p.diagnostics.contains_key(Path::new("/workspace/a.py")));
     }
     #[test]

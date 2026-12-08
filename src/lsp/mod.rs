@@ -49,6 +49,8 @@ impl Default for Config {
 pub(crate) struct Output {
     pub symbols: Arc<Vec<Symbol>>,
     pub status: String,
+    pub version: u64,
+    pub server: ServerState,
     pub symbol_status: SymbolStatus,
 }
 
@@ -58,6 +60,15 @@ pub(crate) enum SymbolStatus {
     Unavailable,
     Unsupported,
     Loading,
+    Ready,
+    Failed,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum ServerState {
+    #[default]
+    Unavailable,
+    Starting,
     Ready,
     Failed,
 }

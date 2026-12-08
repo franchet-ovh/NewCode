@@ -76,6 +76,23 @@ impl EditorApp {
             Item { text: git, details: git_details, action: Some(Action::Git), max_width: 240.0 },
             Item { text: format!("Logs: {errors} errors, {warnings} warnings"), details: "Retained application logs for this session, not compiler diagnostics. Click to view warnings and errors.".into(), action: Some(Action::Logs), max_width: 230.0 },
         ];
+        if self.active_file.as_ref().is_some_and(|path| {
+            matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("py" | "pyi")
+            )
+        }) {
+            let output = &self.navigation.client.output;
+            let state = match output.server {
+                crate::lsp::ServerState::Starting => "Initializing",
+                crate::lsp::ServerState::Ready => "Ready",
+                crate::lsp::ServerState::Failed => "Failed",
+                crate::lsp::ServerState::Unavailable => "Unavailable",
+            };
+            let mut item = Item::label(format!("Python LSP · {state}"));
+            item.details = output.status.clone();
+            items.push(item);
+        }
         if let Some(message) = self.updates.summary() {
             items.push(Item::label(message));
         }

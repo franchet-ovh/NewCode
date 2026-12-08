@@ -672,6 +672,13 @@ editor and choose **Format Document**; formatting changes the buffer in one undo
 step and does not save it automatically. Completion currently inserts plain text;
 interactive snippets are not supported.
 
+For Python files, the status bar shows whether the language server is
+initializing, ready, unavailable, or failed. Hover over the status for startup
+details. The editor context menu lists navigation commands for the symbol at
+the caret. Use **F12** for Go to Definition, **Shift+F12** for Find References,
+or **Ctrl+F12** for Go to Type Definition. The menu explains unavailable
+commands. References and multiple definitions appear in a selectable list.
+
 The **Problems** tab beside Terminal and Logs lists reported errors and warnings
 with their source, file, and position. Filter the list or click a problem to open
 its location. Red error and amber warning dots and straight underlines mark
@@ -720,8 +727,9 @@ context menu; the selection is saved per workspace.
 
 Only one server runs per editor instance, tracking open buffers of its language,
 including inactive unsaved files. Switching languages waits for server cleanup.
-Edits synchronize after 500 ms, and completion/format requests flush the current
-buffer first. Servers stop after two minutes without document/caret/picker
+Edits synchronize after 500 ms. Completion and formatting flush the current
+buffer first, and navigation also flushes edits in other tracked buffers.
+Ready servers stop after two minutes without document/caret/picker
 activity. Opening the picker or editing restarts an idle server. Files larger
 than 1 MiB skip language features. Server frames are bounded to 3 MiB, symbols
 and diagnostics to 20,000 entries, and displayed completion candidates to 200.
@@ -730,7 +738,7 @@ Problems rows and source markers render only their visible content.
 Rust project discovery and checks are enabled, with two analysis workers and
 cache priming disabled. Expensive checks run on save; inexpensive server syntax
 and lint results may arrive sooner. External servers have no hard OS memory
-ceiling. References, rename, quick fixes, semantic highlighting, and VS Code
+ceiling. Rename, quick fixes, semantic highlighting, and VS Code
 extension compatibility are outside this integration.
 
 

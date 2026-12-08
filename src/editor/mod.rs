@@ -330,6 +330,7 @@ impl EditorApp {
         self.poll_disk_changes(ctx);
         self.update_navigation(ctx);
         if !self.disk_changes.has_conflict() {
+            self.language_navigation_ui(ctx);
             self.attach_dialog(ctx);
             self.rename_dialog(ctx);
             self.close_dialog(ctx);

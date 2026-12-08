@@ -210,7 +210,6 @@ impl EditorApp {
                         }
                         self.paint_language_diagnostics(ui, &edit, gutter_rect, source_clip);
                         self.completion_ui(ui, &edit);
-                        self.language_context_menu(&edit.response);
                         edit.response
                     })
                     .inner;
@@ -225,6 +224,7 @@ impl EditorApp {
             ui.ctx().request_repaint();
             self.mark_modified();
         }
+        self.language_context_menu(&response);
         if response.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
             self.save_file();
         }

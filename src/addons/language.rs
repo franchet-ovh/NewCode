@@ -1,5 +1,5 @@
 use super::*;
-use crate::lsp::{self, Provider};
+use crate::lsp::{self, Provider, ServerState};
 use focus_addon_sdk::language::Start;
 use std::time::Instant;
 
@@ -24,6 +24,11 @@ impl Addons {
             self.language_paths.get(path).map_or(path, PathBuf::as_path),
             text,
         )
+    }
+    pub fn matches_language_path(&self, candidate: &Path, path: &Path) -> bool {
+        self.language_paths
+            .get(candidate)
+            .is_some_and(|resolved| resolved == path)
     }
     pub fn stop_language(&mut self) {
         if let Some(provider) = self.language.take() {
@@ -78,10 +83,12 @@ impl Addons {
         restart: bool,
         ctx: &egui::Context,
     ) -> lsp::Output {
-        let missing = |status: &str| lsp::Output {
+        let output = |server, status: &str| lsp::Output {
             status: status.into(),
+            server,
             ..Default::default()
         };
+        let missing = |status| output(ServerState::Unavailable, status);
         if !config.enabled || text.len() > lsp::MAX_FILE {
             self.stop_language();
             self.language_idle = None;
@@ -113,7 +120,7 @@ impl Addons {
         };
         if self.installation_pending(&target) {
             self.stop_language();
-            return missing("Language addon update pending");
+            return output(ServerState::Starting, "Language addon update pending");
         }
         if restart {
             if let Some(entry) = self.entries.iter_mut().find(|a| a.manifest.id == target) {
@@ -128,7 +135,7 @@ impl Addons {
         if let Some(error) = &entry.error {
             let error = error.clone();
             self.stop_language();
-            return missing(&error);
+            return output(ServerState::Failed, &error);
         }
         if entry.process.is_none() {
             let active_panel = self.active.clone();
@@ -144,7 +151,7 @@ impl Addons {
             .unwrap();
         if !entry.process.as_ref().is_some_and(|p| p.ready) {
             ctx.request_repaint_after(Duration::from_secs(1));
-            return missing("Starting language addon…");
+            return output(ServerState::Starting, "Starting language addon…");
         }
         let language = entry
             .manifest
@@ -194,6 +201,7 @@ impl Addons {
                 || p.generation != self.context.generation
                 || p.language != language
                 || p.context.runtime != context.runtime
+                || p.context.workspace != context.workspace
         });
         if changed || restart {
             self.stop_language();
@@ -201,7 +209,7 @@ impl Addons {
         }
         if self.language_retiring.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
-            return missing("Stopping previous language server…");
+            return output(ServerState::Starting, "Stopping previous language server…");
         }
         if let Some(provider) = &mut self.language {
             if provider.update(&active_path, cursor, documents) {
