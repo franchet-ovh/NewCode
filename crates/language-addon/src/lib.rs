@@ -442,7 +442,8 @@ fn interpreter(start: &Start, stop: &AtomicBool) -> Result<String, String> {
         &program,
         &["-c", "import sys; print(sys.executable,end='')"],
         stop,
-    )?;
+    )
+    .map_err(|error| format!("Cannot use Python interpreter {program}: {error}"))?;
     if !std::path::Path::new(&path).is_absolute() {
         return Err("Python interpreter must resolve to an absolute path".into());
     }
@@ -652,7 +653,7 @@ fn serve(
     let mut owned = OwnedChild {
         child: cmd
             .spawn()
-            .map_err(|e| format!("Cannot start server: {e}"))?,
+            .map_err(|e| format!("Cannot start language server {program}: {e}"))?,
         remote,
     };
     let mut stdin = owned.child.stdin.take().unwrap();

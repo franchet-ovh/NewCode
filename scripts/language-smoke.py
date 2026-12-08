@@ -128,6 +128,48 @@ class Bridge:
         self.child.stdout.close()
 
 
+def python_navigation(bridge, workspace, file, text, capabilities):
+    helper = workspace / 'helpers.py'
+    helper.write_text('class Greeter:\n    pass\n\ndef build():\n    return Greeter()\n')
+    caller = workspace / 'caller.py'
+    caller.write_text('from helpers import build\n\nother = build()\n')
+    uri = file.as_uri()
+    extra = '\nfrom helpers import Greeter, build\nitem: Greeter = build()\nunsaved_missing\n'
+    end = dict(line=len(text.splitlines()), character=0)
+    bridge.lsp(dict(method='textDocument/didChange', params=dict(
+        textDocument=dict(uri=uri, version=2),
+        contentChanges=[dict(range=dict(start=end, end=end), text=extra)],
+    )))
+    use_line = len(text.splitlines()) + 2
+    for symbol, target_line in [('Greeter', 0), ('build', 3)]:
+        use = dict(line=use_line, character=extra.splitlines()[2].index(symbol) + 1)
+        params = dict(textDocument=dict(uri=uri), position=use)
+        assert capabilities.get('definitionProvider'), 'Python definition capability missing'
+        targets = bridge.request('textDocument/definition', params)
+        assert any(t['uri'] == helper.as_uri() and t['range']['start']['line'] == target_line
+                   for t in targets), f'Definition did not resolve {symbol} from the unsaved buffer'
+    assert capabilities.get('referencesProvider'), 'Python references capability missing'
+    references = bridge.request('textDocument/references', dict(
+        **params, context=dict(includeDeclaration=False),
+    ))
+    assert any(r['uri'] == uri and r['range']['start']['line'] == use_line
+               for r in references), 'Missing unsaved function usage'
+    assert any(r['uri'] == caller.as_uri() and r['range']['start']['line'] == 2
+               for r in references), 'Missing cross-file function usage'
+    if not any('unsaved_missing' in d['message'] for d in bridge.diagnostics):
+        bridge.wait(lambda e: any('unsaved_missing' in d['message'] for d in bridge.diagnostics))
+    print('python: cross-file function and class definitions, unsaved references and diagnostics passed')
+    if capabilities.get('typeDefinitionProvider'):
+        targets = bridge.request('textDocument/typeDefinition', dict(
+            textDocument=dict(uri=uri), position=dict(line=use_line, character=1),
+        ))
+        assert any(t['uri'] == helper.as_uri() and t['range']['start']['line'] == 0
+                   for t in targets), 'Type definition did not resolve the class of the unsaved variable'
+        print('python: unsaved type definition passed')
+    else:
+        print('python: server does not advertise type definition')
+
+
 def smoke(language, root, args):
     workspace = root / language
     workspace.mkdir()
@@ -224,6 +266,7 @@ os.execv(sys.executable,[sys.executable,FAKE])
             assert any(d.get('severity',1) == 1 for d in bridge.diagnostics), f'{language}: no type errors'
             if not args.fake and language == 'python':
                 assert any(d.get('source') == 'mypy' for d in bridge.diagnostics), 'Missing mypy type diagnostics'
+                python_navigation(bridge, workspace, file, text, result['capabilities'])
             bridge.send('lsp.stop',dict(generation=1,session=1))
             bridge.wait(lambda e:e.get('method')=='lsp.stopped',timeout=4)
             if args.fake:
