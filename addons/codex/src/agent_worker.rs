@@ -127,7 +127,14 @@ fn plan_session(
             }
             if event["id"].as_u64() == Some(initialize) {
                 server.notify("initialized", json!({}))?;
-                start = Some(server.request("thread/start", json!({"cwd":cwd,"model":input.session.selection.model,"approvalPolicy":"never","sandbox":"read-only"}))?);
+                let mut params = json!({"cwd":cwd,"model":input.session.selection.model,"approvalPolicy":"never","sandbox":"read-only"});
+                let method = if let Some(id) = &input.resume {
+                    params["threadId"] = json!(id);
+                    "thread/resume"
+                } else {
+                    "thread/start"
+                };
+                start = Some(server.request(method, params)?);
             } else if start.is_some() && event["id"].as_u64() == start {
                 let id = event["result"]["thread"]["id"]
                     .as_str()
@@ -495,58 +502,66 @@ mod tests {
     }
     #[test]
     fn planning_transport_initializes_a_read_only_thread_and_collects_the_result() {
-        let input = AgentWorkerInput {
-            settings: Value::Null,
-            resume: None,
-            directory: "/tmp/job".into(),
-            skill: "/tmp/skill".into(),
-            writable_roots: vec![],
-            session: focus_addon_sdk::AssistantSession {
-                selection: Default::default(),
-                prompt: "issue".into(),
-            },
-        };
-        let (mut server, captured) = crate::app_server::AppServer::capture_requests();
-        let result = json!({"status":"ready","summary":"Analyzed","tests":[],"title":"Plan","body":"Implement and test","selection":{"model":"model","mode":"default","reasoning":"low"}});
-        server.scripted_events(vec![json!({"id":1,"result":{}}), json!({"id":2,"result":{"thread":{"id":"plan-thread"}}}), json!({"method":"item/completed","params":{"threadId":"plan-thread","item":{"type":"commandExecution","status":"failed","aggregatedOutput":"sandbox: read-only file system"}}}), json!({"method":"item/completed","params":{"threadId":"plan-thread","item":{"type":"agentMessage","text":result.to_string()}}}), json!({"method":"turn/completed","params":{"threadId":"plan-thread","turn":{"status":"completed"}}})]);
-        let mut events = Vec::new();
-        plan_session(
-            &input,
-            &mut server,
-            std::path::Path::new("/repo"),
-            &mut |event| {
-                events.push(event);
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(events[0].session_id.as_deref(), Some("plan-thread"));
-        assert_eq!(
-            events[1].diagnostic.as_deref(),
-            Some("sandbox: read-only file system")
-        );
-        assert_eq!(
-            events[2]
-                .result
-                .as_ref()
-                .unwrap()
-                .selection
-                .as_ref()
-                .unwrap()
-                .model,
-            "model"
-        );
-        let requests: Vec<_> = (0..4)
-            .map(|_| {
-                captured
-                    .recv_timeout(std::time::Duration::from_secs(2))
+        for resume in [None, Some("plan-thread".to_owned())] {
+            let input = AgentWorkerInput {
+                settings: Value::Null,
+                resume,
+                directory: "/tmp/job".into(),
+                skill: "/tmp/skill".into(),
+                writable_roots: vec![],
+                session: focus_addon_sdk::AssistantSession {
+                    selection: Default::default(),
+                    prompt: "issue".into(),
+                },
+            };
+            let (mut server, captured) = crate::app_server::AppServer::capture_requests();
+            let result = json!({"status":"ready","summary":"Analyzed","tests":[],"title":"Plan","body":"Implement and test","selection":{"model":"model","mode":"default","reasoning":"low"}});
+            server.scripted_events(vec![json!({"id":1,"result":{}}), json!({"id":2,"result":{"thread":{"id":"plan-thread"}}}), json!({"method":"item/completed","params":{"threadId":"plan-thread","item":{"type":"commandExecution","status":"failed","aggregatedOutput":"sandbox: read-only file system"}}}), json!({"method":"item/completed","params":{"threadId":"plan-thread","item":{"type":"agentMessage","text":result.to_string()}}}), json!({"method":"turn/completed","params":{"threadId":"plan-thread","turn":{"status":"completed"}}})]);
+            let mut events = Vec::new();
+            plan_session(
+                &input,
+                &mut server,
+                std::path::Path::new("/repo"),
+                &mut |event| {
+                    events.push(event);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(events[0].session_id.as_deref(), Some("plan-thread"));
+            assert_eq!(
+                events[1].diagnostic.as_deref(),
+                Some("sandbox: read-only file system")
+            );
+            assert_eq!(
+                events[2]
+                    .result
+                    .as_ref()
                     .unwrap()
-            })
-            .collect();
-        assert_eq!(requests[0]["method"], "initialize");
-        assert_eq!(requests[1]["method"], "initialized");
-        assert_eq!(requests[2]["params"]["sandbox"], "read-only");
-        assert_eq!(requests[3]["params"]["collaborationMode"]["mode"], "plan");
+                    .selection
+                    .as_ref()
+                    .unwrap()
+                    .model,
+                "model"
+            );
+            let requests: Vec<_> = (0..4)
+                .map(|_| {
+                    captured
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(requests[0]["method"], "initialize");
+            assert_eq!(requests[1]["method"], "initialized");
+            if input.resume.is_some() {
+                assert_eq!(requests[2]["method"], "thread/resume");
+                assert_eq!(requests[2]["params"]["threadId"], "plan-thread");
+            } else {
+                assert_eq!(requests[2]["method"], "thread/start");
+            }
+            assert_eq!(requests[2]["params"]["sandbox"], "read-only");
+            assert_eq!(requests[3]["params"]["collaborationMode"]["mode"], "plan");
+        }
     }
     #[test]
     fn unattended_planning_turns_questions_into_a_needs_input_result() {

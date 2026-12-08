@@ -523,6 +523,8 @@ pub enum Service {
         status: String,
         message: String,
         pr_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<AgentCheckpoint>,
     },
     /// Installed assistant addons and the capabilities reported by their backends.
     Assistants,

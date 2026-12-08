@@ -153,7 +153,14 @@ impl App {
             };
             let repo = self.repo()?;
             let number = value["number"].as_u64().ok_or("Invalid issue number")?;
-            let metadata = serde_json::json!({"repo":repo,"number":number,"title":string(value,"title"),"base":action.text("base"),"url":string(value,"html_url"),"queued":action.checked("queued"),"phase":if action.checked("queued") {"implementation"} else {"manual"}});
+            let mut metadata = serde_json::json!({"repo":repo,"number":number,"title":string(value,"title"),"base":action.text("base"),"url":string(value,"html_url"),"queued":action.checked("queued"),"phase":if action.checked("queued") {"implementation"} else {"manual"}});
+            let launcher = self.issue_launcher(
+                host,
+                &repo,
+                number,
+                action.checked("queued").then_some("ai:validated"),
+            )?;
+            metadata["workflow_launcher"] = serde_json::json!(launcher);
             if action.checked("queued") {
                 session.prompt.push_str(&format!(
                     "\n\nValidated implementation plan:\n{}",
@@ -171,11 +178,7 @@ impl App {
                 metadata,
                 retry: false,
             };
-            let text = host
-                .service(self.context.generation, Service::StartAgent { request })?
-                .result()?;
-            let record: focus_addon_sdk::AgentRecord =
-                serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            let record = self.start_issue_job(host, request)?;
             self.notice = format!(
                 "Issue agent {}. Worktree: {}. See Agents for progress.",
                 record.status,

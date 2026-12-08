@@ -8,7 +8,7 @@ The GitHub addon scans the selected repository for work. Agents tracks and runs 
 
 2. Open the **GitHub** addon and select the repository with the issue. The GitHub connection needs permission to read the issue and write comments, labels, and pull requests. If the panel says **Enable issue queue**, click it. **Pause issue queue** is the control shown when the queue is enabled.
 
-3. Keep the editor running. The GitHub addon checks roughly once a minute, including when its panel is hidden. Planning, implementation, and automatic repair share one background worker slot across editor instances.
+3. Keep the editor running. The GitHub addon checks every five minutes, including when its panel is hidden. Planning, implementation, and automatic repair share one background worker slot across editor instances.
 
 ## From issue to pull request
 
@@ -23,7 +23,8 @@ Validated issues take priority, with the oldest eligible issue first within each
 
 ## Clarifications and merge
 
-- **Clarification.** When a worker asks for more information, the GitHub addon posts the question on the open issue and the job shows `blocked` with a clarification message. Enter the answer under **Additional instructions for retry (optional)** and click **Retry / resume**. A GitHub reply alone leaves the job waiting for that retry. The retry uses the original harness.
+- **Workflow labels.** The GitHub addon applies `ai:running` during job execution and removes it when execution stops. After successful implementation and publication, the issue drops out of the addon’s issue list. The open GitHub issue can still be viewed on GitHub, and the Agents panel retains the job under **Show finished jobs**.
+- **Clarification.** The GitHub addon posts the question and applies `ai:asking`. Reply on the issue using the account that queued the phase through `ai:ready` or `ai:validated`, or the GitHub account connected when you started a manual isolated job. The addon checks every five minutes and uses the first subsequent comment from that account. It clears `ai:asking` and resumes the saved session when the worker is available. If the launcher’s account was unavailable, enter the reply in **Additional instructions for retry (optional)** and click **Retry / resume**.
 
 - **Merge.** Review and merge the PR yourself, or add `ai:automerge` to opt into automatic squash merge once GitHub checks and protections permit it. Automatic repair can reuse the retained worktree and update the same PR. After three unsuccessful automatic repair attempts, recover the job explicitly.
 

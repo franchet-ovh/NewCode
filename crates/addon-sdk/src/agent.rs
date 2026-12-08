@@ -17,6 +17,28 @@ pub struct AgentRequest {
     pub retry: bool,
 }
 
+/// Checkpoints for publishing a question and accepting a GitHub reply.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum AgentCheckpoint {
+    ClaimQuestion {
+        attempt: u64,
+    },
+    ReleaseQuestion {
+        attempt: u64,
+    },
+    Question {
+        attempt: u64,
+        id: u64,
+    },
+    Reply {
+        attempt: u64,
+        question_id: u64,
+        id: u64,
+        body: String,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentResult {
     /// ready, blocked, or needs_input. Only ready permits host publication of this stage.

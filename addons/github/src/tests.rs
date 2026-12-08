@@ -1,6 +1,6 @@
 use super::*;
 use crate::api::Host;
-use focus_addon_sdk::{GitOperation, Service, ServiceReply, View, Widget};
+use focus_addon_sdk::{AgentCheckpoint, GitOperation, Service, ServiceReply, View, Widget};
 use std::collections::VecDeque;
 
 #[derive(Default)]
@@ -586,6 +586,9 @@ fn ready_queue_plans_without_creating_a_branch_or_worktree() {
         ok(json!([])),
         ok(json!([queued_issue()])),
         ok(json!([])),
+        ok(json!([label_event(1, "ai:ready", 71)])),
+        ok(json!(planned_record("preparing"))),
+        ok(json!({})),
         ok(json!({})),
     ]);
     app.automation_tick(&mut host).unwrap();
@@ -597,7 +600,7 @@ fn ready_queue_plans_without_creating_a_branch_or_worktree() {
             .iter()
             .any(|r| matches!(r, Service::Git { .. }))
     );
-    let Service::StartAgent { request } = host.requests.last().unwrap() else {
+    let Service::StartAgent { request } = start_request(&host) else {
         panic!("No background agent")
     };
     assert_eq!(request.session.selection.mode, "plan");
@@ -606,6 +609,7 @@ fn ready_queue_plans_without_creating_a_branch_or_worktree() {
     assert!(request.skill.contains("planning-only"));
     assert!(request.session.prompt.contains("Live harness capabilities"));
     assert_eq!(request.metadata["phase"], "plan");
+    assert_eq!(request.metadata["workflow_launcher"], 71);
     let count = host.requests.len();
     app.automation_tick(&mut host).unwrap();
     assert_eq!(host.requests.len(), count);
@@ -753,13 +757,19 @@ fn validated_queue_uses_label_settings_and_the_reviewed_plan() {
         ok(json!([planned_record("planned")])),
         ok(json!([validated_issue()])),
         ok(json!([])),
+        ok(json!([
+            label_event(5, "ai:validated", 83),
+            label_event(3, "ai:validated", 71)
+        ])),
         text(""),
         text(""),
         ok(json!({"name":"ai/issue-42"})),
         ok(json!(agent_record("preparing"))),
+        ok(json!({})),
+        ok(json!({})),
     ]);
     app.automation_tick(&mut host).unwrap();
-    let Service::StartAgent { request } = host.requests.last().unwrap() else {
+    let Service::StartAgent { request } = start_request(&host) else {
         panic!("No implementation")
     };
     assert_eq!(request.session.selection.model, "model");
@@ -772,6 +782,7 @@ fn validated_queue_uses_label_settings_and_the_reviewed_plan() {
             .contains("Validated implementation plan:\nFixed the issue")
     );
     assert_eq!(request.metadata["phase"], "implementation");
+    assert_eq!(request.metadata["workflow_launcher"], 83);
     assert_eq!(app.form_key(), previous);
     assert!(!host.requests.iter().any(|r| matches!(
         r,
@@ -813,38 +824,63 @@ fn validation_requires_a_published_plan_and_supported_unambiguous_labels() {
         );
     }
 }
+fn start_request(host: &Fake) -> &Service {
+    host.requests
+        .iter()
+        .find(|r| matches!(r, Service::StartAgent { .. }))
+        .unwrap()
+}
+
+fn label_event(id: u64, label: &str, user: u64) -> Value {
+    json!({"id": id, "event": "labeled", "label": {"name": label}, "actor": {"id": user, "type":"User"}})
+}
+
+fn issue_with_labels(labels: &[&str]) -> Value {
+    let mut issue = queued_issue();
+    issue["labels"] = json!(
+        labels
+            .iter()
+            .map(|name| json!({"name": name}))
+            .collect::<Vec<_>>()
+    );
+    issue
+}
+
 #[test]
-fn clarification_is_published_for_both_phases_and_reconciled_after_restart() {
+fn clarification_is_persisted_before_asking_and_reconciled_after_restart() {
     for planning in [true, false] {
         let mut app = app();
-        app.stored.automation.insert(repo().slug(), false);
-        let mut record = if planning {
+        let mut job = if planning {
             planned_record("needs_input")
         } else {
             agent_record("needs_input")
         };
-        let result = record.result.as_mut().unwrap();
+        let result = job.result.as_mut().unwrap();
         result.status = "needs_input".into();
         result.summary = "Which platform should we support?".into();
         result.body = if planning {
-            json!([{"question":result.summary}]).to_string()
+            json!([{"question": result.summary}]).to_string()
         } else {
             String::new()
         };
 
         let mut host = Fake::from(vec![
-            ok(json!([record])),
+            ok(json!([job])),
             text("claimed"),
             ok(queued_issue()),
             ok(json!([])),
+            ok(json!({"id":20})),
+            text("saved"),
+            ok(issue_with_labels(&["ai:running", "bug"])),
+            text(""),
             ok(json!({})),
-            text("blocked"),
+            ok(json!({})),
         ]);
-        app.automation_tick(&mut host).unwrap();
-        let comments: Vec<_> = host
+        app.issue_workflow_tick(&mut host).unwrap();
+        let comment = host
             .requests
             .iter()
-            .filter_map(|request| match request {
+            .find_map(|request| match request {
                 Service::Run {
                     args,
                     input: Some(input),
@@ -854,39 +890,154 @@ fn clarification_is_published_for_both_phases_and_reconciled_after_restart() {
                 }
                 _ => None,
             })
-            .collect();
-        assert_eq!(comments.len(), 1);
-        let body = comments[0]["body"].as_str().unwrap();
+            .unwrap();
+        let body = comment["body"].as_str().unwrap();
         assert!(body.contains("Which platform should we support?"));
         assert!(!body.contains("\"question\""));
+        assert!(matches!(&host.requests[5], Service::AgentUpdate {
+            checkpoint: Some(AgentCheckpoint::Question { id: 20, .. }), status, ..
+        } if status == "needs_input"));
+        assert!(matches!(&host.requests[7], Service::Run { args, .. }
+            if args[4] == "DELETE" && args[5].ends_with("/labels/ai%3Arunning")));
         assert!(
-            matches!(host.requests.last(), Some(Service::AgentUpdate { status, message, .. })
-            if status == "blocked" && message.contains("Clarification posted"))
-        );
-        assert!(
-            !host
-                .requests
-                .iter()
-                .any(|request| matches!(request, Service::Git { .. } | Service::AgentGit { .. }))
+            matches!(host.requests.last().unwrap(), Service::Run { input: Some(input), .. }
+            if input == r#"{"labels":["ai:asking"]}"#)
         );
 
-        record.status = "publishing".into();
-        app.automation_checked = None;
+        job.status = "publishing".into();
+        let mut restarted = App::default();
         let mut host = Fake::from(vec![
-            ok(json!([record])),
+            ok(json!([job])),
             text("claimed"),
             ok(queued_issue()),
-            ok(json!([comments[0]])),
-            text("blocked"),
+            ok(json!([{"id":20,"body":body}])),
+            text("saved"),
+            ok(issue_with_labels(&["ai:asking"])),
         ]);
-        app.automation_tick(&mut host).unwrap();
+        restarted.issue_workflow_tick(&mut host).unwrap();
         assert!(
             !host
                 .requests
                 .iter()
-                .any(|request| matches!(request, Service::Run { input: Some(_), .. }))
+                .any(|r| matches!(r, Service::Run { input: Some(_), .. }))
         );
     }
+}
+
+#[test]
+fn first_launcher_reply_is_saved_and_label_failure_defers_resume() {
+    let mut app = app();
+    let mut job = agent_record("needs_input");
+    job.result.as_mut().unwrap().status = "needs_input".into();
+    job.request.metadata["workflow_attempt"] = json!(1);
+    job.request.metadata["workflow_launcher"] = json!(71);
+    job.request.metadata["workflow_question_id"] = json!(20);
+    let launcher = json!({"id":71, "type":"User"});
+    let comments = json!([
+        {"id":19,"user":launcher,"body":"An older comment"},
+        {"id":21,"user":{"id":90,"type":"User"},"body":"Another user's comment"},
+        {"id":22,"user":launcher,"body":"<!-- focus-agent-plan:plan-42 -->\nAddon's comment"},
+        {"id":23,"user":launcher,"body":"Support Linux"},
+        {"id":24,"user":launcher,"body":"Also support Windows"}
+    ]);
+    let mut host = Fake::from(vec![
+        ok(json!([job])),
+        ok(comments),
+        text("saved"),
+        ok(issue_with_labels(&["ai:asking", "bug"])),
+        ServiceReply::error("command", "HTTP 503"),
+    ]);
+    assert!(
+        app.issue_workflow_tick(&mut host)
+            .unwrap_err()
+            .contains("503")
+    );
+    assert!(matches!(&host.requests[2], Service::AgentUpdate {
+        checkpoint: Some(AgentCheckpoint::Reply { question_id: 20, id: 23, body, .. }), ..
+    } if body == "Support Linux"));
+    assert!(
+        !host
+            .requests
+            .iter()
+            .any(|r| matches!(r, Service::StartAgent { .. }))
+    );
+
+    job.request.metadata["workflow_reply"] = json!({"id":23,"body":"Support Linux"});
+    let mut restarted = App::default();
+    let mut host = Fake::from(vec![
+        ok(json!([job])),
+        ok(issue_with_labels(&["ai:asking", "bug"])),
+        text(""),
+        ok(json!(agent_record("preparing"))),
+        ok(json!({})),
+        ok(json!({})),
+    ]);
+    restarted.issue_workflow_tick(&mut host).unwrap();
+    assert!(matches!(&host.requests[2], Service::Run { args, .. }
+        if args[4] == "DELETE" && args[5].ends_with("/labels/ai%3Aasking")));
+    assert!(matches!(&host.requests[3], Service::StartAgent { request }
+        if request.retry && request.metadata["resume_reply_id"] == 23));
+}
+
+#[test]
+fn waiting_issues_poll_for_replies_every_five_minutes() {
+    let mut app = app();
+    let mut job = agent_record("needs_input");
+    job.result.as_mut().unwrap().status = "needs_input".into();
+    job.request.metadata["workflow_attempt"] = json!(1);
+    job.request.metadata["workflow_launcher"] = json!(71);
+    job.request.metadata["workflow_question_id"] = json!(20);
+    let jobs = json!([job]);
+    let mut host = Fake::from(vec![
+        ok(jobs.clone()),
+        ok(json!([])),
+        ok(issue_with_labels(&["ai:asking"])),
+        ok(jobs.clone()),
+        ok(jobs),
+        ok(json!([])),
+    ]);
+    app.issue_workflow_tick(&mut host).unwrap();
+    app.issue_workflow_tick(&mut host).unwrap();
+    assert_eq!(host.requests.len(), 4);
+    *app.reply_checks.values_mut().next().unwrap() =
+        Instant::now() - issue_workflow::ISSUE_POLL_INTERVAL;
+    app.issue_workflow_tick(&mut host).unwrap();
+    assert_eq!(host.requests.len(), 6);
+}
+
+#[test]
+fn finished_issues_are_hidden_from_the_issue_list_after_restart() {
+    let mut app = app();
+    let finished = agent_record("published");
+    let mut failed = agent_record("blocked");
+    failed.request.metadata["number"] = json!(43);
+    app.items = vec![queued_issue(), json!({"number":43,"title":"Failed"})];
+    let mut host = Fake::from(vec![
+        ok(json!([finished, failed])),
+        ok(issue_with_labels(&["ai:asking", "ai:running", "bug"])),
+        text(""),
+        text(""),
+        ok(issue_with_labels(&["bug"])),
+    ]);
+    app.issue_workflow_tick(&mut host).unwrap();
+    let view = app.view(false);
+    let widgets = all_widgets(&view.sidebar);
+    assert!(
+        !widgets
+            .iter()
+            .any(|w| matches!(w, Widget::Button { id, .. } if id == "item:42"))
+    );
+    assert!(
+        widgets
+            .iter()
+            .any(|w| matches!(w, Widget::Button { id, .. } if id == "item:43"))
+    );
+    assert!(
+        !host
+            .requests
+            .iter()
+            .any(|r| matches!(r, Service::Run { input: Some(_), .. }))
+    );
 }
 
 #[test]
@@ -1075,7 +1226,7 @@ fn conflicts_and_failed_checks_resume_a_bounded_repair_job() {
             text("merging"),
             checks(mergeable, state),
             text("released"),
-            ok(json!({})),
+            ok(json!(merge_record())),
         ]);
         assert!(app.monitor_agent(&mut host, &record, true).unwrap());
         let Service::StartAgent { request } = host.requests.last().unwrap() else {
@@ -1210,7 +1361,7 @@ fn repair_receives_private_check_output_and_logs_without_the_addon_credential() 
         ok(json!([{"message":"assertion failed"}])),
         text("error: compiler diagnostic"),
         text("released"),
-        ok(json!({})),
+        ok(json!(merge_record())),
     ]);
     assert!(app.monitor_agent(&mut host, &merge_record(), true).unwrap());
     let Service::StartAgent { request } = host.requests.last().unwrap() else {
@@ -1294,6 +1445,9 @@ fn ready_queue_plans_with_the_configured_opencode_harness() {
         ok(json!([])),
         ok(json!([queued_issue()])),
         ok(json!([])),
+        ok(json!([label_event(1, "ai:ready", 71)])),
+        ok(json!(planned_record("preparing"))),
+        ok(json!({})),
         ok(json!({})),
     ]);
     host.harness = Some("opencode".into());
@@ -1306,7 +1460,7 @@ fn ready_queue_plans_with_the_configured_opencode_harness() {
             .iter()
             .any(|r| matches!(r, Service::Git { .. }))
     );
-    let Service::StartAgent { request } = host.requests.last().unwrap() else {
+    let Service::StartAgent { request } = start_request(&host) else {
         panic!("No background agent")
     };
     assert_eq!(request.assistant, "opencode");

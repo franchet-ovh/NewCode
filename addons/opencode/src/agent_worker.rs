@@ -206,11 +206,7 @@ fn run_inner() -> Result<(), String> {
     let body = prompt_body(&input)?;
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let mut server = start_server(&cwd, &input.settings)?;
-    let session = if let Some(id) = input
-        .resume
-        .as_ref()
-        .filter(|_| input.session.selection.mode != "plan")
-    {
+    let session = if let Some(id) = &input.resume {
         request(&mut server, "GET", format!("/session/{id}"), None)?;
         id.clone()
     } else {

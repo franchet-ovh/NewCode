@@ -256,7 +256,13 @@ impl Panel for App {
                         .map_err(|e| e.to_string())
                 }
                 Service::StartAgent { request } => {
-                    let workspace = call.workspace.ok_or("Open a workspace first")?;
+                    let workspace = if request.retry {
+                        let id = focus_addon_support::agent::job_id(&call.owner, &request.key);
+                        self.jobs.records.get(&id).map(|job| job.workspace.clone())
+                    } else {
+                        call.workspace
+                    }
+                    .ok_or("Open a workspace first")?;
                     serde_json::to_string(&self.start(call.owner, workspace, request, ctx)?)
                         .map_err(|e| e.to_string())
                 }
@@ -265,9 +271,10 @@ impl Panel for App {
                     status,
                     message,
                     pr_url,
+                    checkpoint,
                 } => {
                     self.jobs
-                        .update(&call.owner, &id, status, message, pr_url)?;
+                        .update(&call.owner, &id, status, message, pr_url, checkpoint)?;
                     Ok("Updated".into())
                 }
                 Service::AgentGit { id, operation } => {

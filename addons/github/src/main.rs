@@ -2,6 +2,7 @@ mod api;
 mod assistant;
 mod automation;
 mod automation_lifecycle;
+mod issue_workflow;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -12,7 +13,7 @@ use focus_addon_sdk::{Action, Connection, Context, Message, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::PathBuf,
     time::{Duration, Instant},
@@ -121,6 +122,9 @@ struct App {
     stored: Stored,
     refreshed: Option<Instant>,
     automation_checked: Option<Instant>,
+    issue_label_checks: issue_workflow::LabelChecks,
+    reply_checks: BTreeMap<(String, u64), Instant>,
+    finished_issues: BTreeSet<issue_workflow::IssueKey>,
     cooldown: Option<Instant>,
     branch: String,
 }
@@ -144,6 +148,9 @@ impl Default for App {
             stored: Stored::default(),
             refreshed: None,
             automation_checked: None,
+            issue_label_checks: BTreeMap::new(),
+            reply_checks: BTreeMap::new(),
+            finished_issues: BTreeSet::new(),
             cooldown: None,
             branch: String::new(),
             assistants: vec![],
@@ -194,6 +201,9 @@ impl App {
         *self = Self {
             context,
             api,
+            issue_label_checks: std::mem::take(&mut self.issue_label_checks),
+            reply_checks: std::mem::take(&mut self.reply_checks),
+            finished_issues: std::mem::take(&mut self.finished_issues),
             ..Self::default()
         };
         self.stored = fs::read(self.context.storage.join("state.json"))
@@ -441,6 +451,11 @@ fn run() -> Result<(), String> {
                     serde_json::from_value(params["context"].clone()).map_err(|e| e.to_string())?;
                 let result = app.reset(context, &mut connection);
                 app.report(result);
+                if !app.repos.is_empty()
+                    && let Ok(jobs) = app.tracked_jobs(&mut connection)
+                {
+                    app.update_finished_issues(&jobs);
+                }
             }
             Some("context.changed") => {
                 let context = serde_json::from_value(message.params.unwrap_or_default())
@@ -465,6 +480,14 @@ fn run() -> Result<(), String> {
                     .as_ref()
                     .and_then(|v| v["visible"].as_bool())
                     .unwrap_or(false);
+                if !app.cooldown.is_some_and(|t| t > Instant::now())
+                    && let Err(error) = app.issue_workflow_tick(&mut connection)
+                    && !app.repos.is_empty()
+                    && !error.starts_with("Install and enable Agents")
+                {
+                    eprintln!("WARN Agents issue workflow check failed: {error}");
+                    app.report(Err(error));
+                }
                 if !app.repos.is_empty() && !app.cooldown.is_some_and(|t| t > Instant::now()) {
                     let result = app.automation_tick(&mut connection);
                     if let Err(error) = &result {
@@ -476,7 +499,7 @@ fn run() -> Result<(), String> {
                     if visible
                         && app
                             .refreshed
-                            .is_some_and(|t| t.elapsed() > Duration::from_secs(60))
+                            .is_some_and(|t| t.elapsed() >= issue_workflow::ISSUE_POLL_INTERVAL)
                     {
                         let result = app.refresh(&mut connection, false);
                         app.report(result);

@@ -1,7 +1,8 @@
 //! Addon-owned background jobs. Providers implement the worker protocol in their addon.
 use egui;
 use focus_addon_sdk::{
-    AgentRecord, AgentRequest, AgentWorkerEvent, AgentWorkerInput, GitOperation, Manifest, Service,
+    AgentCheckpoint, AgentRecord, AgentRequest, AgentWorkerEvent, AgentWorkerInput, GitOperation,
+    Manifest, Service,
 };
 use focus_addon_support::agent::{self as services, Lease, Worker, worktree_fingerprint};
 use focus_addon_support::host::Host;
@@ -17,7 +18,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 fn active(status: &str) -> bool {
@@ -242,11 +243,16 @@ impl Manager {
         workspace: PathBuf,
         manifest: Manifest,
         executable: PathBuf,
-        request: AgentRequest,
+        mut request: AgentRequest,
         ctx: egui::Context,
     ) -> Result<AgentRecord, String> {
         let root = self.load()?;
         let mut workspace = workspace;
+        let reply_id = if owner == "github" && request.retry {
+            request.metadata["resume_reply_id"].as_u64()
+        } else {
+            None
+        };
         let id = services::job_id(&owner, &request.key);
         ensure_issue_available(&root, &owner, &request.key)?;
         let job_file = root.join("jobs").join(&id).join("job.json");
@@ -291,6 +297,20 @@ impl Manager {
                 {
                     return Err("Retry cannot change the job's assistant, remote or branch".into());
                 }
+                if let Some(reply_id) = reply_id {
+                    let reply = &fresh.request.metadata["workflow_reply"];
+                    if fresh.status != "needs_input" || reply["id"].as_u64() != Some(reply_id) {
+                        // A newer attempt has already consumed or superseded this reply.
+                        self.records.insert(id.clone(), fresh.clone());
+                        return Ok(fresh);
+                    }
+                    let body = reply["body"].as_str().ok_or("Missing GitHub reply text")?;
+                    request = fresh.request.clone();
+                    request.retry = true;
+                    request.session.prompt.push_str(&format!(
+                        "\n\nReply to the agent's question (GitHub issue comment {reply_id}):\n{body}"
+                    ));
+                }
                 workspace = fresh.workspace.clone();
                 self.records.insert(id.clone(), fresh);
             }
@@ -313,6 +333,29 @@ impl Manager {
             .map(|r| r.session_history.clone())
             .unwrap_or_default();
         let previous_pr = self.records.get(&id).and_then(|r| r.pr_url.clone());
+        if owner == "github" {
+            let attempt = self
+                .records
+                .get(&id)
+                .and_then(|job| job.request.metadata["workflow_attempt"].as_u64())
+                .unwrap_or(0);
+            let metadata = request
+                .metadata
+                .as_object_mut()
+                .ok_or("Invalid GitHub job metadata")?;
+            // The marker must also change if the user deletes and later re-queues this issue.
+            let started = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let next_attempt = u64::try_from(started.as_nanos())
+                .map_err(|error| error.to_string())?
+                .max(attempt.saturating_add(1));
+            metadata.insert("workflow_attempt".into(), serde_json::json!(next_attempt));
+            for key in ["workflow_question_id", "workflow_reply", "resume_reply_id"] {
+                metadata.remove(key);
+            }
+            metadata.insert("workflow_resumed_from".into(), serde_json::json!(reply_id));
+        }
         let planning = request.session.selection.mode == "plan";
         let record = AgentRecord {
             id: id.clone(),
@@ -475,6 +518,7 @@ impl Manager {
         status: String,
         message: String,
         pr_url: Option<String>,
+        checkpoint: Option<AgentCheckpoint>,
     ) -> Result<(), String> {
         let root = self.load()?;
         let existing = self
@@ -482,44 +526,91 @@ impl Manager {
             .get(id)
             .filter(|r| r.owner == owner)
             .ok_or("Unknown agent job")?;
-        if active(&existing.status) || matches!(existing.status.as_str(), "planned" | "merged") {
-            return Err("This agent is active or already published".into());
+        let lease = if self.publishing.contains_key(id) {
+            None
+        } else {
+            Some(Lease::acquire(&root, id, false)?)
+        };
+        ensure_issue_available(&root, owner, &existing.request.key)?;
+        let bytes = fs::read(root.join("jobs").join(id).join("job.json"))
+            .map_err(|error| format!("Cannot read agent job: {error}"))?;
+        let mut record: AgentRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if record.status != existing.status
+            || active(&record.status)
+            || matches!(record.status.as_str(), "planned" | "merged")
+        {
+            return Err("Another editor has already claimed or published this job".into());
         }
-        if !self.publishing.contains_key(id) {
-            let lease = Lease::acquire(&root, id, false)?;
-            ensure_issue_available(&root, owner, &existing.request.key)?;
-            let bytes = fs::read(root.join("jobs").join(id).join("job.json"))
-                .map_err(|error| format!("Cannot read agent job: {error}"))?;
-            let fresh: AgentRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            if fresh.status != existing.status
-                || matches!(fresh.status.as_str(), "planned" | "merged")
-                || active(&fresh.status)
+        match checkpoint {
+            Some(checkpoint)
+                if owner == "github"
+                    && record
+                        .result
+                        .as_ref()
+                        .is_some_and(|r| r.status == "needs_input") =>
             {
-                return Err("Another editor has already claimed or published this job".into());
+                let metadata = &mut record.request.metadata;
+                let attempt = metadata["workflow_attempt"].as_u64().unwrap_or(0);
+                let question = metadata["workflow_question_id"].as_u64();
+                match checkpoint {
+                    AgentCheckpoint::ClaimQuestion { attempt: expected }
+                        if attempt == expected
+                            && question.is_none()
+                            && status == "publishing"
+                            && (matches!(record.status.as_str(), "needs_input" | "publishing")
+                                || (record.status == "blocked" && attempt == 0)) => {}
+                    AgentCheckpoint::ReleaseQuestion { attempt: expected }
+                        if attempt == expected
+                            && question.is_none()
+                            && self.publishing.contains_key(id)
+                            && record.status == "publishing"
+                            && status == "needs_input" => {}
+                    AgentCheckpoint::Question {
+                        attempt: expected,
+                        id: comment_id,
+                    } if attempt == expected
+                        && question.is_none()
+                        && self.publishing.contains_key(id)
+                        && record.status == "publishing"
+                        && status == "needs_input" =>
+                    {
+                        metadata["workflow_question_id"] = serde_json::json!(comment_id);
+                    }
+                    AgentCheckpoint::Reply {
+                        attempt: expected,
+                        question_id,
+                        id,
+                        body,
+                    } if attempt == expected
+                        && question == Some(question_id)
+                        && metadata["workflow_reply"].is_null()
+                        && record.status == "needs_input"
+                        && status == "needs_input" =>
+                    {
+                        metadata["workflow_reply"] = serde_json::json!({"id": id, "body": body});
+                    }
+                    _ => return Err("The job's clarification has changed".into()),
+                }
             }
-            self.publishing.insert(id.into(), lease);
-        }
-        let record = self
-            .records
-            .get_mut(id)
-            .filter(|r| r.owner == owner)
-            .ok_or("Unknown agent job")?;
-        if active(&record.status)
-            || !matches!(
+            None if matches!(
                 status.as_str(),
                 "publishing" | "published" | "planned" | "merging" | "merged" | "blocked"
-            )
-        {
-            return Err("Invalid agent state transition".into());
+            ) => {}
+            _ => return Err("Invalid agent state transition".into()),
         }
         record.status = status;
         record.message = message;
         record.pr_url = pr_url;
-        save(&root, record)?;
+        save(&root, &record)?;
         eprintln!("INFO Job {} status: {}", record.request.key, record.status);
-        if !matches!(record.status.as_str(), "publishing" | "merging") {
+        if matches!(record.status.as_str(), "publishing" | "merging") {
+            if let Some(lease) = lease {
+                self.publishing.insert(id.into(), lease);
+            }
+        } else {
             self.publishing.remove(id);
         }
+        self.records.insert(id.into(), record);
         Ok(())
     }
     pub fn git_workspace(
@@ -715,7 +806,11 @@ fn run(
     }
     let input = AgentWorkerInput {
         settings,
-        resume: record.session_id.clone(),
+        resume: if !planning || record.request.metadata["workflow_resumed_from"].is_u64() {
+            record.session_id.clone()
+        } else {
+            None
+        },
         directory: directory.clone(),
         writable_roots: roots,
         skill,
@@ -1093,7 +1188,14 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
                 .is_err()
         );
         manager
-            .update("github", &done.id, "blocked".into(), "retry".into(), None)
+            .update(
+                "github",
+                &done.id,
+                "blocked".into(),
+                "retry".into(),
+                None,
+                None,
+            )
             .unwrap();
         let mut request = request;
         request.retry = true;
@@ -1168,6 +1270,7 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
                 "publishing".into(),
                 "publishing".into(),
                 None,
+                None,
             )
             .unwrap();
         assert!(
@@ -1177,7 +1280,8 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
                     &done.id,
                     "publishing".into(),
                     "duplicate".into(),
-                    None
+                    None,
+                    None,
                 )
                 .is_err()
         );
@@ -1188,14 +1292,140 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
                 "published".into(),
                 "published".into(),
                 Some("https://github.com/owner/repo/pull/2".into()),
+                None,
             )
             .unwrap();
         assert!(
             restored
-                .update("github", &done.id, "blocked".into(), "stale".into(), None)
+                .update(
+                    "github",
+                    &done.id,
+                    "blocked".into(),
+                    "stale".into(),
+                    None,
+                    None
+                )
                 .is_err()
         );
     }
+    #[test]
+    fn github_reply_resumes_the_recorded_plan_once_after_restart() {
+        let (_temp, repo, worker, mut manager, manifest, mut request) = fixture();
+        request.session.selection.mode = "plan".into();
+        let initial = manager
+            .start(
+                "github".into(),
+                repo.clone(),
+                manifest.clone(),
+                worker.clone(),
+                request,
+                egui::Context::default(),
+            )
+            .unwrap();
+        let mut waiting = wait(&mut manager, &initial.id);
+        let attempt = waiting.request.metadata["workflow_attempt"]
+            .as_u64()
+            .unwrap();
+        waiting.status = "needs_input".into();
+        waiting.result.as_mut().unwrap().status = "needs_input".into();
+        let root = manager.root.clone().unwrap();
+        save(&root, &waiting).unwrap();
+        manager.records.insert(waiting.id.clone(), waiting.clone());
+        let update = |manager: &mut Manager, status: &str, checkpoint| {
+            manager.update(
+                "github",
+                &waiting.id,
+                status.into(),
+                status.into(),
+                None,
+                Some(checkpoint),
+            )
+        };
+        update(
+            &mut manager,
+            "publishing",
+            AgentCheckpoint::ClaimQuestion { attempt },
+        )
+        .unwrap();
+        update(
+            &mut manager,
+            "needs_input",
+            AgentCheckpoint::Question { attempt, id: 20 },
+        )
+        .unwrap();
+        update(
+            &mut manager,
+            "needs_input",
+            AgentCheckpoint::Reply {
+                attempt,
+                question_id: 20,
+                id: 23,
+                body: "Support Linux".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            update(
+                &mut manager,
+                "needs_input",
+                AgentCheckpoint::Reply {
+                    attempt,
+                    question_id: 20,
+                    id: 24,
+                    body: "Do something else".into(),
+                }
+            )
+            .is_err()
+        );
+
+        let mut manager = Manager::default();
+        manager.load_from(root.clone()).unwrap();
+        let mut request = manager.records[&waiting.id].request.clone();
+        request.retry = true;
+        request.metadata["resume_reply_id"] = serde_json::json!(23);
+        let resumed = manager
+            .start(
+                "github".into(),
+                repo.clone(),
+                manifest.clone(),
+                worker.clone(),
+                request.clone(),
+                egui::Context::default(),
+            )
+            .unwrap();
+        assert_eq!(resumed.id, waiting.id);
+        assert_eq!(resumed.session_id, waiting.session_id);
+        assert!(resumed.request.session.prompt.ends_with("Support Linux"));
+        assert!(resumed.request.metadata["workflow_reply"].is_null());
+        assert_eq!(resumed.request.metadata["workflow_resumed_from"], 23);
+        let done = wait(&mut manager, &resumed.id);
+        assert_eq!(done.status, "completed");
+
+        let mut restarted = Manager::default();
+        restarted.load_from(root).unwrap();
+        let duplicate = restarted
+            .start(
+                "github".into(),
+                repo,
+                manifest,
+                worker,
+                request,
+                egui::Context::default(),
+            )
+            .unwrap();
+        assert_eq!(duplicate.status, "completed");
+        assert_eq!(
+            duplicate.request.metadata["workflow_attempt"],
+            resumed.request.metadata["workflow_attempt"]
+        );
+        assert!(
+            duplicate.request.metadata["workflow_attempt"]
+                .as_u64()
+                .unwrap()
+                > attempt
+        );
+    }
+
     #[test]
     fn planning_uses_existing_checkout_without_creating_or_fetching_a_branch() {
         let (temp, repo, worker, mut manager, manifest, mut request) = fixture();
@@ -1322,6 +1552,7 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
                 "published".into(),
                 "published".into(),
                 Some("pr-url".into()),
+                None,
             )
             .unwrap();
         let mut request = request;
@@ -1378,6 +1609,7 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
                 "published".into(),
                 "published".into(),
                 Some("pr-url".into()),
+                None,
             )
             .unwrap();
         let script = fs::read_to_string(&worker).unwrap().replace(
