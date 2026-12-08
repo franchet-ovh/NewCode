@@ -4,13 +4,16 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
+export FOCUS_LOCAL_BUILD_TIMESTAMP
+FOCUS_LOCAL_BUILD_TIMESTAMP="$(python3 -c 'from datetime import datetime, timezone; print(datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"))')"
+
 destination="${HOME:?HOME must be set}/.local/share/focus-editor"
 if [[ $(uname -s) == Darwin ]]; then
     destination="$HOME/Library/Application Support/focus-editor"
 fi
 printf 'Installing editor and addons into %s\n' "$destination"
 
-cargo build --release --bins --target-dir target
+cargo build --locked --release --bins --target-dir target
 
 install -d "$destination/bin"
 install -m 755 target/release/focus-editor "$destination/bin/focus-editor"

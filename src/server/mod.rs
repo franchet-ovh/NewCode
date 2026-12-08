@@ -32,7 +32,7 @@ Examples:
         return Ok(());
     }
     if args.version {
-        println!("focus-editor-server {}", env!("CARGO_PKG_VERSION"));
+        println!("focus-editor-server {}", crate::display_version());
         return Ok(());
     }
     crate::updates::apply_at_startup();

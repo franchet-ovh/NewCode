@@ -256,7 +256,7 @@ impl EditorApp {
                                     ui.label(format!(
                                         "{} open files · v{}",
                                         self.open_files.len(),
-                                        env!("CARGO_PKG_VERSION")
+                                        crate::display_version()
                                     ));
                                 });
                         },

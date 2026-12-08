@@ -423,6 +423,7 @@ pub(super) fn prepare_archive_for_target(
     let receipt = if let Some((package, release)) = expected {
         if manifest.id != package.id
             || manifest.version != package.version
+            || manifest.local_build.is_some()
             || manifest.protocol != package.protocol
             || manifest.editor_version_req != package.editor_version_req
             || manifest.target.as_deref() != Some(&package.target)
@@ -469,7 +470,7 @@ pub(super) fn commit(root: &Path, prepared: Prepared) -> Result<(Manifest, Recei
     {
         return Err("Addon installation must not be a symlink".into());
     }
-    let version = release_name(&prepared.manifest.version)?;
+    let version = release_name(&prepared.manifest.display_version())?;
     let stage = prepared.stage.path();
     let payload = prepared.payload();
     let aliases = aliases_in(&payload)?;
@@ -514,7 +515,7 @@ pub(super) fn commit(root: &Path, prepared: Prepared) -> Result<(Manifest, Recei
             && let Ok(previous) =
                 super::installation::load_package_manifest(&target, self::target())
             && previous.id == *id
-            && let Ok(old_version) = release_name(&previous.version)
+            && let Ok(old_version) = release_name(&previous.display_version())
             && old_version != version
         {
             copy_payload(&target, &layout.join(old_version), &previous)?;
@@ -912,6 +913,37 @@ mod tests {
         assert!(!target.join("v2").exists());
         assert!(target.join("new-icon.png").symlink_metadata().is_err());
         assert_eq!(fs::read(receipt).unwrap(), old_receipt);
+    }
+
+    #[test]
+    fn timestamped_builds_of_the_same_version_install_as_distinct_releases() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("addons/fixture");
+        let fixture = source("0.8.2");
+        let manifest = fixture.path().join("addon.toml");
+        let base_definition = fs::read_to_string(&manifest).unwrap();
+        for timestamp in ["20261208T143052123456Z", "20261208T143053123456Z"] {
+            fs::write(
+                &manifest,
+                format!("{base_definition}\nlocal_build='{timestamp}'\n"),
+            )
+            .unwrap();
+            fs::write(fixture.path().join("program"), timestamp).unwrap();
+            install(root.path(), fixture.path());
+
+            let active = super::super::installation::load_installed_manifest(&directory).unwrap();
+            assert_eq!(active.version, "0.8.2");
+            assert_eq!(active.display_version(), format!("0.8.2+local.{timestamp}"));
+            assert_eq!(
+                fs::read_to_string(directory.join("program")).unwrap(),
+                timestamp
+            );
+        }
+        assert!(
+            directory
+                .join("v0.8.2+local.20261208T143052123456Z/program")
+                .is_file()
+        );
     }
 
     #[test]

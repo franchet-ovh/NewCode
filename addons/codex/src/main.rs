@@ -116,7 +116,7 @@ fn main() {
         return;
     }
     if std::env::args().any(|arg| arg == "--version") {
-        println!("focus-addon-codex {}", env!("CARGO_PKG_VERSION"));
+        println!("focus-addon-codex {}", ADDON_BUILD_VERSION);
         return;
     }
     if let Some(result) = focus_addon_support::container::entry() {

@@ -25,6 +25,13 @@ mod workspaces;
 #[cfg(test)]
 use eframe::egui;
 
+fn display_version() -> std::borrow::Cow<'static, str> {
+    focus_addon_sdk::version_with_local_build(
+        env!("CARGO_PKG_VERSION"),
+        option_env!("FOCUS_LOCAL_BUILD_TIMESTAMP"),
+    )
+}
+
 pub fn editor_main() -> Result<(), Box<dyn std::error::Error>> {
     let result = run();
     terminal::finish_shutdown();
@@ -79,7 +86,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if arguments.version {
-        println!("focus-editor {}", env!("CARGO_PKG_VERSION"));
+        println!("focus-editor {}", display_version());
         return Ok(());
     }
     updates::apply_at_startup();
@@ -108,7 +115,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     logging::init(&arguments)?;
     log::debug!("Launch arguments validated");
-    log::info!("Application starting version={}", env!("CARGO_PKG_VERSION"));
+    log::info!("Application starting version={}", display_version());
     if arguments.headless {
         browser::run_headless(&arguments)?;
     } else if !arguments.ui {

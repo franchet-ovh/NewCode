@@ -2,6 +2,7 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=addon.toml");
+    println!("cargo:rerun-if-env-changed=FOCUS_LOCAL_BUILD_TIMESTAMP");
     println!("cargo:rerun-if-changed=../../scripts/addon-info.rs");
     let source = fs::read_to_string("addon.toml").expect("read addon.toml");
     let source: toml::Table = toml::from_str(&source).expect("parse addon.toml");
@@ -20,6 +21,14 @@ fn main() {
             "Addon target differs from build target"
         );
     }
+    let display_version = if let Ok(timestamp) = env::var("FOCUS_LOCAL_BUILD_TIMESTAMP") {
+        let separator = if version.contains('+') { "." } else { "+" };
+        let display = format!("{version}{separator}local.{timestamp}");
+        manifest["local_build"] = timestamp.into();
+        display
+    } else {
+        version.clone()
+    };
     manifest["version"] = version.into();
     manifest["target"] = target.into();
     let info = serde_json::json!({"schema": 1, "manifest": manifest}).to_string();
@@ -33,6 +42,7 @@ fn main() {
 #[cfg_attr(target_os = "linux", unsafe(link_section = ".focus_addon"))]
 #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__focus_addon"))]
 static ADDON_INFO: [u8; {len}] = {bytes};
+const ADDON_BUILD_VERSION: &str = {display_version:?};
 
 fn print_addon_info() -> bool {{
     if !std::env::args_os().nth(1).is_some_and(|arg| arg == "--info") {{

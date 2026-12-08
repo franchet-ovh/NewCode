@@ -126,6 +126,11 @@ fn validate_manifest(
     {
         return Err("Addon ID must contain letters, digits, - or _".into());
     }
+    if manifest.local_build.as_deref().is_some_and(|timestamp| {
+        timestamp.is_empty() || semver::BuildMetadata::new(timestamp).is_err()
+    }) {
+        return Err("Invalid local addon build timestamp".into());
+    }
     focus_addon_sdk::check_compatibility(
         manifest.editor_version_req.as_deref(),
         manifest.protocol,
@@ -204,7 +209,7 @@ pub(crate) fn load_installed_manifest(directory: &Path) -> Result<Manifest, Stri
     let payload = packages::active_payload(directory)?;
     let manifest = load_package_manifest(&payload, packages::target())?;
     if payload != directory {
-        let version = format!("v{}", manifest.version);
+        let version = format!("v{}", manifest.display_version());
         if payload
             .file_name()
             .is_none_or(|name| name != version.as_str())

@@ -321,7 +321,7 @@ fn main() {
         return;
     }
     if std::env::args().any(|arg| arg == "--version") {
-        println!("focus-addon-agents {}", env!("CARGO_PKG_VERSION"));
+        println!("focus-addon-agents {}", ADDON_BUILD_VERSION);
         return;
     }
     if let Err(error) = runner::run(App::default()) {

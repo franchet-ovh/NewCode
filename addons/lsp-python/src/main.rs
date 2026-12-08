@@ -4,5 +4,5 @@ fn main() {
     if print_addon_info() {
         return;
     }
-    focus_language_addon::run("python", env!("CARGO_PKG_VERSION"));
+    focus_language_addon::run("python", ADDON_BUILD_VERSION);
 }

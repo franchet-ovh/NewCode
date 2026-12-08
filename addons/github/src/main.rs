@@ -507,7 +507,7 @@ fn main() {
         return;
     }
     if std::env::args().any(|argument| argument == "--version") {
-        println!("focus-addon-github {}", env!("CARGO_PKG_VERSION"));
+        println!("focus-addon-github {}", ADDON_BUILD_VERSION);
         return;
     }
     if let Err(error) = run() {
