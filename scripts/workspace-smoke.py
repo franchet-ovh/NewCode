@@ -36,7 +36,13 @@ def run(binary, browser):
         for name in ["DISPLAY", "WAYLAND_DISPLAY", "FOCUS_EDITOR_SERVER_USERNAME", "FOCUS_EDITOR_SERVER_PASSWORD"]:
             environment.pop(name, None)
         config = root / "server.toml"
-        config.write_text("username='smoke'\npassword='fixture-password'\n")
+        # Argon2id verifier for the fixture password above.
+        config.write_text(
+            "username = 'smoke'\npassword_hash = '"
+            "$argon2id$v=19$m=19456,t=2,p=1$WyxIe8hgZeGvMkAZ4ee3UQ"
+            "$BxLhVzXIKyvN3Uj49BP7743VOmfW+XU6oyQLGrdKd5A'\n"
+        )
+        config.chmod(0o600)
         def launch(arguments, env):
             log = (root / f"process-{len(logs)}.log").open("w+")
             logs.append(log)

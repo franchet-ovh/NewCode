@@ -1,3 +1,4 @@
+use super::auth::{self, Credentials};
 use std::ffi::OsString;
 
 mod init;
@@ -11,6 +12,7 @@ pub(super) struct Arguments {
     pub version: bool,
     pub help: bool,
     pub init: bool,
+    pub hash_password: bool,
 }
 impl Arguments {
     pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
@@ -30,11 +32,15 @@ impl Arguments {
                 result.init = true;
                 continue;
             }
+            if text == "--hash-password" {
+                result.hash_password = true;
+                continue;
+            }
             let (name, inline) = text
                 .split_once('=')
                 .map_or((text.as_ref(), None), |(name, value)| (name, Some(value)));
             if !matches!(name, "--bind" | "--port" | "--config" | "--log-level") {
-                return Err(format!("Unknown server argument: {name}"));
+                return Err("Unknown server argument. Use --help to list supported options".into());
             }
             let value = match inline {
                 Some(value) => OsString::from(value),
@@ -78,6 +84,17 @@ impl Arguments {
                 }
             }
         }
+        if result.hash_password
+            && (result.init
+                || result.bind.is_some()
+                || result.port.is_some()
+                || result.config.is_some()
+                || result.level.is_some()
+                || result.help
+                || result.version)
+        {
+            return Err("--hash-password must be used on its own".into());
+        }
         if result.init
             && (result.bind.is_some()
                 || result.port.is_some()
@@ -91,40 +108,36 @@ impl Arguments {
     }
 }
 
-use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use serde::{Deserialize, de::IgnoredAny};
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
 };
-use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 #[derive(Default, Deserialize)]
 struct FileConfig {
     bind: Option<IpAddr>,
     port: Option<u16>,
     username: Option<String>,
-    password: Option<String>,
+    #[serde(rename = "password")]
+    legacy_password: Option<IgnoredAny>,
+    password_hash: Option<String>,
 }
 
 const DEFAULT_BIND: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 const DEFAULT_PORT: u16 = 8999;
-const INVALID_CONFIG: &str =
-    "Invalid server configuration; check TOML syntax and bind, port, username, and password fields";
+const INVALID_CONFIG: &str = "Invalid server configuration. Check TOML syntax and the bind, port, username, and password_hash fields";
+const LEGACY_PASSWORD: &str = "Replace the plaintext password field in server.toml with password_hash. Run focus-editor-server --hash-password to generate a verifier";
 
 fn valid_username(value: &str) -> bool {
     !value.is_empty() && !value.contains(':')
 }
 
-fn valid_password(value: &str) -> bool {
-    !value.is_empty()
-}
-
 pub(crate) struct Config {
     pub address: SocketAddr,
-    authorization: [u8; 32],
+    credentials: Credentials,
 }
 
 impl Config {
@@ -144,7 +157,7 @@ impl Config {
     pub fn load(args: &Arguments) -> Result<Self, Box<dyn std::error::Error>> {
         let path = Self::path(args)?;
         let text = match std::fs::read_to_string(&path) {
-            Ok(text) => Some(text),
+            Ok(text) => Some(Zeroizing::new(text)),
             Err(error) if error.kind() == io::ErrorKind::NotFound && args.config.is_none() => None,
             Err(error) => {
                 return Err(format!(
@@ -157,8 +170,8 @@ impl Config {
         };
         // TOML errors can include the source line, which might contain a password.
         let file = text
-            .as_deref()
-            .map(toml::from_str::<FileConfig>)
+            .as_ref()
+            .map(|text| toml::from_str::<FileConfig>(text))
             .transpose()
             .map_err(|_| INVALID_CONFIG)?
             .unwrap_or_default();
@@ -173,54 +186,55 @@ impl Config {
     fn resolve(
         args: &Arguments,
         file: FileConfig,
-        username: Option<String>,
-        password: Option<String>,
+        env_username: Option<String>,
+        env_password: Option<String>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let username = username
+        if env_password.is_none() && file.legacy_password.is_some() {
+            return Err(LEGACY_PASSWORD.into());
+        }
+        let username = env_username
             .or(file.username)
             .filter(|value| valid_username(value))
             .ok_or(
                 "Set a nonempty server username in server.toml or FOCUS_EDITOR_SERVER_USERNAME",
             )?;
-        let password = password
-            .or(file.password)
-            .filter(|value| valid_password(value))
-            .ok_or("Set a server password in server.toml or FOCUS_EDITOR_SERVER_PASSWORD")?;
-        let authorization = Sha256::digest(format!(
-            "Basic {}",
-            STANDARD.encode(format!("{username}:{password}"))
-        ))
-        .into();
+        let password_hash = if let Some(password) = env_password {
+            let password = Zeroizing::new(password);
+            if password.is_empty() {
+                return Err("Set a nonempty FOCUS_EDITOR_SERVER_PASSWORD".into());
+            }
+            auth::hash_password(password.as_bytes())?
+        } else {
+            let value = file.password_hash.ok_or(
+                "Set password_hash in server.toml using focus-editor-server --hash-password, or set FOCUS_EDITOR_SERVER_PASSWORD",
+            )?;
+            auth::parse_hash(&value)?
+        };
         Ok(Self {
             address: SocketAddr::new(
                 args.bind.or(file.bind).unwrap_or(DEFAULT_BIND),
                 args.port.or(file.port).unwrap_or(DEFAULT_PORT),
             ),
-            authorization,
+            credentials: Credentials::new(username, password_hash)?,
         })
     }
 
     pub fn authorized(&self, value: &str) -> bool {
-        let digest: [u8; 32] = Sha256::digest(value.as_bytes()).into();
-        bool::from(digest.ct_eq(&self.authorization))
+        self.credentials.authorized(value)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    fn basic(credentials: &str) -> String {
+        format!("Basic {}", STANDARD.encode(credentials))
+    }
+
     #[test]
     fn credentials_defaults_and_precedence() {
-        let config = Config::resolve(
-            &Arguments::default(),
-            FileConfig::default(),
-            Some("user".into()),
-            Some("secret".into()),
-        )
-        .unwrap();
-        assert_eq!(config.address.to_string(), "0.0.0.0:8999");
-        assert!(config.authorized(&format!("Basic {}", STANDARD.encode("user:secret"))));
-        assert!(!config.authorized("Basic invalid"));
         let args = Arguments {
             bind: Some("127.0.0.1".parse().unwrap()),
             port: Some(9001),
@@ -230,13 +244,53 @@ mod tests {
             bind: Some("0.0.0.0".parse().unwrap()),
             port: Some(9000),
             username: Some("file".into()),
-            password: Some("file".into()),
+            password_hash: Some(auth::hash_password(b"file-password").unwrap().to_string()),
+            ..Default::default()
         };
+        let username_override = Config::resolve(
+            &Arguments::default(),
+            FileConfig {
+                username: file.username.clone(),
+                password_hash: file.password_hash.clone(),
+                ..Default::default()
+            },
+            Some("override-user".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(username_override.address.to_string(), "0.0.0.0:8999");
+        assert!(username_override.authorized(&basic("override-user:file-password")));
+        assert!(!username_override.authorized(&basic("file:file-password")));
+
         let config =
             Config::resolve(&args, file, Some("env".into()), Some("override".into())).unwrap();
         assert_eq!(config.address.to_string(), "127.0.0.1:9001");
-        assert!(config.authorized(&format!("Basic {}", STANDARD.encode("env:override"))));
+        assert!(config.authorized(&basic("env:override")));
+        assert!(!config.authorized(&basic("env:file-password")));
+    }
+
+    #[test]
+    fn missing_malformed_and_legacy_passwords_have_safe_diagnostics() {
+        const SECRET: &str = "private-test-value";
         assert!(Config::resolve(&Arguments::default(), FileConfig::default(), None, None).is_err());
+        for (setting, expected) in [
+            ("".to_owned(), "Set password_hash"),
+            (format!("password_hash = '{SECRET}'"), "valid Argon2id"),
+            (format!("password = '{SECRET}'"), "Replace the plaintext"),
+        ] {
+            let file = toml::from_str(&format!("username = 'user'\n{setting}")).unwrap();
+            let Err(error) = Config::resolve(&Arguments::default(), file, None, None) else {
+                panic!("Unexpectedly accepted server configuration");
+            };
+            assert!(error.to_string().contains(expected));
+            assert!(!error.to_string().contains(SECRET));
+        }
+
+        let legacy = toml::from_str("username = 'file'\npassword = 'legacy'").unwrap();
+        let config =
+            Config::resolve(&Arguments::default(), legacy, None, Some("override".into())).unwrap();
+        assert!(config.authorized(&basic("file:override")));
+        assert!(!config.authorized(&basic("file:legacy")));
     }
 }
 
@@ -294,5 +348,14 @@ mod argument_tests {
             assert!(Arguments::parse(["--init", option].map(Into::into)).is_err());
         }
         assert!(Arguments::parse(["--config", "--init"].map(Into::into)).is_err());
+    }
+
+    #[test]
+    fn hash_password_accepts_no_other_arguments() {
+        let args = Arguments::parse(["--hash-password"].map(Into::into)).unwrap();
+        assert!(args.hash_password);
+        for option in ["--init", "--help", "--config=server.toml", "unexpected"] {
+            assert!(Arguments::parse(["--hash-password", option].map(Into::into)).is_err());
+        }
     }
 }

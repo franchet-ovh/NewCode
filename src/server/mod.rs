@@ -1,4 +1,5 @@
 //! An authenticated gateway to private, independently owned editor sessions.
+mod auth;
 mod config;
 mod discovery;
 mod workspaces;
@@ -14,6 +15,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 Usage: focus-editor-server [OPTIONS]
        focus-editor-server --init [--config PATH]
+       focus-editor-server --hash-password
 
 Options:
   --bind IP          Bind address (default: 0.0.0.0)
@@ -21,6 +23,7 @@ Options:
   --config PATH      Read or initialize this server TOML file
   --log-level LEVEL  trace, debug, info, warn, error, or off
   --init             Prompt for configuration and save it without starting the server
+  --hash-password    Prompt for a password and print its Argon2id verifier
   -V, --version      Print version
   -h, --help         Print this help
 
@@ -29,7 +32,7 @@ Default configuration file:
   Linux: $XDG_CONFIG_HOME/focus-editor/server.toml (~/.config if unset)
   macOS: ~/Library/Application Support/focus-editor/server.toml
 
-The TOML file accepts bind, port, username, and password. Credentials are required
+The TOML file accepts bind, port, username, and password_hash. Credentials are required
 and have no defaults. CLI --bind and --port override the file. Environment variables
 FOCUS_EDITOR_SERVER_USERNAME and FOCUS_EDITOR_SERVER_PASSWORD override file credentials.
 --log-level overrides RUST_LOG (default: warn,focus_editor=info).
@@ -42,6 +45,10 @@ Examples:
     }
     if args.init {
         return config::Config::initialize(&args);
+    }
+    if args.hash_password {
+        println!("{}", auth::prompt_hash(None)?);
+        return Ok(());
     }
     if args.version {
         println!("focus-editor-server {}", crate::display_version());

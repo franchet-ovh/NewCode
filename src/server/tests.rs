@@ -30,9 +30,10 @@ fn authenticated_catalog_and_private_proxy() {
     }
     let root = tempfile::tempdir().unwrap();
     let config_path = root.path().join("server.toml");
+    let password_hash = auth::hash_password(b"test-password").unwrap();
     std::fs::write(
         &config_path,
-        "username = 'smoke'\npassword = 'test-password'\n",
+        format!("username = 'smoke'\npassword_hash = '{password_hash}'\n"),
     )
     .unwrap();
     let config = config::Config::load(&config::Arguments {
@@ -147,6 +148,15 @@ fn authenticated_catalog_and_private_proxy() {
         );
     }
     let catalog = get("/api/editors").send().unwrap().text().unwrap();
+    assert_eq!(
+        client
+            .get(format!("{origin}/api/editors"))
+            .basic_auth("smoke", Some("wrong-password"))
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
     let parsed: serde_json::Value = serde_json::from_str(&catalog).unwrap();
     assert_eq!(parsed[0]["id"], id);
     assert_eq!(parsed[0]["mode"], "native");
