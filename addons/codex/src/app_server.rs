@@ -57,10 +57,15 @@ impl LaunchSecurity {
         }
     }
 
-    fn command(self) -> Result<Command, String> {
+    pub(crate) fn validate(self) -> Result<(), String> {
         if matches!(self, Self::Invalid) {
             return Err("Invalid Launch security setting. Choose a mode in Addons → Codex → Workspace settings, then restart the addon.".into());
         }
+        Ok(())
+    }
+
+    fn command(self) -> Result<Command, String> {
+        self.validate()?;
         let mut command = Command::new("codex");
         command.args(["app-server", "--listen", "stdio://"]);
         if let Some(policy) = self.approval_policy() {

@@ -6,6 +6,7 @@ use std::{
     process::{Command, Stdio},
 };
 
+use crate::app_server::LaunchSecurity;
 use focus_addon_support::agent::{emit, plan_schema, prompt, schema, validate};
 fn plan_turn(input: &AgentWorkerInput, thread: &str) -> Value {
     json!({"threadId":thread,"approvalPolicy":"never","sandboxPolicy":{"type":"readOnly"},
@@ -18,7 +19,7 @@ fn run_plan(input: &AgentWorkerInput) -> Result<(), String> {
     let mut server = crate::app_server::AppServer::spawn(
         Some(&cwd),
         egui::Context::default(),
-        crate::app_server::LaunchSecurity::UseConfig,
+        LaunchSecurity::UseConfig,
     )?;
     plan_session(input, &mut server, &cwd, &mut emit)
 }
@@ -120,21 +121,26 @@ fn plan_session(
         thread::sleep(Duration::from_millis(25));
     }
 }
-fn configure(command: &mut Command, input: &AgentWorkerInput) {
+fn implementation_command(input: &AgentWorkerInput) -> Result<Command, String> {
+    let security = LaunchSecurity::from_state(&input.settings);
+    security.validate()?;
+    let sandbox = security.sandbox_mode().unwrap_or("workspace-write");
+    let mut command = Command::new("codex");
     command.args([
         "exec",
         "--json",
         "--sandbox",
-        "workspace-write",
+        sandbox,
         "-c",
         "approval_policy=\"never\"",
-        "-c",
-        "sandbox_workspace_write.network_access=true",
     ]);
-    command.arg("-c").arg(format!(
-        "sandbox_workspace_write.writable_roots={}",
-        serde_json::to_string(&input.writable_roots).unwrap()
-    ));
+    if sandbox == "workspace-write" {
+        command.args(["-c", "sandbox_workspace_write.network_access=true"]);
+        command.arg("-c").arg(format!(
+            "sandbox_workspace_write.writable_roots={}",
+            serde_json::to_string(&input.writable_roots).unwrap()
+        ));
+    }
     command
         .arg("--output-schema")
         .arg(input.directory.join("result-schema.json"));
@@ -158,6 +164,7 @@ fn configure(command: &mut Command, input: &AgentWorkerInput) {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    Ok(command)
 }
 pub fn run() -> Result<(), String> {
     let input: AgentWorkerInput =
@@ -165,6 +172,7 @@ pub fn run() -> Result<(), String> {
     if input.session.selection.mode == "plan" {
         return run_plan(&input);
     }
+    let mut command = implementation_command(&input)?;
     std::fs::write(
         input.directory.join("result-schema.json"),
         schema().to_string(),
@@ -175,8 +183,6 @@ pub fn run() -> Result<(), String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => return Err(format!("Cannot clear previous agent result: {error}")),
     }
-    let mut command = Command::new("codex");
-    configure(&mut command, &input);
     let mut child = command
         .spawn()
         .map_err(|e| format!("Cannot start codex exec: {e}"))?;
@@ -239,32 +245,69 @@ mod tests {
                 prompt: "issue".into(),
             },
         };
-        let mut command = Command::new("codex");
-        configure(&mut command, &input);
-        let args: Vec<_> = command
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(args.contains(&"approval_policy=\"never\"".into()));
-        assert!(args.contains(&"workspace-write".into()));
-        assert!(args.contains(&"sandbox_workspace_write.network_access=true".into()));
-        assert!(args.iter().any(|a| a.contains("/tmp/repo/.git")));
-        assert!(!args.iter().any(|a| a.contains("danger")));
+        for (settings, sandbox) in [
+            (Value::Null, "workspace-write"),
+            (json!({"launch_security": ""}), "workspace-write"),
+            (
+                json!({"launch_security": "no-approvals"}),
+                "workspace-write",
+            ),
+            (
+                json!({"launch_security": "workspace-write"}),
+                "workspace-write",
+            ),
+            (
+                json!({"launch_security": "full-access"}),
+                "danger-full-access",
+            ),
+        ] {
+            let mut input = AgentWorkerInput {
+                settings,
+                ..input.clone()
+            };
+            for resume in [None, Some("session-42".into())] {
+                input.resume = resume;
+                let command = implementation_command(&input).unwrap();
+                let args: Vec<_> = command
+                    .get_args()
+                    .map(|arg| arg.to_str().unwrap())
+                    .collect();
+                assert_eq!(
+                    &args[..6],
+                    &[
+                        "exec",
+                        "--json",
+                        "--sandbox",
+                        sandbox,
+                        "-c",
+                        "approval_policy=\"never\""
+                    ]
+                );
+                let scoped = sandbox == "workspace-write";
+                assert_eq!(
+                    args.contains(&"sandbox_workspace_write.network_access=true"),
+                    scoped
+                );
+                assert_eq!(
+                    args.iter().any(|arg| arg.contains("/tmp/repo/.git")),
+                    scoped
+                );
+                if input.resume.is_some() {
+                    assert_eq!(&args[args.len() - 3..], &["resume", "session-42", "-"]);
+                }
+            }
+        }
+        let invalid = AgentWorkerInput {
+            settings: json!({"launch_security": "invalid"}),
+            ..input
+        };
+        assert!(implementation_command(&invalid).is_err());
         assert_eq!(schema()["additionalProperties"], false);
-        let mut input = input;
-        input.resume = Some("session-42".into());
-        let mut resumed = Command::new("codex");
-        configure(&mut resumed, &input);
-        let args: Vec<_> = resumed
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(&args[args.len() - 3..], &["resume", "session-42", "-"]);
     }
     #[test]
     fn planner_uses_native_plan_mode_and_read_only_policy() {
         let input = AgentWorkerInput {
-            settings: Value::Null,
+            settings: json!({"launch_security": "full-access"}),
             resume: None,
             directory: "/tmp/job".into(),
             skill: "/tmp/job/skills/solve-issue/SKILL.md".into(),

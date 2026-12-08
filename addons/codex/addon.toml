@@ -17,7 +17,7 @@ environment = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PRO
 key = "launch_security"
 label = "Launch security"
 placeholder = "Use Codex configuration"
-description = "Full access disables the Codex sandbox. Use Codex configuration and No approval prompts can restore the sandbox saved with a resumed session."
+description = "Full access disables the Codex sandbox for foreground sessions and background implementation jobs. Background planning stays read-only. Use Codex configuration and No approval prompts can restore the sandbox saved with a resumed session."
 options = [
     { value = "no-approvals", label = "No approval prompts" },
     { value = "workspace-write", label = "Workspace write without approvals" },
