@@ -200,6 +200,29 @@ fn validate_manifest(
     Ok(())
 }
 
+pub(crate) fn load_installed_manifest(directory: &Path) -> Result<Manifest, String> {
+    let payload = packages::active_payload(directory)?;
+    let manifest = load_package_manifest(&payload, packages::target())?;
+    if payload != directory {
+        let version = format!("v{}", manifest.version);
+        if payload
+            .file_name()
+            .is_none_or(|name| name != version.as_str())
+        {
+            return Err("Active addon release does not match its version".into());
+        }
+        for asset in [&manifest.executable, &manifest.icon] {
+            let alias = asset.components().next().ok_or("Missing addon asset")?;
+            if !fs::read_link(directory.join(alias))
+                .is_ok_and(|link| link == Path::new(".current").join(alias))
+            {
+                return Err("Active addon asset link is missing or invalid".into());
+            }
+        }
+    }
+    Ok(manifest)
+}
+
 impl Addons {
     pub fn discover(&mut self, enabled: &BTreeMap<String, bool>) {
         self.notice = None;
@@ -217,7 +240,7 @@ impl Addons {
                 {
                     continue;
                 }
-                match load_package_manifest(&path, packages::target()) {
+                match load_installed_manifest(&path) {
                     Ok(manifest) if path.file_name().is_some_and(|n| n == manifest.id.as_str()) => {
                         let enabled = enabled
                             .get(&manifest.id)

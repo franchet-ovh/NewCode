@@ -242,6 +242,8 @@ Each addon declares `editor_version_req` using Cargo/Rust SemVer requirement syn
 
 Addon binaries expose their build metadata as JSON with `--info`. Addon archives that require Focus Editor 0.7.6 or newer can ship that metadata in the executable and omit `addon.toml`. Addon Management reads the embedded metadata without launching the addon, including for container packages built for a different platform. Packages that support older editors retain the TOML file.
 
+Installed addon releases live under `<root>/addons/<id>/v<version>/`. The executable keeps its usual path under `<root>/addons/<id>/` through a symlink. An upgrade switches the active release and restarts the addon. Previous releases are retained until the addon is uninstalled.
+
 Installation and updates are manual. **Install local addon…** accepts a trusted `addon.toml` or standalone addon `.tar.gz`. Downloads, checksum checks, extraction, and replacement run in the background. Failed replacements restore the previous installation; an interrupted replacement is recovered on discovery. Updating restarts only the affected addon, and another editor instance using it prevents replacement. **Rescan installed** finds packages installed outside the editor. Installation does not load code from the open repository.
 
 Installed addons live beside the logs directory:

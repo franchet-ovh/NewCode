@@ -7,6 +7,7 @@ use std::{
     collections::HashSet,
     fs::{self, File},
     io::Write,
+    os::unix::fs::symlink,
     path::{Component, Path, PathBuf},
 };
 
@@ -30,7 +31,131 @@ struct Transaction {
     stage: String,
     had_previous: bool,
     had_receipt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    switch: Option<ReleaseSwitch>,
 }
+
+#[derive(Serialize, Deserialize)]
+struct ReleaseSwitch {
+    previous: String,
+    next: String,
+    had_release: bool,
+    added_aliases: Vec<String>,
+}
+
+const CURRENT: &str = ".current";
+
+fn release_name(version: &str) -> Result<String, String> {
+    if version.is_empty()
+        || version.len() > 200
+        || !version
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".+_-".contains(&c))
+    {
+        return Err("Invalid addon release version".into());
+    }
+    Ok(format!("v{version}"))
+}
+
+fn is_release_name(name: &str) -> bool {
+    name.strip_prefix('v')
+        .is_some_and(|version| release_name(version).is_ok())
+}
+
+fn alias_destination(alias: &str) -> PathBuf {
+    Path::new(CURRENT).join(alias)
+}
+
+fn valid_alias(alias: &str) -> bool {
+    alias != CURRENT
+        && Path::new(alias)
+            .file_name()
+            .is_some_and(|name| name == alias)
+}
+
+fn current_release(directory: &Path) -> Result<Option<String>, String> {
+    let release = match fs::read_link(directory.join(CURRENT)) {
+        Ok(release) => release,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Invalid active addon release: {error}")),
+    };
+    let release = release
+        .to_str()
+        .filter(|name| is_release_name(name))
+        .ok_or("Invalid active addon release path")?;
+    check_release_directory(&directory.join(release))?;
+    if !directory.join(release).is_dir() {
+        return Err("Active addon release is missing".into());
+    }
+    Ok(Some(release.to_owned()))
+}
+
+fn check_release_directory(path: &Path) -> Result<bool, String> {
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => Err("Addon release path is not a real directory".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub(super) fn active_payload(directory: &Path) -> Result<PathBuf, String> {
+    Ok(match current_release(directory)? {
+        Some(release) => directory.join(release),
+        None => directory.to_owned(),
+    })
+}
+
+fn switch_current(directory: &Path, stage: &Path, version: &str) -> Result<(), String> {
+    let link = stage.join("current-link");
+    if link.symlink_metadata().is_ok() {
+        fs::remove_file(&link).map_err(|e| e.to_string())?;
+    }
+    symlink(version, &link).map_err(|e| e.to_string())?;
+    fs::rename(link, directory.join(CURRENT)).map_err(|e| e.to_string())
+}
+
+fn aliases_in(payload: &Path) -> Result<Vec<String>, String> {
+    fs::read_dir(payload)
+        .map_err(|e| e.to_string())?
+        .map(|entry| {
+            let alias = entry.map_err(|e| e.to_string())?.file_name();
+            alias
+                .into_string()
+                .ok()
+                .filter(|alias| valid_alias(alias))
+                .ok_or_else(|| "Invalid addon asset name for a versioned installation".into())
+        })
+        .collect()
+}
+
+fn restore_release(directory: &Path, stage: &Path, switch: &ReleaseSwitch) -> Result<(), String> {
+    if !is_release_name(&switch.previous)
+        || !is_release_name(&switch.next)
+        || !switch.added_aliases.iter().all(|name| valid_alias(name))
+    {
+        return Err("Invalid interrupted addon release switch".into());
+    }
+    let release = directory.join(&switch.next);
+    let backup = stage.join("previous-release");
+    if check_release_directory(&backup)? {
+        if check_release_directory(&release)? {
+            fs::remove_dir_all(&release).map_err(|e| e.to_string())?;
+        }
+        fs::rename(backup, &release).map_err(|e| e.to_string())?;
+    } else if !switch.had_release && check_release_directory(&release)? {
+        fs::remove_dir_all(&release).map_err(|e| e.to_string())?;
+    }
+    switch_current(directory, stage, &switch.previous)?;
+    for alias in &switch.added_aliases {
+        let path = directory.join(alias);
+        if fs::read_link(&path).is_ok_and(|link| link == alias_destination(alias)) {
+            fs::remove_file(path).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 fn transaction_path(root: &Path, id: &str) -> PathBuf {
     root.join("addons/.transactions").join(format!("{id}.json"))
 }
@@ -65,7 +190,9 @@ fn restore(root: &Path, transaction: &Transaction) -> Result<(), String> {
     {
         return Err("Interrupted addon transaction contains a symlink".into());
     }
-    if backup.exists() {
+    if let Some(switch) = &transaction.switch {
+        restore_release(&target, &stage, switch)?;
+    } else if backup.exists() {
         if target.exists() {
             fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
         }
@@ -161,34 +288,20 @@ fn staging(root: &Path) -> Result<tempfile::TempDir, String> {
     Ok(stage)
 }
 pub(super) fn prepare_local(root: &Path, source: &Path) -> Result<Prepared, String> {
-    let manifest = load_manifest(source)?;
+    let directory = active_payload(source.parent().ok_or("Missing addon directory")?)?;
+    let manifest =
+        load_manifest(&directory.join(source.file_name().ok_or("Missing addon manifest name")?))?;
+    prepare_directory(root, &directory, manifest)
+}
+
+pub(super) fn prepare_directory(
+    root: &Path,
+    source: &Path,
+    manifest: Manifest,
+) -> Result<Prepared, String> {
     check_manifest(&manifest)?;
     let stage = staging(root)?;
-    let from = source.parent().ok_or("Missing addon directory")?;
-    let mut assets = vec![
-        PathBuf::from("addon.toml"),
-        manifest.executable.clone(),
-        manifest.icon.clone(),
-    ];
-    for optional in ["LICENSE", "THIRD_PARTY_NOTICES.txt"] {
-        if from.join(optional).is_file() {
-            assets.push(optional.into());
-        }
-    }
-    for relative in assets {
-        let input = from.join(&relative);
-        if input
-            .symlink_metadata()
-            .map_err(|e| e.to_string())?
-            .file_type()
-            .is_symlink()
-        {
-            return Err("Addon assets must not be symlinks".into());
-        }
-        let output = stage.path().join("payload").join(relative);
-        fs::create_dir_all(output.parent().unwrap()).map_err(|e| e.to_string())?;
-        fs::copy(input, output).map_err(|e| e.to_string())?;
-    }
+    copy_payload(source, &stage.path().join("payload"), &manifest)?;
     Ok(Prepared {
         manifest,
         receipt: Receipt {
@@ -199,6 +312,35 @@ pub(super) fn prepare_local(root: &Path, source: &Path) -> Result<Prepared, Stri
         stage,
     })
 }
+
+fn copy_payload(source: &Path, destination: &Path, manifest: &Manifest) -> Result<(), String> {
+    let mut assets = HashSet::from([manifest.executable.clone(), manifest.icon.clone()]);
+    for optional in ["addon.toml", "LICENSE", "THIRD_PARTY_NOTICES.txt"] {
+        if source.join(optional).is_file() {
+            assets.insert(optional.into());
+        }
+    }
+    let canonical_source = source.canonicalize().map_err(|e| e.to_string())?;
+    for relative in assets {
+        let input = source.join(&relative);
+        if !input
+            .symlink_metadata()
+            .map_err(|e| e.to_string())?
+            .is_file()
+            || !input
+                .canonicalize()
+                .map_err(|e| e.to_string())?
+                .starts_with(&canonical_source)
+        {
+            return Err("Addon assets must be regular files within the package".into());
+        }
+        let output = destination.join(relative);
+        fs::create_dir_all(output.parent().unwrap()).map_err(|e| e.to_string())?;
+        fs::copy(input, output).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub(super) fn prepare_archive(
     root: &Path,
     path: &Path,
@@ -327,6 +469,59 @@ pub(super) fn commit(root: &Path, prepared: Prepared) -> Result<(Manifest, Recei
     {
         return Err("Addon installation must not be a symlink".into());
     }
+    let version = release_name(&prepared.manifest.version)?;
+    let stage = prepared.stage.path();
+    let payload = prepared.payload();
+    let aliases = aliases_in(&payload)?;
+    if aliases.contains(&version) {
+        return Err("Addon asset conflicts with its release directory".into());
+    }
+    let switch = if let Some(previous) = current_release(&target)? {
+        let mut added_aliases = Vec::new();
+        for alias in &aliases {
+            let path = target.join(alias);
+            match path.symlink_metadata() {
+                Ok(_)
+                    if fs::read_link(&path).is_ok_and(|link| link == alias_destination(alias)) =>
+                {
+                    ()
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "Addon asset conflicts with installed path: {alias}"
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    added_aliases.push(alias.clone())
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Some(ReleaseSwitch {
+            previous,
+            had_release: check_release_directory(&target.join(&version))?,
+            next: version.clone(),
+            added_aliases,
+        })
+    } else {
+        let layout = stage.join("layout");
+        fs::create_dir(&layout).map_err(|e| e.to_string())?;
+        symlink(&version, layout.join(CURRENT)).map_err(|e| e.to_string())?;
+        for alias in &aliases {
+            symlink(alias_destination(alias), layout.join(alias)).map_err(|e| e.to_string())?;
+        }
+        if target.is_dir()
+            && let Ok(previous) =
+                super::installation::load_package_manifest(&target, self::target())
+            && previous.id == *id
+            && let Ok(old_version) = release_name(&previous.version)
+            && old_version != version
+        {
+            copy_payload(&target, &layout.join(old_version), &previous)?;
+        }
+        fs::rename(&payload, layout.join(&version)).map_err(|e| e.to_string())?;
+        None
+    };
     let journal = Transaction {
         id: id.clone(),
         stage: prepared
@@ -341,6 +536,7 @@ pub(super) fn commit(root: &Path, prepared: Prepared) -> Result<(Manifest, Recei
             .join("addon-receipts")
             .join(format!("{id}.json"))
             .is_file(),
+        switch,
     };
     if journal.had_receipt {
         fs::copy(
@@ -351,11 +547,22 @@ pub(super) fn commit(root: &Path, prepared: Prepared) -> Result<(Manifest, Recei
     }
     write_transaction(root, &journal)?;
     let result = (|| -> Result<(), String> {
-        if journal.had_previous {
-            fs::rename(&target, prepared.stage.path().join("previous"))
-                .map_err(|e| e.to_string())?;
+        if let Some(switch) = &journal.switch {
+            let release = target.join(&version);
+            if switch.had_release {
+                fs::rename(&release, stage.join("previous-release")).map_err(|e| e.to_string())?;
+            }
+            fs::rename(&payload, release).map_err(|e| e.to_string())?;
+            for alias in &switch.added_aliases {
+                symlink(alias_destination(alias), target.join(alias)).map_err(|e| e.to_string())?;
+            }
+            switch_current(&target, stage, &version)?;
+        } else {
+            if journal.had_previous {
+                fs::rename(&target, stage.join("previous")).map_err(|e| e.to_string())?;
+            }
+            fs::rename(stage.join("layout"), &target).map_err(|e| e.to_string())?;
         }
-        fs::rename(prepared.stage.path().join("payload"), &target).map_err(|e| e.to_string())?;
         let receipts = root.join("addon-receipts");
         directory_checked(root, &receipts)?;
         let mut file = tempfile::NamedTempFile::new_in(&receipts).map_err(|e| e.to_string())?;
@@ -376,6 +583,17 @@ pub(super) fn commit(root: &Path, prepared: Prepared) -> Result<(Manifest, Recei
             ));
         }
         return Err(error);
+    }
+    // Remove compatibility links for assets that the new release no longer ships.
+    if let Ok(entries) = fs::read_dir(&target) {
+        for entry in entries.flatten() {
+            if let Some(alias) = entry.file_name().to_str().filter(|name| valid_alias(name))
+                && fs::read_link(entry.path()).is_ok_and(|link| link == alias_destination(alias))
+                && !entry.path().exists()
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
     Ok((prepared.manifest, prepared.receipt))
 }
@@ -598,6 +816,105 @@ mod tests {
         assert_eq!(fs::read_to_string(&state).unwrap(), "keep");
     }
     #[test]
+    fn upgrading_a_flat_install_keeps_both_releases_and_switches_the_active_link() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("addons/fixture");
+        let flat = source("0.8.2");
+        fs::create_dir_all(directory.parent().unwrap()).unwrap();
+        fs::create_dir(&directory).unwrap();
+        for entry in fs::read_dir(flat.path()).unwrap().flatten() {
+            fs::rename(entry.path(), directory.join(entry.file_name())).unwrap();
+        }
+        let two = source("0.8.3");
+        install(root.path(), two.path());
+        assert_eq!(
+            fs::read_link(directory.join(CURRENT)).unwrap(),
+            Path::new("v0.8.3")
+        );
+        assert_eq!(
+            fs::read_link(directory.join("program")).unwrap(),
+            Path::new(".current/program")
+        );
+        assert_eq!(
+            fs::read_to_string(directory.join("v0.8.2/program")).unwrap(),
+            "0.8.2"
+        );
+        assert_eq!(
+            fs::read_to_string(directory.join("program")).unwrap(),
+            "0.8.3"
+        );
+
+        let three = source("0.8.4");
+        install(root.path(), three.path());
+        assert_eq!(
+            fs::read_to_string(directory.join("v0.8.3/program")).unwrap(),
+            "0.8.3"
+        );
+        assert_eq!(
+            fs::read_to_string(directory.join("program")).unwrap(),
+            "0.8.4"
+        );
+        assert_eq!(
+            super::super::installation::load_installed_manifest(&directory)
+                .unwrap()
+                .version,
+            "0.8.4"
+        );
+
+        fs::write(three.path().join("program"), "rebuilt").unwrap();
+        install(root.path(), three.path());
+        assert_eq!(
+            fs::read_to_string(directory.join("program")).unwrap(),
+            "rebuilt"
+        );
+        assert_eq!(
+            fs::read_to_string(directory.join("v0.8.3/program")).unwrap(),
+            "0.8.3"
+        );
+    }
+
+    #[test]
+    fn interrupted_release_switch_restores_active_links_and_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let one = source("1");
+        install(root.path(), one.path());
+        let target = root.path().join("addons/fixture");
+        let prepared = prepare_local(root.path(), &source("2").path().join("addon.toml")).unwrap();
+        let stage = prepared.stage.path();
+        let transaction = Transaction {
+            id: "fixture".into(),
+            stage: stage.file_name().unwrap().to_string_lossy().into(),
+            had_previous: true,
+            had_receipt: true,
+            switch: Some(ReleaseSwitch {
+                previous: "v1".into(),
+                next: "v2".into(),
+                had_release: false,
+                added_aliases: vec!["new-icon.png".into()],
+            }),
+        };
+        let receipt = root.path().join("addon-receipts/fixture.json");
+        let old_receipt = fs::read(&receipt).unwrap();
+        fs::copy(&receipt, stage.join("receipt.previous.json")).unwrap();
+        write_transaction(root.path(), &transaction).unwrap();
+        fs::rename(prepared.payload(), target.join("v2")).unwrap();
+        symlink(".current/new-icon.png", target.join("new-icon.png")).unwrap();
+        switch_current(&target, stage, "v2").unwrap();
+        fs::write(&receipt, "interrupted receipt").unwrap();
+        let _ = prepared.stage.keep();
+
+        recover(root.path()).unwrap();
+        assert_eq!(
+            fs::read_link(target.join(CURRENT)).unwrap(),
+            Path::new("v1")
+        );
+        assert_eq!(fs::read_to_string(target.join("program")).unwrap(), "1");
+        assert!(!target.join("v2").exists());
+        assert!(target.join("new-icon.png").symlink_metadata().is_err());
+        assert_eq!(fs::read(receipt).unwrap(), old_receipt);
+    }
+
+    #[test]
     fn failed_update_restores_previous_package() {
         let root = tempfile::tempdir().unwrap();
         let one = source("1");
@@ -628,6 +945,7 @@ mod tests {
             stage: stage.path().file_name().unwrap().to_string_lossy().into(),
             had_previous: true,
             had_receipt: true,
+            switch: None,
         };
         fs::copy(
             root.path().join("addon-receipts/fixture.json"),

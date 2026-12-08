@@ -42,8 +42,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if raw.next().is_some() {
             return Err("Expected one addon package directory".into());
         }
-        let manifest = addons::load_package_manifest(std::path::Path::new(&directory), None)?;
+        let manifest = addons::inspect_addon_directory(std::path::Path::new(&directory))?;
         println!("{}", serde_json::to_string(&manifest)?);
+        return Ok(());
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--install-addon-directory")) {
+        let directory = raw.next().ok_or("Expected an addon package directory")?;
+        let root = raw.next().ok_or("Expected an application data directory")?;
+        if raw.next().is_some() {
+            return Err(
+                "Expected an addon package directory and an application data directory".into(),
+            );
+        }
+        addons::install_addon_directory(
+            std::path::Path::new(&root),
+            std::path::Path::new(&directory),
+        )?;
         return Ok(());
     }
     if first.as_deref() == Some(std::ffi::OsStr::new("--check-addon-compatibility")) {

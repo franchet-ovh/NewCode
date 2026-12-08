@@ -13,7 +13,16 @@ mod process;
 mod ui;
 #[cfg(test)]
 use installation::load_manifest;
-pub(crate) use installation::load_package_manifest;
+pub(crate) fn inspect_addon_directory(directory: &Path) -> Result<Manifest, String> {
+    installation::load_package_manifest(&packages::active_payload(directory)?, None)
+}
+
+pub(crate) fn install_addon_directory(root: &Path, directory: &Path) -> Result<(), String> {
+    let directory = packages::active_payload(directory)?;
+    let manifest = installation::load_package_manifest(&directory, packages::target())?;
+    let prepared = packages::prepare_directory(root, &directory, manifest)?;
+    packages::commit(root, prepared).map(|_| ())
+}
 mod services;
 mod settings;
 mod surface;
