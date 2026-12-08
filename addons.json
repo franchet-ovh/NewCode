@@ -6,9 +6,17 @@
       "path": "addons/agents",
       "versions": [
         {
+          "version": "0.8.3",
+          "release": "addon_agents_0.8.3",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.7.4, <0.8.0",
+          "packages": []
+        },
+        {
           "version": "0.8.2",
           "release": "addon_agents_0.8.2",
-          "status": "planned",
+          "status": "reserved",
           "protocol": 1,
           "editor_version_req": ">=0.7.4, <0.8.0",
           "packages": []
@@ -166,9 +174,17 @@
       "path": "addons/codex",
       "versions": [
         {
+          "version": "0.8.3",
+          "release": "addon_codex_0.8.3",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.6.1, <0.8.0",
+          "packages": []
+        },
+        {
           "version": "0.8.2",
           "release": "addon_codex_0.8.2",
-          "status": "planned",
+          "status": "reserved",
           "protocol": 1,
           "editor_version_req": ">=0.6.1, <0.8.0",
           "packages": []
@@ -1125,9 +1141,17 @@
       "path": "addons/github",
       "versions": [
         {
+          "version": "0.8.3",
+          "release": "addon_github_0.8.3",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.6.0, <0.8.0",
+          "packages": []
+        },
+        {
           "version": "0.8.2",
           "release": "addon_github_0.8.2",
-          "status": "planned",
+          "status": "reserved",
           "protocol": 1,
           "editor_version_req": ">=0.6.0, <0.8.0",
           "packages": []
@@ -1859,9 +1883,17 @@
       "path": "addons/lsp-python",
       "versions": [
         {
+          "version": "0.8.3",
+          "release": "addon_lsp-python_0.8.3",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.6.0, <0.8.0",
+          "packages": []
+        },
+        {
           "version": "0.8.2",
           "release": "addon_lsp-python_0.8.2",
-          "status": "planned",
+          "status": "reserved",
           "protocol": 1,
           "editor_version_req": ">=0.6.0, <0.8.0",
           "packages": []
@@ -2573,9 +2605,17 @@
       "path": "addons/lsp-rust",
       "versions": [
         {
+          "version": "0.8.3",
+          "release": "addon_lsp-rust_0.8.3",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.6.0, <0.8.0",
+          "packages": []
+        },
+        {
           "version": "0.8.2",
           "release": "addon_lsp-rust_0.8.2",
-          "status": "planned",
+          "status": "reserved",
           "protocol": 1,
           "editor_version_req": ">=0.6.0, <0.8.0",
           "packages": []
@@ -3279,9 +3319,17 @@
       "path": "addons/opencode",
       "versions": [
         {
+          "version": "0.8.3",
+          "release": "addon_opencode_0.8.3",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.6.1, <0.8.0",
+          "packages": []
+        },
+        {
           "version": "0.8.2",
           "release": "addon_opencode_0.8.2",
-          "status": "planned",
+          "status": "reserved",
           "protocol": 1,
           "editor_version_req": ">=0.6.1, <0.8.0",
           "packages": []
