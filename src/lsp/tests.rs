@@ -100,22 +100,42 @@ fn range(start: (u32, u32), end: (u32, u32)) -> Value {
 }
 #[test]
 fn hierarchical_and_flat_symbols_have_safe_targets() {
-    let text = "class C:\n    def f(self):\n        pass\n";
-    let symbols_json = json!([{"name":"C","kind":5,"range":range((0,0),(2,12)),"selectionRange":range((0,6),(0,7)),"children":[{"name":"f","kind":6,"range":range((1,4),(2,12)),"selectionRange":range((1,8),(1,9))}]}]);
+    let text = "GLOBAL = 1\ndef f(): pass\nclass C:\n    def m(self):\n        pass\n";
+    let symbols_json = json!([
+        {"name":"GLOBAL","kind":13,"range":range((0,0),(0,10)),"selectionRange":range((0,0),(0,6))},
+        {"name":"f","kind":12,"range":range((1,0),(1,13)),"selectionRange":range((1,4),(1,5))},
+        {"name":"C","kind":5,"range":range((2,0),(4,12)),"selectionRange":range((2,6),(2,7)),
+         "children":[{"name":"m","kind":6,"range":range((3,4),(4,12)),"selectionRange":range((3,8),(3,9))}]},
+        {"name":"Independent","kind":8,"range":range((4,8),(4,12)),"selectionRange":range((4,8),(4,12))}
+    ]);
     let list = symbols(&symbols_json, text, "file:///a.py").unwrap();
-    assert_eq!(list.len(), 2);
-    assert_eq!(list[1].parent, Some(0));
-    assert_eq!(list[1].target, 17);
-    let flat = json!([{"name":"C","kind":5,"location":{"uri":"file:///a.py","range":range((0,0),(2,12))}},{"name":"f","kind":6,"location":{"uri":"file:///a.py","range":range((1,8),(1,9))}},{"name":"other","location":{"uri":"file:///else.py","range":range((0,0),(0,1))}}]);
-    let list = symbols(&flat, text, "file:///a.py").unwrap();
-    assert_eq!(list.len(), 2);
-    assert_eq!(list[1].parent, Some(0));
-    assert!(!list[1].enclosing);
-    assert!(
-        symbols(&json!(null), text, "file:///a.py")
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        ["GLOBAL", "f", "C", "m", "Independent"]
     );
+    assert_eq!(list[3].parent, Some(2));
+    assert_eq!(list[4].parent, None);
+    assert_eq!(list[3].target.document_offset(), text.find("m(self)"));
+    let flat = json!([
+        {"name":"C","kind":5,"location":{"uri":"file:///a.py","range":range((2,0),(4,12))}},
+        {"name":"m","kind":6,"containerName":"C","location":{"uri":"file:///a.py","range":range((3,8),(3,9))}},
+        {"name":"other","location":{"uri":"file:///else.py","range":range((9,0),(9,1))}}
+    ]);
+    let list = symbols(&flat, text, "file:///a.py").unwrap();
+    assert_eq!(list.len(), 3);
+    assert!(
+        list.iter()
+            .all(|symbol| symbol.parent.is_none() && symbol.scope.is_none())
+    );
+    assert_eq!(list[1].container.as_deref(), Some("C"));
+    assert_eq!(list[1].target.document_offset(), text.find("m(self)"));
+    assert!(
+        matches!(&list[2].target, SymbolTarget::File { uri, position }
+        if uri == "file:///else.py" && position.line == 9)
+    );
+    for empty in [json!(null), json!([])] {
+        assert!(symbols(&empty, text, "file:///a.py").unwrap().is_empty());
+    }
     let invalid = json!([{"name":"bad","range":range((99,0),(99,3))}]);
     assert!(symbols(&invalid, text, "file:///a.py").unwrap().is_empty());
 }

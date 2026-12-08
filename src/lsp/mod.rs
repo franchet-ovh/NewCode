@@ -49,8 +49,17 @@ impl Default for Config {
 pub(crate) struct Output {
     pub symbols: Arc<Vec<Symbol>>,
     pub status: String,
-    pub version: u64,
-    pub ready: bool,
+    pub symbol_status: SymbolStatus,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum SymbolStatus {
+    #[default]
+    Unavailable,
+    Unsupported,
+    Loading,
+    Ready,
+    Failed,
 }
 
 /// UI state for the existing breadcrumb picker; no process ownership.

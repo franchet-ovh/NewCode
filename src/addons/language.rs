@@ -19,6 +19,12 @@ impl Addons {
             .or_insert_with(|| absolute(path))
             .clone()
     }
+    pub fn document_outline(&self, path: &Path, text: &str) -> Option<&lsp::Output> {
+        self.language.as_ref()?.outline(
+            self.language_paths.get(path).map_or(path, PathBuf::as_path),
+            text,
+        )
+    }
     pub fn stop_language(&mut self) {
         if let Some(provider) = self.language.take() {
             if provider.stopped {
@@ -198,7 +204,9 @@ impl Addons {
             return missing("Stopping previous language server…");
         }
         if let Some(provider) = &mut self.language {
-            provider.update(&active_path, cursor, documents);
+            if provider.update(&active_path, cursor, documents) {
+                ctx.request_repaint();
+            }
             if wake {
                 provider.activate();
             }
@@ -469,9 +477,9 @@ for line in sys.stdin:
         let (_root, mut host, ctx, path) = fixture();
         host.active = Some("unrelated".into());
         wait(&mut host, &ctx, &path, |h| {
-            h.language
-                .as_ref()
-                .is_some_and(|p| p.output.ready && !p.diagnostics.is_empty())
+            h.language.as_ref().is_some_and(|p| {
+                p.output.symbol_status == lsp::SymbolStatus::Ready && !p.diagnostics.is_empty()
+            })
         });
         assert_eq!(host.active.as_deref(), Some("unrelated"));
         let old_session = host.language.as_ref().unwrap().session;
@@ -512,7 +520,9 @@ for line in sys.stdin:
         assert!(host.language.is_none());
         assert!(host.language_retiring.is_some());
         wait(&mut host, &ctx, &path, |h| {
-            h.language.as_ref().is_some_and(|p| p.output.ready)
+            h.language
+                .as_ref()
+                .is_some_and(|p| p.output.symbol_status == lsp::SymbolStatus::Ready)
         });
         assert!(host.language.as_ref().unwrap().session > old_session);
         let incarnation = host.entries[0].incarnation;
@@ -522,7 +532,10 @@ for line in sys.stdin:
             json!({"generation":p.generation,"session":p.session,"status":"obsolete","failed":true}),
         );
         host.language_event("fixture", incarnation + 1, message);
-        assert!(host.language.as_ref().unwrap().output.ready);
+        assert_eq!(
+            host.language.as_ref().unwrap().output.symbol_status,
+            lsp::SymbolStatus::Ready
+        );
         host.entries[0].enabled = false;
         host.poll_language();
         assert!(host.language.is_none());
