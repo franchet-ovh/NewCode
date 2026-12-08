@@ -240,6 +240,8 @@ Choose **Refresh / check updates** to fetch the central addon index from `franch
 
 Each addon declares `editor_version_req` using Cargo/Rust SemVer requirement syntax, initially `>=0.4.8, <0.5.0` for the included addons. Installation, upgrades, and loading check that range, the addon protocol, and the platform. This allows editor patch updates to reuse an addon without republishing it. Legacy schema-1 catalogs retain exact editor-version matching; older installed manifests without a range retain protocol/platform validation. Install an updated editor before using schema-2 catalogs.
 
+Addon binaries expose their build metadata as JSON with `--info`. Addon archives that require Focus Editor 0.7.6 or newer can ship that metadata in the executable and omit `addon.toml`. Addon Management reads the embedded metadata without launching the addon, including for container packages built for a different platform. Packages that support older editors retain the TOML file.
+
 Installation and updates are manual. **Install local addon…** accepts a trusted `addon.toml` or standalone addon `.tar.gz`. Downloads, checksum checks, extraction, and replacement run in the background. Failed replacements restore the previous installation; an interrupted replacement is recovered on discovery. Updating restarts only the affected addon, and another editor instance using it prevents replacement. **Rescan installed** finds packages installed outside the editor. Installation does not load code from the open repository.
 
 Installed addons live beside the logs directory:

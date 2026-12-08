@@ -22,15 +22,33 @@ def data_root():
     return base / "focus-editor"
 
 
+def has_native_executable(directory):
+    for item in directory.iterdir():
+        if item.is_symlink() or not item.is_file() or not item.stat().st_mode & 0o111:
+            continue
+        with item.open("rb") as binary:
+            if binary.read(4) in (b"\x7fELF", b"\xcf\xfa\xed\xfe"):
+                return True
+    return False
+
+
 def install(source, destination, ids=None, editor="focus-editor"):
     source = Path(source).resolve(strict=True)
     installed = []
-    single = (source / "addon.toml").is_file()
+    # A standalone embedded package has its executable at the package root.
+    single = (source / "addon.toml").is_file() or has_native_executable(source)
     directories = [source] if single else sorted(source.iterdir())
     for directory in directories:
         if not directory.is_dir() or (not single and ids and directory.name not in ids):
             continue
-        manifest = tomllib.loads((directory / "addon.toml").read_text())
+        definition = directory / "addon.toml"
+        legacy = definition.is_file()
+        if legacy:
+            manifest = tomllib.loads(definition.read_text())
+        else:
+            manifest = json.loads(subprocess.check_output(
+                [str(editor), "--addon-info", str(directory)], text=True
+            ))
         addon_id = manifest["id"]
         if not re.fullmatch(r"[A-Za-z0-9_-]+", addon_id) or (not single and directory.name != addon_id):
             raise ValueError("Invalid addon ID/directory")
@@ -38,9 +56,11 @@ def install(source, destination, ids=None, editor="focus-editor"):
             continue
         if manifest["protocol"] != 1:
             raise ValueError("Unsupported addon protocol")
-        if manifest.get("editor_version_req") is not None:
-            subprocess.run([str(editor), "--check-addon-compatibility", str(directory / "addon.toml")], check=True)
-        assets = ["addon.toml", manifest["executable"], manifest["icon"]]
+        if legacy and manifest.get("editor_version_req") is not None:
+            subprocess.run([str(editor), "--check-addon-compatibility", str(definition)], check=True)
+        assets = [manifest["executable"], manifest["icon"]]
+        if legacy:
+            assets.append("addon.toml")
         assets += [name for name in ("LICENSE", "THIRD_PARTY_NOTICES.txt") if (directory / name).is_file()]
         target = Path(destination) / "addons" / addon_id
         if not target.resolve().is_relative_to(Path(destination).resolve()):
@@ -136,7 +156,7 @@ def main():
         source = here / "Focus Editor.app/Contents/Resources/addons"
     parser.add_argument("--addon", action="append", help="Install only this addon ID; repeat for several")
     parser.add_argument("--source", type=Path, default=source,
-                        help="Addon collection or extracted release directory containing addon.toml")
+                        help="Addon collection or extracted addon release directory")
     parser.add_argument("--data-root", type=Path, default=data_root())
     parser.add_argument("--editor", default="focus-editor", help="Editor executable used for compatibility validation")
     args = parser.parse_args()

@@ -500,7 +500,12 @@ fn run() -> Result<(), String> {
     }
     Ok(())
 }
+include!(concat!(env!("OUT_DIR"), "/addon_info.rs"));
+
 fn main() {
+    if print_addon_info() {
+        return;
+    }
     if std::env::args().any(|argument| argument == "--version") {
         println!("focus-addon-github {}", env!("CARGO_PKG_VERSION"));
         return;

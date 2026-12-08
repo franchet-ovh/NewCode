@@ -259,8 +259,7 @@ pub(super) fn prepare_archive_for_target(
             return Err("Incomplete addon archive".into());
         }
     }
-    let manifest =
-        super::installation::load_manifest_for_target(&payload.join("addon.toml"), target)?;
+    let manifest = super::installation::load_package_manifest(&payload, target)?;
     let allowed: HashSet<_> = [
         PathBuf::from("addon.toml"),
         manifest.executable.clone(),
@@ -463,6 +462,9 @@ mod tests {
             flate2::write::GzEncoder::new(file.reopen().unwrap(), flate2::Compression::default());
         let mut archive = tar::Builder::new(encoder);
         for name in ["addon.toml", "program", "icon.png"] {
+            if name == "addon.toml" && !source.join(name).exists() {
+                continue;
+            }
             archive
                 .append_path_with_name(source.join(name), name)
                 .unwrap();
@@ -484,6 +486,89 @@ mod tests {
         archive.into_inner().unwrap().finish().unwrap();
         file
     }
+    #[test]
+    fn embedded_addon_archives_load_for_the_requested_target_without_execution() {
+        use object::{Architecture, BinaryFormat, Endianness, SectionKind, write::Object};
+        let root = tempfile::tempdir().unwrap();
+        for (format, segment, section, requested_target) in [
+            (
+                BinaryFormat::Elf,
+                &b""[..],
+                &b".focus_addon"[..],
+                "aarch64-unknown-linux-musl",
+            ),
+            (
+                BinaryFormat::MachO,
+                &b"__DATA"[..],
+                &b"__focus_addon"[..],
+                "aarch64-apple-darwin",
+            ),
+        ] {
+            let directory = source("1.2.3");
+            let path = directory.path();
+            let definition = path.join("addon.toml");
+            let manifest = fs::read_to_string(&definition).unwrap();
+            let mut metadata: Manifest = toml::from_str(&manifest).unwrap();
+            metadata.target = Some(requested_target.into());
+            let encode = |payload: &[u8]| {
+                let mut binary = Object::new(format, Architecture::Aarch64, Endianness::Little);
+                let section =
+                    binary.add_section(segment.to_vec(), section.to_vec(), SectionKind::Data);
+                binary.append_section_data(section, payload, 1);
+                fs::write(path.join("program"), binary.write().unwrap()).unwrap();
+            };
+            let info = serde_json::json!({"schema":1,"manifest":metadata});
+            encode(info.to_string().as_bytes());
+            // A legacy manifest with conflicting metadata is rejected.
+            let conflicting = manifest
+                .replace(target().unwrap(), requested_target)
+                .replace("1.2.3", "1.2.4");
+            fs::write(&definition, conflicting).unwrap();
+            assert!(
+                super::super::installation::load_package_manifest(path, Some(requested_target))
+                    .unwrap_err()
+                    .contains("does not match addon.toml")
+            );
+            fs::remove_file(&definition).unwrap();
+
+            let payload = archive(path, None);
+            let prepared = prepare_archive_for_target(
+                root.path(),
+                payload.path(),
+                None,
+                Some(requested_target),
+            )
+            .unwrap();
+            assert_eq!(prepared.manifest.version, "1.2.3");
+            assert!(!prepared.payload().join("addon.toml").exists());
+            assert!(
+                prepare_archive_for_target(
+                    root.path(),
+                    payload.path(),
+                    None,
+                    Some("x86_64-unknown-linux-gnu")
+                )
+                .err()
+                .unwrap()
+                .contains("different platform")
+            );
+
+            encode(b"damaged metadata");
+            let payload = archive(path, None);
+            assert!(
+                prepare_archive_for_target(
+                    root.path(),
+                    payload.path(),
+                    None,
+                    Some(requested_target)
+                )
+                .err()
+                .unwrap()
+                .contains("Invalid embedded addon metadata")
+            );
+        }
+    }
+
     #[test]
     fn install_update_and_uninstall_preserve_data() {
         let root = tempfile::tempdir().unwrap();

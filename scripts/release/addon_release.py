@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 import tarfile
 import tomllib
 from prepare_version import release_version, replace_version
@@ -20,6 +21,9 @@ NATIVE_ADDON_TARGETS = RELEASE_TARGETS + MACOS_TARGETS
 
 CONTAINER_TARGETS = ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
 ALL_ADDON_TARGETS = NATIVE_ADDON_TARGETS + CONTAINER_TARGETS
+
+# First editor release that can discover an addon without a separate TOML file.
+EMBEDDED_ADDON_EDITOR = (0, 7, 6)
 
 
 def release_targets(manifest):
@@ -113,6 +117,14 @@ def editor_compatibility(manifest, lower='', upper=''):
     return f'>={lower}, <{upper}'
 
 
+def embedded_only(requirement):
+    for clause in (requirement or "").split(","):
+        bound = re.fullmatch(r"\s*>=\s*(\d+)\.(\d+)\.(\d+)\s*", clause)
+        if bound and tuple(map(int, bound.groups())) >= EMBEDDED_ADDON_EDITOR:
+            return True
+    return False
+
+
 def package_addons(binary_directory, destination, tag, target, root=Path("."), selected=None):
     destination.mkdir(parents=True, exist_ok=True)
     packages = []
@@ -129,14 +141,24 @@ def package_addons(binary_directory, destination, tag, target, root=Path("."), s
             expected = require_editor_compatibility(definition)
             if require_editor_compatibility(manifest) != expected:
                 raise ValueError(f"Addon {manifest['id']} staged editor compatibility range does not match its source manifest")
+        names = assets(manifest)
+        for relative in names:
+            asset = source / relative
+            if asset.is_symlink() or not asset.is_file() or not asset.resolve().is_relative_to(source.resolve()):
+                raise ValueError("Invalid addon asset")
+        if embedded_only(manifest.get("editor_version_req")):
+            executable = source / manifest["executable"]
+            if len(Path(manifest["executable"]).parts) != 1:
+                raise ValueError("An embedded-only addon must place its executable in the package root")
+            info = json.loads(subprocess.check_output([str(executable), "--info"], timeout=10))
+            if info.get("schema") != 1 or info.get("manifest") != manifest:
+                raise ValueError("Embedded addon metadata does not match the staged manifest")
+            names.remove("addon.toml")
         name = archive_name(tag, target, manifest["id"])
         path = destination / name
         with tarfile.open(path, "w:gz", format=tarfile.PAX_FORMAT) as archive:
-            for relative in assets(manifest):
-                asset = source / relative
-                if asset.is_symlink() or not asset.is_file() or not asset.resolve().is_relative_to(source.resolve()):
-                    raise ValueError("Invalid addon asset")
-                archive.add(asset, arcname=relative, recursive=False)
+            for relative in names:
+                archive.add(source / relative, arcname=relative, recursive=False)
         if path.stat().st_size > 256 * 1024 * 1024:
             raise ValueError("Addon archive exceeds manager size limit")
         packages.append({"id": manifest["id"], "name": manifest["name"],

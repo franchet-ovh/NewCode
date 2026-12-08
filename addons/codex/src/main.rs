@@ -105,7 +105,12 @@ impl Panel for App {
         self.current.state().into()
     }
 }
+include!(concat!(env!("OUT_DIR"), "/addon_info.rs"));
+
 fn main() {
+    if print_addon_info() {
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--agent-worker") {
         focus_addon_support::agent::entrypoint(agent_worker::run);
         return;

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 import fcntl
@@ -264,6 +265,48 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(receipt.read_bytes(), previous_receipt)
             self.assertFalse((destination / "addons/.transactions/fixture.json").exists())
 
+    def test_embedded_release_omits_toml_and_installer_inspects_it_with_editor(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "Cargo.toml").write_text("[package]\nversion='0.7.6'\n")
+            definition = root / "addons" / "fixture"
+            stage = root / "build" / "addons" / "fixture"
+            definition.mkdir(parents=True)
+            stage.mkdir(parents=True)
+            text = ("category='Test'\nid='fixture'\nname='Fixture'\nversion='1.0.0'\n"
+                    "protocol=1\nexecutable='program'\nicon='icon.png'\n"
+                    "editor_version_req='>=0.7.6, <0.8.0'\n")
+            (definition / "addon.toml").write_text(text)
+            target = RELEASE_TARGETS[0]
+            text += f"target='{target}'\n"
+            (stage / "addon.toml").write_text(text)
+            for name in ("program", "icon.png", "LICENSE", "THIRD_PARTY_NOTICES.txt"):
+                (stage / name).write_bytes(b"fixture")
+            (stage / "program").write_bytes(b"\x7fELFfixture")
+            (stage / "program").chmod(0o755)
+            manifest = tomllib.loads(text)
+            info = {"schema": 1, "manifest": manifest}
+            output = root / "dist"
+            with mock.patch.object(subprocess, "check_output", return_value=json.dumps(info)) as probe:
+                catalog = package_addons(root / "build", output, "addon_fixture_1.0.0", target, root, ["fixture"])
+            probe.assert_called_once_with([str(stage / "program"), "--info"], timeout=10)
+            package = catalog["packages"][0]
+            extracted = root / "extracted"
+            with tarfile.open(output / package["archive"]) as archive:
+                self.assertEqual(set(archive.getnames()), {"program", "icon.png", "LICENSE", "THIRD_PARTY_NOTICES.txt"})
+                archive.extractall(extracted, filter="data")
+            with (mock.patch.object(subprocess, "check_output", return_value=json.dumps(manifest)) as inspect,
+                  mock.patch.object(installer.platform, "system", return_value="Linux"),
+                  mock.patch.object(installer.platform, "machine", return_value="x86_64")):
+                self.assertEqual(installer.install(extracted, root / "app"), [root / "app/addons/fixture"])
+            inspect.assert_called_once_with(["focus-editor", "--addon-info", str(extracted)], text=True)
+            self.assertFalse((root / "app/addons/fixture/addon.toml").exists())
+
+            info["manifest"]["version"] = "2.0.0"
+            with mock.patch.object(subprocess, "check_output", return_value=json.dumps(info)):
+                with self.assertRaisesRegex(ValueError, "does not match"):
+                    package_addons(root / "build", output, "addon_fixture_1.0.0", target, root, ["fixture"])
+
     def test_multiple_addons_are_discovered_packaged_and_indexed(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -288,6 +331,7 @@ class PackagingTests(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), package["sha256"])
                 with tarfile.open(path) as archive:
                     self.assertNotIn("state.json", archive.getnames())
+                    self.assertIn("addon.toml", archive.getnames())
             self.assertTrue((output / index_name(RELEASE_TARGETS[0])).is_file())
 
 

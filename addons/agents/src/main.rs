@@ -314,7 +314,12 @@ impl Panel for App {
         }
     }
 }
+include!(concat!(env!("OUT_DIR"), "/addon_info.rs"));
+
 fn main() {
+    if print_addon_info() {
+        return;
+    }
     if std::env::args().any(|arg| arg == "--version") {
         println!("focus-addon-agents {}", env!("CARGO_PKG_VERSION"));
         return;

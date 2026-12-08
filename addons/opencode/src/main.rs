@@ -114,7 +114,12 @@ impl Panel for App {
         self.current.state().into()
     }
 }
+include!(concat!(env!("OUT_DIR"), "/addon_info.rs"));
+
 fn main() {
+    if print_addon_info() {
+        return;
+    }
     if let Some(home) = std::env::var_os("HOME") {
         let mut paths: Vec<_> =
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();

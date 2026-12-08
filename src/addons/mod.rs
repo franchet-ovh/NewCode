@@ -13,6 +13,7 @@ mod process;
 mod ui;
 #[cfg(test)]
 use installation::load_manifest;
+pub(crate) use installation::load_package_manifest;
 mod services;
 mod settings;
 mod surface;

@@ -36,7 +36,17 @@ pub fn editor_main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut raw = std::env::args_os().skip(1);
-    if raw.next().as_deref() == Some(std::ffi::OsStr::new("--check-addon-compatibility")) {
+    let first = raw.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--addon-info")) {
+        let directory = raw.next().ok_or("Expected an addon package directory")?;
+        if raw.next().is_some() {
+            return Err("Expected one addon package directory".into());
+        }
+        let manifest = addons::load_package_manifest(std::path::Path::new(&directory), None)?;
+        println!("{}", serde_json::to_string(&manifest)?);
+        return Ok(());
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--check-addon-compatibility")) {
         let path = raw.next().ok_or("Expected an addon.toml path")?;
         if raw.next().is_some() {
             return Err("Expected one addon.toml path".into());
