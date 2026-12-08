@@ -87,7 +87,7 @@ pub enum Execution {
     Workspace,
 }
 
-/// A non-secret workspace text setting, delivered through `Context.state`.
+/// A non-secret workspace setting, delivered as a string through `Context.state`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Setting {
     pub key: String,
@@ -96,6 +96,14 @@ pub struct Setting {
     pub description: String,
     #[serde(default)]
     pub placeholder: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<SettingOption>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SettingOption {
+    pub value: String,
+    pub label: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

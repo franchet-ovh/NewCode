@@ -18,12 +18,131 @@ pub(crate) struct AppServer {
     next_id: u64,
 }
 
-impl AppServer {
-    pub(crate) fn spawn(cwd: Option<&Path>, ctx: egui::Context) -> Result<Self, String> {
-        log::info!("spawn requested");
+#[derive(Clone, Copy, Default)]
+pub(crate) enum LaunchSecurity {
+    #[default]
+    UseConfig,
+    NoApprovals,
+    WorkspaceWrite,
+    FullAccess,
+    Invalid,
+}
+
+impl LaunchSecurity {
+    pub(crate) fn from_state(state: &Value) -> Self {
+        match state.get("launch_security") {
+            None | Some(Value::Null) => Self::UseConfig,
+            Some(value) => match value.as_str() {
+                Some("") => Self::UseConfig,
+                Some("no-approvals") => Self::NoApprovals,
+                Some("workspace-write") => Self::WorkspaceWrite,
+                Some("full-access") => Self::FullAccess,
+                _ => Self::Invalid,
+            },
+        }
+    }
+
+    pub(crate) fn approval_policy(self) -> Option<&'static str> {
+        match self {
+            Self::NoApprovals | Self::WorkspaceWrite | Self::FullAccess => Some("never"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn sandbox_mode(self) -> Option<&'static str> {
+        match self {
+            Self::WorkspaceWrite => Some("workspace-write"),
+            Self::FullAccess => Some("danger-full-access"),
+            _ => None,
+        }
+    }
+
+    fn command(self) -> Result<Command, String> {
+        if matches!(self, Self::Invalid) {
+            return Err("Invalid Launch security setting. Choose a mode in Addons → Codex → Workspace settings, then restart the addon.".into());
+        }
         let mut command = Command::new("codex");
+        command.args(["app-server", "--listen", "stdio://"]);
+        if let Some(policy) = self.approval_policy() {
+            command
+                .arg("-c")
+                .arg(format!(r#"approval_policy="{policy}""#));
+        }
+        if let Some(mode) = self.sandbox_mode() {
+            command.arg("-c").arg(format!(r#"sandbox_mode="{mode}""#));
+        }
+        Ok(command)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_security_builds_only_the_selected_app_server_overrides() {
+        for (setting, overrides) in [
+            (None, &[][..]),
+            (Some(""), &[]),
+            (Some("no-approvals"), &["-c", r#"approval_policy="never""#]),
+            (
+                Some("workspace-write"),
+                &[
+                    "-c",
+                    r#"approval_policy="never""#,
+                    "-c",
+                    r#"sandbox_mode="workspace-write""#,
+                ],
+            ),
+            (
+                Some("full-access"),
+                &[
+                    "-c",
+                    r#"approval_policy="never""#,
+                    "-c",
+                    r#"sandbox_mode="danger-full-access""#,
+                ],
+            ),
+        ] {
+            let state = match setting {
+                Some(setting) => json!({"launch_security": setting}),
+                None => json!({"autostart": false}),
+            };
+            let command = LaunchSecurity::from_state(&state).command().unwrap();
+            let expected = ["app-server", "--listen", "stdio://"]
+                .into_iter()
+                .chain(overrides.iter().copied())
+                .collect::<Vec<_>>();
+            assert_eq!(command.get_program(), "codex");
+            assert!(command.get_args().eq(expected), "{setting:?}: {command:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_launch_security_is_rejected_before_spawn() {
+        for value in [json!("--yolo"), json!(true)] {
+            let state = json!({"launch_security": value});
+            let error = AppServer::spawn(
+                None,
+                egui::Context::default(),
+                LaunchSecurity::from_state(&state),
+            )
+            .err()
+            .expect("invalid settings should prevent spawning Codex");
+            assert!(error.contains("Workspace settings"));
+        }
+    }
+}
+
+impl AppServer {
+    pub(crate) fn spawn(
+        cwd: Option<&Path>,
+        ctx: egui::Context,
+        security: LaunchSecurity,
+    ) -> Result<Self, String> {
+        let mut command = security.command()?;
+        log::info!("spawn requested");
         command
-            .args(["app-server", "--listen", "stdio://"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

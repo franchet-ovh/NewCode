@@ -1,4 +1,4 @@
-//! Manifest-declared workspace text settings; saving never touches the running process.
+//! Manifest-declared workspace settings; saving never touches the running process.
 use super::{Addon, BTreeMap, egui};
 use crate::ui_theme as theme;
 
@@ -41,17 +41,22 @@ pub(super) fn show(
         ui.add_enabled_ui(enabled, |ui| {
             for setting in &addon.manifest.settings {
                 let value = draft.values.entry(setting.key.clone()).or_default();
-                if theme::text_field(
-                    ui,
-                    (&addon.manifest.id, &setting.key),
-                    &setting.label,
-                    value,
-                    false,
-                    &setting.placeholder,
-                    &setting.description,
-                )
-                .changed()
-                {
+                let id = (&addon.manifest.id, &setting.key);
+                let changed = if setting.options.is_empty() {
+                    theme::text_field(
+                        ui,
+                        id,
+                        &setting.label,
+                        value,
+                        false,
+                        &setting.placeholder,
+                        &setting.description,
+                    )
+                    .changed()
+                } else {
+                    show_choice(ui, id, setting, value)
+                };
+                if changed {
                     draft.result = None;
                 }
             }
@@ -76,6 +81,46 @@ pub(super) fn show(
     });
     ui.add_space(16.0);
     update
+}
+
+fn show_choice(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    setting: &focus_addon_sdk::Setting,
+    value: &mut String,
+) -> bool {
+    let default_label = if setting.placeholder.is_empty() {
+        "Default"
+    } else {
+        &setting.placeholder
+    };
+    let selected = if value.is_empty() {
+        default_label
+    } else {
+        setting
+            .options
+            .iter()
+            .find(|option| option.value == *value)
+            .map_or("Invalid selection", |option| option.label.as_str())
+    };
+    ui.label(&setting.label);
+    let response = egui::ComboBox::from_id_salt(id)
+        .selected_text(selected)
+        .show_ui(ui, |ui| {
+            let mut changed = ui
+                .selectable_value(value, String::new(), default_label)
+                .changed();
+            for option in &setting.options {
+                changed |= ui
+                    .selectable_value(value, option.value.clone(), &option.label)
+                    .changed();
+            }
+            changed
+        });
+    if !setting.description.is_empty() {
+        ui.small(&setting.description);
+    }
+    response.inner.unwrap_or(false)
 }
 
 impl Draft {
@@ -118,6 +163,7 @@ mod tests {
                     label: "OpenCode binary".into(),
                     description: "Executable inside the active workspace runtime".into(),
                     placeholder: "opencode".into(),
+                    options: Vec::new(),
                 }],
                 ..Default::default()
             },

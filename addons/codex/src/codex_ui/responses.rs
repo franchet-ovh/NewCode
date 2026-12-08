@@ -87,6 +87,9 @@ impl CodexUi {
                     }
                 }
                 "thread/start" | "thread/resume" => {
+                    self.session_full_access =
+                        result.pointer("/sandbox/type").and_then(Value::as_str)
+                            == Some("dangerFullAccess");
                     self.thread_id = result
                         .pointer("/thread/id")
                         .and_then(Value::as_str)

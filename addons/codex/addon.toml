@@ -12,3 +12,14 @@ panel = "right"
 ui = "surface"
 enabled_by_default = true
 environment = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "CODEX_HOME"]
+
+[[settings]]
+key = "launch_security"
+label = "Launch security"
+placeholder = "Use Codex configuration"
+description = "Full access disables the Codex sandbox. Use Codex configuration and No approval prompts can restore the sandbox saved with a resumed session."
+options = [
+    { value = "no-approvals", label = "No approval prompts" },
+    { value = "workspace-write", label = "Workspace write without approvals" },
+    { value = "full-access", label = "Full access without approvals" },
+]

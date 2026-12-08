@@ -168,12 +168,16 @@ outside the shared executable folder. Updates and uninstall preserve workspace
 data and OS-keyring credentials. Old global state is not imported. Do not write
 runtime state into the installation directory.
 
-Optional `[[settings]]` manifest entries declare non-secret workspace text fields
+Optional `[[settings]]` manifest entries declare non-secret workspace settings
 with `key`, `label`, and optional `description` and `placeholder` strings. Keys
-must be unique and use the same characters as addon IDs. The Addons manager
-renders these fields for installed addons, including disabled ones. Saving
-merges non-empty text into `[addon_state.<id>]` in the workspace's settings;
-blank fields remove their keys. Other state is preserved. Values are delivered
+must be unique and use the same characters as addon IDs. An optional `options`
+list of `{ value, label }` entries displays a dropdown in place of a text field.
+Option values must be unique within the field and use addon ID characters.
+The dropdown's default choice uses the placeholder as its label, or **Default**
+if there is no placeholder. The Addons manager renders settings for installed
+addons, including disabled ones. Saving merges non-empty strings into
+`[addon_state.<id>]` in the workspace's settings. A blank field or the default
+choice removes its key. Other state is preserved. Values are delivered
 through `Context.state` on initialization or the next workspace context change;
 saving does not notify or restart running addons. Tell users to restart the
 addon to apply changes. Manifests without settings remain supported.

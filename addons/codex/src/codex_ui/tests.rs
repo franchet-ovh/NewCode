@@ -252,3 +252,38 @@ fn routes_responses_requests_and_shutdown_independently() {
     assert!(codex.thread_id.is_none() && codex.turn_id.is_none());
     assert!(codex.pending.is_empty() && codex.requests.is_empty());
 }
+
+#[test]
+fn resuming_a_session_applies_explicit_launch_security_overrides() {
+    use crate::app_server::{AppServer, LaunchSecurity};
+
+    for (mode, sandbox, approvals) in [
+        (LaunchSecurity::UseConfig, Value::Null, Value::Null),
+        (LaunchSecurity::NoApprovals, Value::Null, json!("never")),
+        (
+            LaunchSecurity::WorkspaceWrite,
+            json!("workspace-write"),
+            json!("never"),
+        ),
+        (
+            LaunchSecurity::FullAccess,
+            json!("danger-full-access"),
+            json!("never"),
+        ),
+    ] {
+        let (server, requests) = AppServer::capture_requests();
+        let mut ui = CodexUi {
+            server: Some(server),
+            launch_security: mode,
+            ..Default::default()
+        };
+        ui.open_thread(None, Some("saved"));
+        let request = requests
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(request["method"], "thread/resume");
+        assert_eq!(request["params"]["threadId"], "saved");
+        assert_eq!(request["params"]["sandbox"], sandbox);
+        assert_eq!(request["params"]["approvalPolicy"], approvals);
+    }
+}

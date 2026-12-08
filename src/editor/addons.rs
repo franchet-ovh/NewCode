@@ -161,6 +161,11 @@ mod tests {
             [("binary_path".into(), " /opt/custom tools/opencode ".into())].into(),
         )
         .unwrap();
+        app.save_addon_settings(
+            "codex",
+            [("launch_security".into(), "workspace-write".into())].into(),
+        )
+        .unwrap();
         let read = || -> crate::settings::Settings {
             toml::from_str(&std::fs::read_to_string(&app.settings_path).unwrap()).unwrap()
         };
@@ -172,6 +177,10 @@ mod tests {
         assert_eq!(loaded.addon_state["opencode"]["autostart"], false);
         assert_eq!(loaded.addon_state["opencode"]["sessions"]["a"], "session-a");
         assert_eq!(loaded.addon_state["other"]["keep"], true);
+        assert_eq!(
+            loaded.addon_state["codex"]["launch_security"],
+            "workspace-write"
+        );
         // Saving another workspace leaves the first workspace's path intact.
         app.settings.workspace = Some(root.path().join("workspace-b"));
         app.settings_path = root.path().join("b/settings.toml");
@@ -181,6 +190,16 @@ mod tests {
             [("binary_path".into(), "/container/bin/opencode".into())].into(),
         )
         .unwrap();
+        app.save_addon_settings(
+            "codex",
+            [("launch_security".into(), "no-approvals".into())].into(),
+        )
+        .unwrap();
+        app.save_addon_settings("codex", [("launch_security".into(), String::new())].into())
+            .unwrap();
+        let b: crate::settings::Settings =
+            toml::from_str(&std::fs::read_to_string(&app.settings_path).unwrap()).unwrap();
+        assert!(b.addon_state["codex"].get("launch_security").is_none());
         let a: crate::settings::Settings =
             toml::from_str(&std::fs::read_to_string(root.path().join("a/settings.toml")).unwrap())
                 .unwrap();
@@ -188,6 +207,7 @@ mod tests {
             a.addon_state["opencode"]["binary_path"],
             "/opt/custom tools/opencode"
         );
+        assert_eq!(a.addon_state["codex"]["launch_security"], "workspace-write");
         app.save_addon_settings("opencode", [("binary_path".into(), " ".into())].into())
             .unwrap();
         assert!(
