@@ -1,7 +1,7 @@
 //! OpenCode adapter for the shared, noninteractive agent-worker protocol.
 use crate::opencode_server::{Event, Server};
 use focus_addon_sdk::{AgentResult, AgentSessionDeletion, AgentWorkerEvent, AgentWorkerInput};
-use focus_addon_support::agent::{emit, plan_schema, prompt, schema, validate};
+use focus_addon_support::agent::{diagnostic, emit, plan_schema, prompt, schema, validate};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,14 @@ fn request(
         std::thread::sleep(Duration::from_millis(25));
     }
 }
+fn error_message(value: &Value) -> Option<&str> {
+    value["data"]["message"]
+        .as_str()
+        .or_else(|| value["message"].as_str())
+        .or_else(|| value.as_str())
+        .or_else(|| value["name"].as_str())
+}
+
 fn check_input(event: &Value) -> Result<(), String> {
     match event["type"].as_str().unwrap_or_default() {
         "permission.asked" | "permission.v2.asked" => Err("OpenCode requires permission; unattended work stopped without changing global permissions".into()),
@@ -49,7 +57,7 @@ fn check_input(event: &Value) -> Result<(), String> {
             };
             Err(format!("needs_input: {detail}"))
         }
-        "session.error" => Err("OpenCode session failed; inspect the retained session".into()),
+        "session.error" => Err(error_message(&event["properties"]["error"]).unwrap_or("OpenCode session failed; inspect the retained session").into()),
         _ => Ok(()),
     }
 }
@@ -84,7 +92,9 @@ fn result(messages: &Value) -> Result<Option<AgentResult>, String> {
             continue;
         }
         if !info["error"].is_null() {
-            return Err("OpenCode returned a session error".into());
+            return Err(error_message(&info["error"])
+                .unwrap_or("OpenCode returned a session error")
+                .into());
         }
         if let Some(value) = info
             .get("structured")
@@ -260,7 +270,20 @@ fn run_inner() -> Result<(), String> {
                 .collect(),
         );
         if let Some(result) = result(&fresh)? {
+            let detail = if result.status == "blocked" {
+                fresh
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .rev()
+                    .flat_map(|message| message["parts"].as_array().into_iter().flatten().rev())
+                    .filter(|part| part["type"] == "tool" && part["state"]["status"] == "error")
+                    .find_map(|part| error_message(&part["state"]["error"]).and_then(diagnostic))
+            } else {
+                None
+            };
             emit(AgentWorkerEvent {
+                diagnostic: detail,
                 result: Some(result),
                 ..Default::default()
             })?;
@@ -272,6 +295,22 @@ fn run_inner() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_failure_reports_provider_message() {
+        let error =
+            json!({"name":"APIError","data":{"message":"Provider rejected the credentials"}});
+        let event = json!({"type":"session.error","properties":{"error":error}});
+        assert_eq!(
+            check_input(&event).unwrap_err(),
+            "Provider rejected the credentials"
+        );
+        let messages = json!([{"info":{"role":"assistant","error":error}}]);
+        assert_eq!(
+            result(&messages).unwrap_err(),
+            "Provider rejected the credentials"
+        );
+    }
+
     #[test]
     fn adapter_uses_shared_schema_and_maps_provider_choices() {
         let input = AgentWorkerInput {

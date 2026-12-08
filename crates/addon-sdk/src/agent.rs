@@ -42,6 +42,8 @@ pub struct AgentRecord {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub session_history: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
     pub result: Option<AgentResult>,
     pub pr_url: Option<String>,
     #[serde(default)]
@@ -86,6 +88,8 @@ pub struct AgentWorkerInput {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AgentWorkerEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
     pub message: Option<String>,
     pub session_id: Option<String>,
     pub result: Option<AgentResult>,

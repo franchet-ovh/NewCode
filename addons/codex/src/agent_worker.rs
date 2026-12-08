@@ -2,12 +2,12 @@
 use focus_addon_sdk::{AgentResult, AgentWorkerEvent, AgentWorkerInput};
 use serde_json::{Value, json};
 use std::{
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     process::{Command, Stdio},
 };
 
 use crate::app_server::{AppServer, LaunchSecurity};
-use focus_addon_support::agent::{emit, plan_schema, prompt, schema, validate};
+use focus_addon_support::agent::{diagnostic, emit, plan_schema, prompt, schema, validate};
 
 pub fn delete_sessions(input: focus_addon_sdk::AgentSessionDeletion) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
@@ -58,6 +58,27 @@ fn delete_session_threads(server: &mut AppServer, sessions: Vec<String>) -> Resu
             .map_err(|error| format!("Codex could not delete session {session}. Check that your Codex CLI supports thread/delete. {error}"))?;
     }
     Ok(())
+}
+
+fn diagnostic_event(text: &str) -> Option<AgentWorkerEvent> {
+    diagnostic(text).map(|detail| AgentWorkerEvent {
+        diagnostic: Some(detail),
+        ..Default::default()
+    })
+}
+
+fn capture_stderr(mut stream: impl Read) -> String {
+    let mut tail = Vec::new();
+    let mut chunk = [0; 4096];
+    while let Ok(size) = stream.read(&mut chunk) {
+        if size == 0 {
+            break;
+        }
+        tail.extend_from_slice(&chunk[..size]);
+        let excess = tail.len().saturating_sub(8192);
+        tail.drain(..excess);
+    }
+    String::from_utf8_lossy(&tail).into_owned()
 }
 
 fn plan_turn(input: &AgentWorkerInput, thread: &str) -> Value {
@@ -122,12 +143,32 @@ fn plan_session(
             {
                 if event["method"] == "item/completed" {
                     let item = &event["params"]["item"];
+                    if item["type"] == "commandExecution"
+                        && (item["status"] == "failed"
+                            || item["exitCode"].as_i64().is_some_and(|code| code != 0))
+                    {
+                        if let Some(detail) =
+                            item["aggregatedOutput"].as_str().and_then(diagnostic_event)
+                        {
+                            emit(detail)?;
+                        }
+                    }
                     if matches!(item["type"].as_str(), Some("agentMessage" | "plan")) {
                         final_text = item["text"].as_str().unwrap_or_default().into();
                     }
+                } else if event["method"] == "error" {
+                    if let Some(detail) = event["params"]["error"]["message"]
+                        .as_str()
+                        .and_then(diagnostic_event)
+                    {
+                        emit(detail)?;
+                    }
                 } else if event["method"] == "turn/completed" {
                     if event["params"]["turn"]["status"] != "completed" {
-                        return Err("Codex planning did not complete".into());
+                        return Err(event["params"]["turn"]["error"]["message"]
+                            .as_str()
+                            .unwrap_or("Codex planning did not complete")
+                            .into());
                     }
                     let result: AgentResult = serde_json::from_str(
                         final_text
@@ -215,7 +256,7 @@ fn implementation_command(input: &AgentWorkerInput) -> Result<Command, String> {
         .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     Ok(command)
 }
 pub fn run() -> Result<(), String> {
@@ -238,13 +279,18 @@ pub fn run() -> Result<(), String> {
     let mut child = command
         .spawn()
         .map_err(|e| format!("Cannot start codex exec: {e}"))?;
+    let stderr = child.stderr.take().ok_or("Codex stderr unavailable")?;
+    let (send_stderr, captured_stderr) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send_stderr.send(capture_stderr(stderr));
+    });
     let prompt = prompt(&input);
     let mut stdin = child.stdin.take().ok_or("Codex input unavailable")?;
-    stdin
-        .write_all(prompt.as_bytes())
-        .map_err(|e| e.to_string())?;
+    let prompt_write = stdin.write_all(prompt.as_bytes());
     drop(stdin);
     let stdout = child.stdout.take().ok_or("Codex output unavailable")?;
+    let mut reported_error = None;
+    let mut command_error = None;
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -259,18 +305,42 @@ pub fn run() -> Result<(), String> {
                 message: Some("Codex is implementing and validating the issue".into()),
                 ..Default::default()
             },
-            "turn.failed" | "error" => AgentWorkerEvent {
-                message: Some("Codex reported a failure; worktree and session retained".into()),
-                ..Default::default()
-            },
+            "turn.failed" | "error" => {
+                let message = value["error"]["message"]
+                    .as_str()
+                    .or_else(|| value["message"].as_str());
+                if let Some(detail) = message.and_then(diagnostic) {
+                    reported_error = Some(detail);
+                }
+                continue;
+            }
+            "item.completed"
+                if value["item"]["type"] == "command_execution"
+                    && value["item"]["exit_code"]
+                        .as_i64()
+                        .is_some_and(|code| code != 0) =>
+            {
+                command_error = value["item"]["aggregated_output"]
+                    .as_str()
+                    .and_then(diagnostic);
+                continue;
+            }
             _ => continue,
         };
         emit(event)?;
     }
     let status = child.wait().map_err(|e| e.to_string())?;
+    let stderr = captured_stderr
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap_or_default();
+    let detail = reported_error.or(command_error);
+    if let Some(event) = diagnostic_event(detail.as_deref().unwrap_or(&stderr)) {
+        emit(event)?;
+    }
     if !status.success() {
         return Err(format!("Codex exited with {status}"));
     }
+    prompt_write.map_err(|error| error.to_string())?;
     let result: AgentResult = serde_json::from_slice(
         &std::fs::read(input.directory.join("result.json")).map_err(|e| e.to_string())?,
     )
@@ -438,7 +508,7 @@ mod tests {
         };
         let (mut server, captured) = crate::app_server::AppServer::capture_requests();
         let result = json!({"status":"ready","summary":"Analyzed","tests":[],"title":"Plan","body":"Implement and test","selection":{"model":"model","mode":"default","reasoning":"low"}});
-        server.scripted_events(vec![json!({"id":1,"result":{}}), json!({"id":2,"result":{"thread":{"id":"plan-thread"}}}), json!({"method":"item/completed","params":{"threadId":"plan-thread","item":{"type":"agentMessage","text":result.to_string()}}}), json!({"method":"turn/completed","params":{"threadId":"plan-thread","turn":{"status":"completed"}}})]);
+        server.scripted_events(vec![json!({"id":1,"result":{}}), json!({"id":2,"result":{"thread":{"id":"plan-thread"}}}), json!({"method":"item/completed","params":{"threadId":"plan-thread","item":{"type":"commandExecution","status":"failed","aggregatedOutput":"sandbox: read-only file system"}}}), json!({"method":"item/completed","params":{"threadId":"plan-thread","item":{"type":"agentMessage","text":result.to_string()}}}), json!({"method":"turn/completed","params":{"threadId":"plan-thread","turn":{"status":"completed"}}})]);
         let mut events = Vec::new();
         plan_session(
             &input,
@@ -452,7 +522,11 @@ mod tests {
         .unwrap();
         assert_eq!(events[0].session_id.as_deref(), Some("plan-thread"));
         assert_eq!(
-            events[1]
+            events[1].diagnostic.as_deref(),
+            Some("sandbox: read-only file system")
+        );
+        assert_eq!(
+            events[2]
                 .result
                 .as_ref()
                 .unwrap()

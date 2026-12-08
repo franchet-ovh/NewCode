@@ -291,6 +291,15 @@ pub fn run_cancelled(
         ),
     }
 }
+pub fn diagnostic(text: &str) -> Option<String> {
+    static CREDENTIAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(\b(?:[a-z0-9_-]*(?:password|passwd|token|secret|api[_-]?key|credential)[a-z0-9_-]*|authorization)\b["']?\s*[:=]\s*)(?:(?:bearer|basic)\s+[^\s,;]+|"(?:\\.|[^"\\])*"|'[^']*'|[^\s,;]+)"#).unwrap()
+    });
+    let text = scrub(text.trim(), None);
+    let text = CREDENTIAL.replace_all(&text, "${1}[redacted]");
+    (!text.is_empty()).then(|| text.chars().take(4096).collect())
+}
+
 pub fn emit(event: AgentWorkerEvent) -> Result<(), String> {
     let mut stdout = std::io::stdout().lock();
     serde_json::to_writer(&mut stdout, &event).map_err(|e| e.to_string())?;
@@ -363,7 +372,7 @@ pub fn entrypoint(run: impl FnOnce() -> Result<(), String>) {
             result: Some(AgentResult {
                 status: "blocked".into(),
                 selection: None,
-                summary: scrub(&error, None),
+                summary: diagnostic(&error).unwrap_or_else(|| "Assistant worker failed".into()),
                 tests: vec![],
                 title: String::new(),
                 body: String::new(),
