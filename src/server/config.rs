@@ -1,5 +1,7 @@
 use std::ffi::OsString;
 
+mod init;
+
 #[derive(Default)]
 pub(super) struct Arguments {
     pub bind: Option<std::net::IpAddr>,
@@ -8,6 +10,7 @@ pub(super) struct Arguments {
     pub level: Option<log::LevelFilter>,
     pub version: bool,
     pub help: bool,
+    pub init: bool,
 }
 impl Arguments {
     pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
@@ -23,6 +26,10 @@ impl Arguments {
                 result.version = true;
                 continue;
             }
+            if text == "--init" {
+                result.init = true;
+                continue;
+            }
             let (name, inline) = text
                 .split_once('=')
                 .map_or((text.as_ref(), None), |(name, value)| (name, Some(value)));
@@ -33,6 +40,11 @@ impl Arguments {
                 Some(value) => OsString::from(value),
                 None => args
                     .next()
+                    .filter(|value| {
+                        !value.as_encoded_bytes().starts_with(b"--")
+                            && value != "-h"
+                            && value != "-V"
+                    })
                     .ok_or_else(|| format!("{name} requires a value"))?,
             };
             match name {
@@ -66,6 +78,15 @@ impl Arguments {
                 }
             }
         }
+        if result.init
+            && (result.bind.is_some()
+                || result.port.is_some()
+                || result.level.is_some()
+                || result.help
+                || result.version)
+        {
+            return Err("--init can only be combined with --config PATH".into());
+        }
         Ok(result)
     }
 }
@@ -81,12 +102,24 @@ use std::{
 use subtle::ConstantTimeEq;
 
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct FileConfig {
     bind: Option<IpAddr>,
     port: Option<u16>,
     username: Option<String>,
     password: Option<String>,
+}
+
+const DEFAULT_BIND: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+const DEFAULT_PORT: u16 = 8999;
+const INVALID_CONFIG: &str =
+    "Invalid server configuration; check TOML syntax and bind, port, username, and password fields";
+
+fn valid_username(value: &str) -> bool {
+    !value.is_empty() && !value.contains(':')
+}
+
+fn valid_password(value: &str) -> bool {
+    !value.is_empty()
 }
 
 pub(crate) struct Config {
@@ -95,17 +128,21 @@ pub(crate) struct Config {
 }
 
 impl Config {
-    pub fn path() -> io::Result<PathBuf> {
+    fn path(args: &Arguments) -> io::Result<PathBuf> {
+        if let Some(path) = &args.config {
+            return Ok(path.clone());
+        }
         dirs::config_dir()
             .map(|path| path.join("focus-editor/server.toml"))
             .ok_or_else(|| io::Error::other("Cannot find the server configuration directory"))
     }
 
+    pub(super) fn initialize(args: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
+        init::run(&Self::path(args)?)
+    }
+
     pub fn load(args: &Arguments) -> Result<Self, Box<dyn std::error::Error>> {
-        let path = match &args.config {
-            Some(path) => path.clone(),
-            None => Self::path()?,
-        };
+        let path = Self::path(args)?;
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => Some(text),
             Err(error) if error.kind() == io::ErrorKind::NotFound && args.config.is_none() => None,
@@ -123,9 +160,7 @@ impl Config {
             .as_deref()
             .map(toml::from_str::<FileConfig>)
             .transpose()
-            .map_err(
-                |_| "Invalid server configuration; check bind, port, username, and password fields",
-            )?
+            .map_err(|_| INVALID_CONFIG)?
             .unwrap_or_default();
         Self::resolve(
             args,
@@ -143,13 +178,13 @@ impl Config {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let username = username
             .or(file.username)
-            .filter(|value| !value.is_empty() && !value.contains(':'))
+            .filter(|value| valid_username(value))
             .ok_or(
                 "Set a nonempty server username in server.toml or FOCUS_EDITOR_SERVER_USERNAME",
             )?;
         let password = password
             .or(file.password)
-            .filter(|value| !value.is_empty())
+            .filter(|value| valid_password(value))
             .ok_or("Set a server password in server.toml or FOCUS_EDITOR_SERVER_PASSWORD")?;
         let authorization = Sha256::digest(format!(
             "Basic {}",
@@ -158,10 +193,8 @@ impl Config {
         .into();
         Ok(Self {
             address: SocketAddr::new(
-                args.bind
-                    .or(file.bind)
-                    .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-                args.port.or(file.port).unwrap_or(8999),
+                args.bind.or(file.bind).unwrap_or(DEFAULT_BIND),
+                args.port.or(file.port).unwrap_or(DEFAULT_PORT),
             ),
             authorization,
         })
@@ -239,5 +272,27 @@ mod argument_tests {
         ] {
             assert!(Arguments::parse(args.into_iter().map(Into::into)).is_err());
         }
+    }
+
+    #[test]
+    fn init_accepts_only_an_optional_config_path() {
+        for args in [
+            ["--init", "--config", "server.toml"],
+            ["--config", "server.toml", "--init"],
+        ] {
+            let args = Arguments::parse(args.map(Into::into)).unwrap();
+            assert!(args.init);
+            assert_eq!(args.config, Some("server.toml".into()));
+        }
+        for option in [
+            "--help",
+            "--version",
+            "--bind=127.0.0.1",
+            "--port=9000",
+            "--log-level=debug",
+        ] {
+            assert!(Arguments::parse(["--init", option].map(Into::into)).is_err());
+        }
+        assert!(Arguments::parse(["--config", "--init"].map(Into::into)).is_err());
     }
 }

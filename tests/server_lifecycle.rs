@@ -217,7 +217,7 @@ fn separate_server_launches_and_reattaches_persistent_editors() {
     let root = canonical_root.as_path();
     fs::write(
         root.join("server.toml"),
-        "username='smoke'\npassword='fixture-password'\n",
+        "username='smoke'\npassword='fixture-password'\n[unrelated]\nkeep=true\n",
     )
     .unwrap();
     assert!(

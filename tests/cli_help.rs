@@ -35,6 +35,18 @@ fn help_exits_without_runtime_dependencies_or_state_files() {
                 assert!(
                     help.contains("--attach-container") && help.contains("--container-workspace")
                 );
+            } else {
+                for detail in [
+                    "--init",
+                    "0.0.0.0",
+                    "8999",
+                    "focus-editor/server.toml",
+                    "FOCUS_EDITOR_SERVER_USERNAME",
+                    "FOCUS_EDITOR_SERVER_PASSWORD",
+                    "RUST_LOG",
+                ] {
+                    assert!(help.contains(detail), "Server help is missing {detail}");
+                }
             }
         }
     }
