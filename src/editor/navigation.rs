@@ -72,7 +72,7 @@ impl EditorApp {
                 ))
             })
             .collect();
-        self.navigation.client.output = self.addons.update_language(
+        let output = self.addons.update_language(
             &path,
             &self.buffer,
             cursor,
@@ -82,6 +82,13 @@ impl EditorApp {
             std::mem::take(&mut self.navigation.client.restart),
             ctx,
         );
+        if self.navigation.client.output.symbol_status != output.symbol_status
+            || !Arc::ptr_eq(&self.navigation.client.output.symbols, &output.symbols)
+                && !output.symbols.is_empty()
+        {
+            ctx.request_repaint();
+        }
+        self.navigation.client.output = output;
         self.apply_language_changes(ctx);
     }
     pub(super) fn navigation_row(&mut self, ui: &mut egui::Ui) {
@@ -188,17 +195,21 @@ impl EditorApp {
                                             .on_hover_text(location.display().to_string());
                                         }
                                     }
-                                    if output.ready {
+                                    if output.symbol_status == lsp::SymbolStatus::Ready {
                                         let mut chain: Vec<_> = output
                                             .symbols
                                             .iter()
-                                            .filter(|s| {
-                                                s.enclosing && s.start <= cursor && cursor < s.end
+                                            .filter_map(|s| {
+                                                let (start, end) = s.scope?;
+                                                (start <= cursor && cursor < end)
+                                                    .then_some((start, end, s))
                                             })
                                             .take(64)
                                             .collect();
-                                        chain.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
-                                        for symbol in chain {
+                                        chain.sort_by_key(|(start, end, _)| {
+                                            (*start, std::cmp::Reverse(*end))
+                                        });
+                                        for (_, _, symbol) in chain {
                                             ui.colored_label(colors.faint, "›");
                                             let response = ui
                                                 .add(focus_addon_support::ui_theme::control_button(
@@ -210,7 +221,7 @@ impl EditorApp {
                                                     symbol.name, symbol.line
                                                 ));
                                             if response.clicked() {
-                                                jump = Some(symbol.target);
+                                                jump = symbol.target.document_offset();
                                             }
                                             if reveal {
                                                 response.scroll_to_me(Some(egui::Align::RIGHT));
@@ -236,23 +247,31 @@ impl EditorApp {
             self.preview_file(path);
         }
         if let Some(target) = jump {
-            self.pending_editor_cursor = Some(target);
-            ui.ctx().memory_mut(|m| m.request_focus(self.editor_id()));
-            self.navigation.client.activate();
+            self.reveal_symbol(ui.ctx(), target);
         }
+    }
+
+    pub(super) fn reveal_symbol(&mut self, ctx: &egui::Context, target: usize) {
+        self.pending_editor_cursor = Some(target);
+        ctx.memory_mut(|m| m.request_focus(self.editor_id()));
+        self.navigation.client.activate();
     }
 }
 
-fn kind(kind: u32) -> &'static str {
+pub(super) fn kind(kind: u32) -> &'static str {
     match kind {
         2 => "module",
         5 => "class",
         6 => "method",
+        7 => "property",
+        8 => "field",
+        9 => "constructor",
         10 => "enum",
         11 => "trait",
         12 => "fn",
         13 => "var",
         14 => "const",
+        22 => "enum member",
         23 => "struct",
         _ => "symbol",
     }
@@ -403,8 +422,14 @@ fn symbol_picker(nav: &mut Navigation, ui: &mut egui::Ui, output: &lsp::Output) 
         query.request_focus();
         nav.client.activate();
     }
-    if !output.ready {
-        ui.label(&output.status);
+    if output.symbol_status != lsp::SymbolStatus::Ready {
+        ui.label(match output.symbol_status {
+            lsp::SymbolStatus::Unsupported => {
+                "The language server does not provide document symbols."
+            }
+            lsp::SymbolStatus::Loading => "Loading symbols…",
+            _ => &output.status,
+        });
         if nav.client.can_retry() && ui.add(crate::ui_theme::menu_item("Retry")).clicked() {
             nav.client.retry();
         }
@@ -416,7 +441,11 @@ fn symbol_picker(nav: &mut Navigation, ui: &mut egui::Ui, output: &lsp::Output) 
         nav.filtered.clear();
         let filter = nav.query.to_lowercase();
         for (index, symbol) in output.symbols.iter().enumerate() {
+            if symbol.target.document_offset().is_none() {
+                continue;
+            }
             let mut names = vec![symbol.name.as_str()];
+            names.extend(symbol.container.as_deref());
             let mut parent = symbol.parent;
             while let Some(index) = parent {
                 if names.len() >= 8 {
@@ -433,11 +462,17 @@ fn symbol_picker(nav: &mut Navigation, ui: &mut egui::Ui, output: &lsp::Output) 
         }
     }
     if nav.filtered.is_empty() {
-        ui.label(if output.symbols.is_empty() {
-            "No symbols found"
-        } else {
-            "No matching symbols"
-        });
+        ui.label(
+            if !output
+                .symbols
+                .iter()
+                .any(|s| s.target.document_offset().is_some())
+            {
+                "No symbols found"
+            } else {
+                "No matching symbols"
+            },
+        );
         return None;
     }
     let down = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
@@ -451,7 +486,9 @@ fn symbol_picker(nav: &mut Navigation, ui: &mut egui::Ui, output: &lsp::Output) 
     nav.selected = nav.selected.min(nav.filtered.len() - 1);
     if enter {
         ui.close();
-        return Some(output.symbols[nav.filtered[nav.selected].0].target);
+        return output.symbols[nav.filtered[nav.selected].0]
+            .target
+            .document_offset();
     }
     let mut target = None;
     let height = ui.spacing().interact_size.y;
@@ -471,7 +508,7 @@ fn symbol_picker(nav: &mut Navigation, ui: &mut egui::Ui, output: &lsp::Output) 
                 .add(crate::ui_theme::menu_item(text).checked(row == nav.selected))
                 .clicked()
             {
-                target = Some(symbol.target);
+                target = symbol.target.document_offset();
                 ui.close();
             }
         }
@@ -519,27 +556,25 @@ mod ui_tests {
     }
     fn symbols() -> lsp::Output {
         lsp::Output {
-            ready: true,
+            symbol_status: lsp::SymbolStatus::Ready,
             symbols: Arc::new(vec![
                 lsp::Symbol {
                     name: "Outer".into(),
                     kind: 5,
-                    start: 0,
-                    end: 100,
-                    target: 6,
+                    scope: Some((0, 100)),
+                    target: lsp::protocol::SymbolTarget::Document(6),
                     line: 1,
                     parent: None,
-                    enclosing: true,
+                    container: None,
                 },
                 lsp::Symbol {
                     name: "method".into(),
                     kind: 6,
-                    start: 20,
-                    end: 80,
-                    target: 24,
+                    scope: Some((20, 80)),
+                    target: lsp::protocol::SymbolTarget::Document(24),
                     line: 2,
                     parent: Some(0),
-                    enclosing: true,
+                    container: None,
                 },
             ]),
             ..Default::default()

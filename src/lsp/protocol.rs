@@ -73,15 +73,36 @@ pub(crate) fn offset(text: &str, p: Position) -> Option<usize> {
 pub(crate) struct Symbol {
     pub name: String,
     pub kind: u32,
-    pub start: usize,
-    pub end: usize,
-    pub target: usize,
+    pub target: SymbolTarget,
+    pub scope: Option<(usize, usize)>,
     pub line: u32,
     pub parent: Option<usize>,
-    pub enclosing: bool,
+    pub container: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum SymbolTarget {
+    Document(usize),
+    File { uri: String, position: Position },
+}
+
+impl SymbolTarget {
+    pub fn document_offset(&self) -> Option<usize> {
+        match self {
+            Self::Document(offset) => Some(*offset),
+            Self::File { .. } => None,
+        }
+    }
 }
 
 pub(crate) fn symbols(value: &Value, text: &str, uri: &str) -> Result<Vec<Symbol>, String> {
+    if value.is_null() || value.as_array().is_some_and(Vec::is_empty) {
+        return Ok(Vec::new());
+    }
+    if !value.is_array() {
+        return Err("Invalid document symbols response".into());
+    }
+
     fn walk(
         value: &Value,
         positions: &Positions,
@@ -90,82 +111,87 @@ pub(crate) fn symbols(value: &Value, text: &str, uri: &str) -> Result<Vec<Symbol
         depth: usize,
         out: &mut Vec<Symbol>,
     ) -> Result<(), String> {
-        if depth > 64 {
-            return Err("Symbol nesting exceeds 64 levels".into());
-        }
-        let Some(items) = value.as_array() else {
-            return Ok(());
-        };
-        for item in items {
+        for item in value.as_array().into_iter().flatten() {
+            if depth >= 64 {
+                return Err("Symbol nesting exceeds 64 levels".into());
+            }
             if out.len() >= MAX_SYMBOLS {
                 return Err("Symbol limit exceeded (20,000)".into());
             }
-            let flat = item.get("location").is_some();
-            if flat && item["location"]["uri"].as_str() != Some(uri) {
+            let Some(name) = item["name"].as_str().filter(|name| !name.trim().is_empty()) else {
                 continue;
-            }
-            let range = if flat {
-                &item["location"]["range"]
+            };
+            let location = item.get("location");
+            let (target, scope, position, container) = if let Some(location) = location {
+                let (Some(file), Ok(range)) = (
+                    location["uri"].as_str(),
+                    Range::deserialize(&location["range"]),
+                ) else {
+                    continue;
+                };
+                let target = if file == uri {
+                    let Some(offset) = positions.offset(range.start) else {
+                        continue;
+                    };
+                    SymbolTarget::Document(offset)
+                } else {
+                    SymbolTarget::File {
+                        uri: file.into(),
+                        position: range.start,
+                    }
+                };
+                let container = item["containerName"]
+                    .as_str()
+                    .filter(|name| !name.trim().is_empty())
+                    .map(|name| name.chars().take(512).collect());
+                (target, None, range.start, container)
             } else {
-                &item["range"]
+                let Ok(range) = Range::deserialize(&item["range"]) else {
+                    continue;
+                };
+                let selection = Range::deserialize(&item["selectionRange"]).unwrap_or(range);
+                let (Some(start), Some(end), Some(target)) = (
+                    positions.offset(range.start),
+                    positions.offset(range.end),
+                    positions.offset(selection.start),
+                ) else {
+                    continue;
+                };
+                if target < start || target > end {
+                    continue;
+                }
+                (
+                    SymbolTarget::Document(target),
+                    Some((start, end)),
+                    selection.start,
+                    None,
+                )
             };
-            let Ok(range) = serde_json::from_value::<Range>(range.clone()) else {
-                continue;
-            };
-            let selection =
-                serde_json::from_value::<Range>(item["selectionRange"].clone()).unwrap_or(range);
-            let (Some(start), Some(end), Some(target)) = (
-                positions.offset(range.start),
-                positions.offset(range.end),
-                positions.offset(selection.start),
-            ) else {
-                continue;
-            };
-            let Some(name) = item["name"].as_str().filter(|name| !name.is_empty()) else {
-                continue;
-            };
-            if start > end || target < start || target > end {
-                continue;
-            }
             let index = out.len();
             out.push(Symbol {
                 name: name.chars().take(512).collect(),
                 kind: item["kind"].as_u64().unwrap_or(0) as u32,
-                start,
-                end,
                 target,
-                line: selection.start.line + 1,
+                scope,
+                line: position.line.saturating_add(1),
                 parent,
-                enclosing: !flat || range.end.line > range.start.line,
+                container,
             });
-            walk(
-                &item["children"],
-                positions,
-                uri,
-                Some(index),
-                depth + 1,
-                out,
-            )?;
+            if location.is_none() {
+                walk(
+                    &item["children"],
+                    positions,
+                    uri,
+                    Some(index),
+                    depth + 1,
+                    out,
+                )?;
+            }
         }
         Ok(())
     }
     let mut result = Vec::new();
     walk(value, &Positions::new(text), uri, None, 0, &mut result)?;
-    // Normalize flat and hierarchical replies into source order and infer only
-    // scopes whose locations actually cover their children.
-    result.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
-    let mut stack: Vec<usize> = Vec::new();
-    for index in 0..result.len() {
-        while stack.last().is_some_and(|parent| {
-            result[*parent].end < result[index].end || result[*parent].end <= result[index].start
-        }) {
-            stack.pop();
-        }
-        result[index].parent = stack.last().copied();
-        if result[index].enclosing && stack.len() < 64 {
-            stack.push(index);
-        }
-    }
     Ok(result)
 }
 

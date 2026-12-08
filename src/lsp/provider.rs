@@ -1,4 +1,4 @@
-use super::{Output, protocol};
+use super::{Output, SymbolStatus, protocol};
 use focus_addon_sdk::{
     Context, Message,
     language::{Packet, Start},
@@ -41,7 +41,6 @@ struct Document {
     version: u64,
     sent: u64,
     sent_text: Arc<str>,
-    symbols: u64,
     dirty: bool,
     save: bool,
     changed: Instant,
@@ -125,7 +124,7 @@ impl Provider {
     }
     pub fn next_wake(&self) -> Duration {
         let mut delay = Duration::from_secs(120).saturating_sub(self.activity.elapsed());
-        if self.failed {
+        if self.failed || self.stopped {
             return delay;
         }
         if !self.ready {
@@ -169,6 +168,10 @@ impl Provider {
             .get(&self.active)
             .and_then(|doc| self.diagnostics.get(&doc.path))
             .map_or(&[], Vec::as_slice)
+    }
+    pub fn outline(&self, path: &Path, text: &str) -> Option<&Output> {
+        let doc = self.documents.get(&self.active)?;
+        (!self.stopped && doc.path == path && &*doc.text == text).then_some(&self.output)
     }
     pub fn stop_message(&self) -> Message {
         Message::notification(
@@ -218,7 +221,7 @@ impl Provider {
         };
         reqwest::Url::from_file_path(path).ok().map(String::from)
     }
-    fn path(&self, uri: &str) -> Option<PathBuf> {
+    pub fn path(&self, uri: &str) -> Option<PathBuf> {
         let path = reqwest::Url::parse(uri).ok()?.to_file_path().ok()?;
         if let Some(runtime) = &self.context.runtime {
             let relative = path.strip_prefix(&runtime.workspace_folder).ok()?;
@@ -233,10 +236,13 @@ impl Provider {
             Some(path)
         }
     }
-    pub fn update(&mut self, active: &Path, cursor: usize, documents: Vec<(PathBuf, &str, bool)>) {
-        let Some(active) = self.uri(active) else {
-            return;
-        };
+    pub fn update(
+        &mut self,
+        active: &Path,
+        cursor: usize,
+        documents: Vec<(PathBuf, &str, bool)>,
+    ) -> bool {
+        let active = self.uri(active).unwrap_or_default();
         let selection_changed = self.active != active || self.cursor != cursor;
         if selection_changed {
             self.cancel_completion();
@@ -244,13 +250,7 @@ impl Provider {
             self.completion_due = None;
             self.activity = Instant::now();
         }
-        if self.active != active {
-            self.output.symbols = Default::default();
-            self.output.ready = false;
-            if let Some(doc) = self.documents.get_mut(&active) {
-                doc.symbols = 0;
-            }
-        }
+        let active_changed = self.active != active;
         self.active = active;
         self.cursor = cursor;
         let mut active_edited = false;
@@ -278,8 +278,6 @@ impl Provider {
                             .nth(cursor.saturating_sub(1))
                             .filter(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'))
                             .map(|_| Instant::now() + Duration::from_millis(300));
-                        self.output.symbols = Default::default();
-                        self.output.ready = false;
                     }
                 }
                 if doc.dirty && !dirty {
@@ -304,7 +302,6 @@ impl Provider {
                         sent_text: Arc::from(""),
                         version: 1,
                         sent: 0,
-                        symbols: 0,
                         dirty,
                         save: false,
                         changed: Instant::now(),
@@ -316,6 +313,17 @@ impl Provider {
         if active_edited {
             self.cancel_completion();
             self.completions.clear();
+        }
+        if active_changed
+            || active_edited
+            || self.documents.contains_key(&self.active) && !wanted.contains(&self.active)
+        {
+            // Removing the request ID also rejects late replies after A → B → A.
+            if let Some(id) = self.pending_symbol_request() {
+                self.pending.remove(&id);
+                self.notify("$/cancelRequest", json!({"id":id}));
+            }
+            self.reset_symbols();
         }
         let closed: Vec<_> = self
             .documents
@@ -341,7 +349,22 @@ impl Provider {
                 }
             }
         }
-        self.output.version = self.documents.get(&self.active).map_or(0, |d| d.version);
+        active_changed
+    }
+    fn pending_symbol_request(&self) -> Option<u64> {
+        self.pending
+            .iter()
+            .find_map(|(&id, p)| matches!(p.kind, Kind::Symbols).then_some(id))
+    }
+    fn reset_symbols(&mut self) {
+        self.output.symbols = Default::default();
+        self.output.symbol_status = if !self.ready {
+            SymbolStatus::Unavailable
+        } else if enabled(&self.capabilities["documentSymbolProvider"]) {
+            SymbolStatus::Loading
+        } else {
+            SymbolStatus::Unsupported
+        };
     }
     fn synchronize(&mut self, uri: &str) {
         let Some(doc) = self.documents.get_mut(uri) else {
@@ -381,7 +404,7 @@ impl Provider {
         }
     }
     pub fn tick(&mut self) {
-        if self.failed {
+        if self.failed || self.stopped {
             return;
         }
         if !self.ready && self.started.elapsed() > Duration::from_secs(330) {
@@ -395,13 +418,13 @@ impl Provider {
             .map(|(id, _)| *id)
             .collect();
         for id in expired {
-            if self
-                .pending
-                .remove(&id)
-                .is_some_and(|p| matches!(p.kind, Kind::Initialize))
-            {
-                self.fail("Language server initialization timed out; Retry");
-                return;
+            match self.pending.remove(&id).map(|p| p.kind) {
+                Some(Kind::Initialize) => {
+                    self.fail("Language server initialization timed out; Retry");
+                    return;
+                }
+                Some(Kind::Symbols) => self.output.symbol_status = SymbolStatus::Failed,
+                _ => {}
             }
             self.output.status = "Language request timed out; Retry".into();
             self.notify("$/cancelRequest", json!({"id":id}));
@@ -422,20 +445,20 @@ impl Provider {
         for uri in due {
             self.synchronize(&uri);
         }
-        if let Some(doc) = self.documents.get_mut(&self.active) {
-            if doc.sent == doc.version
-                && doc.symbols != doc.version
-                && enabled(&self.capabilities["documentSymbolProvider"])
-            {
-                doc.symbols = doc.version;
-                let uri = self.active.clone();
-                self.request(
-                    "textDocument/documentSymbol",
-                    json!({"textDocument":{"uri":uri}}),
-                    Kind::Symbols,
-                    uri,
-                );
-            }
+        if self.output.symbol_status == SymbolStatus::Loading
+            && self.pending_symbol_request().is_none()
+            && self
+                .documents
+                .get(&self.active)
+                .is_some_and(|doc| doc.sent == doc.version)
+        {
+            let uri = self.active.clone();
+            self.request(
+                "textDocument/documentSymbol",
+                json!({"textDocument":{"uri":uri}}),
+                Kind::Symbols,
+                uri,
+            );
         }
         if self.completion_due.is_some_and(|due| Instant::now() >= due) {
             self.completion_due = None;
@@ -529,7 +552,7 @@ impl Provider {
         if p["generation"] != self.generation || p["session"] != self.session {
             return;
         }
-        if self.failed {
+        if self.failed || self.stopped {
             return;
         }
         match message.method.as_deref() {
@@ -602,6 +625,15 @@ impl Provider {
         let Some(pending) = self.pending.remove(&id) else {
             return;
         };
+        if matches!(pending.kind, Kind::Symbols)
+            && (pending.uri != self.active
+                || !self
+                    .documents
+                    .get(&pending.uri)
+                    .is_some_and(|doc| doc.version == pending.version))
+        {
+            return;
+        }
         if let Some(error) = message.get("error") {
             self.output.status = error["message"]
                 .as_str()
@@ -609,6 +641,9 @@ impl Provider {
                 .into();
             if matches!(pending.kind, Kind::Initialize) {
                 self.fail("Language server initialization failed; Retry");
+            }
+            if matches!(pending.kind, Kind::Symbols) {
+                self.output.symbol_status = SymbolStatus::Failed;
             }
             return;
         }
@@ -631,6 +666,7 @@ impl Provider {
                 return;
             }
             self.ready = true;
+            self.reset_symbols();
             self.output.status.clear();
             self.notify("initialized", json!({}));
             let settings = self.settings.clone();
@@ -647,15 +683,16 @@ impl Provider {
             return;
         }
         match pending.kind {
-            Kind::Symbols if pending.uri == self.active => {
-                match protocol::symbols(result, &doc.text, &pending.uri) {
-                    Ok(symbols) => {
-                        self.output.symbols = Arc::new(symbols);
-                        self.output.ready = true;
-                    }
-                    Err(error) => self.output.status = error,
+            Kind::Symbols => match protocol::symbols(result, &doc.text, &pending.uri) {
+                Ok(symbols) => {
+                    self.output.symbols = Arc::new(symbols);
+                    self.output.symbol_status = SymbolStatus::Ready;
                 }
-            }
+                Err(error) => {
+                    self.output.status = error;
+                    self.output.symbol_status = SymbolStatus::Failed;
+                }
+            },
             Kind::Completion(cursor) if pending.uri == self.active && cursor == self.cursor => {
                 self.completions = completion_items(result, &doc.text, cursor);
                 self.selected = 0;
@@ -845,6 +882,9 @@ mod tests {
         assert_eq!(result[0].cursor, 20);
     }
     fn provider() -> Provider {
+        provider_with_symbol_capability(json!(true))
+    }
+    fn provider_with_symbol_capability(capability: Value) -> Provider {
         let mut p = Provider::new(
             "fixture".into(),
             4,
@@ -873,7 +913,7 @@ mod tests {
             "lsp.started",
             json!({"generation":7,"session":9,"settings":{}}),
         ));
-        p.receive(json!({"jsonrpc":"2.0","id":1,"result":{"capabilities":{"positionEncoding":"utf-16","textDocumentSync":{"change":2,"save":true},"completionProvider":{},"documentFormattingProvider":true,"documentSymbolProvider":true}}}));
+        p.receive(json!({"jsonrpc":"2.0","id":1,"result":{"capabilities":{"positionEncoding":"utf-16","textDocumentSync":{"change":2,"save":true},"completionProvider":{},"documentFormattingProvider":true,"documentSymbolProvider":capability}}}));
         p.tick();
         p
     }
@@ -1073,6 +1113,99 @@ mod tests {
                 .iter()
                 .any(|m| m["method"] == "textDocument/documentSymbol"
                     && m["params"]["textDocument"]["uri"] == "file:///workspace/a.py")
+        );
+    }
+
+    #[test]
+    fn outline_refreshes_unsaved_content_and_ignores_obsolete_replies() {
+        let mut p = provider_with_symbol_capability(json!({}));
+        let path = Path::new("/workspace/a.py");
+        let other = Path::new("/workspace/b.py");
+        let update = |p: &mut Provider, active: &Path, text: &str| {
+            p.update(
+                active,
+                0,
+                vec![
+                    (path.into(), text, true),
+                    (other.into(), "unsaved = 1", true),
+                ],
+            );
+            p.tick();
+        };
+        let result = |name| {
+            let range = json!({"start":{"line":0,"character":0},"end":{"line":0,"character":1}});
+            json!([{"name":name,"kind":13,"range":range,"selectionRange":range}])
+        };
+        let revision = p.pending_symbol_request().unwrap();
+        wire(&mut p);
+        update(&mut p, other, "pr");
+        let other_request = p.pending_symbol_request().unwrap();
+        update(&mut p, path, "pr");
+        let current = p.pending_symbol_request().unwrap();
+        for (generation, session, id) in [
+            (7, 9, revision),
+            (7, 9, other_request),
+            (6, 9, current),
+            (7, 8, current),
+        ] {
+            p.event(Message::notification(
+                "lsp.message",
+                json!({"generation":generation,"session":session,"message":{"id":id,"result":result("stale")}}),
+            ));
+            assert_eq!(p.output.symbol_status, SymbolStatus::Loading);
+        }
+
+        wire(&mut p);
+        update(&mut p, path, "after = 2");
+        let messages = wire(&mut p);
+        assert!(
+            messages
+                .iter()
+                .any(|m| m["method"] == "$/cancelRequest" && m["params"]["id"] == current)
+        );
+        assert!(p.pending_symbol_request().is_none());
+        p.receive(json!({"id":current,"result":result("before")}));
+        assert!(p.output.symbols.is_empty());
+
+        p.documents.get_mut(&p.active).unwrap().changed = Instant::now() - Duration::from_secs(1);
+        p.tick();
+        let messages = wire(&mut p);
+        let change = messages
+            .iter()
+            .position(|m| m["method"] == "textDocument/didChange")
+            .unwrap();
+        let symbols = messages
+            .iter()
+            .position(|m| m["method"] == "textDocument/documentSymbol")
+            .unwrap();
+        assert!(change < symbols);
+        assert_eq!(
+            messages[change]["params"]["contentChanges"][0]["text"],
+            "after = 2"
+        );
+        p.receive(json!({"id":messages[symbols]["id"],"result":result("after")}));
+        assert_eq!(
+            p.outline(path, "after = 2").unwrap().symbols[0].name,
+            "after"
+        );
+        assert!(p.outline(path, "newer = 1").is_none());
+        assert!(p.outline(other, "unsaved = 1").is_none());
+
+        update(&mut p, other, "after = 2");
+        response(&mut p, "textDocument/documentSymbol", Value::Null);
+        assert_eq!(p.output.symbol_status, SymbolStatus::Ready);
+        assert!(p.output.symbols.is_empty());
+    }
+
+    #[test]
+    fn outline_is_unavailable_without_symbol_capability() {
+        let mut p = provider_with_symbol_capability(json!(false));
+        assert_eq!(p.output.symbol_status, SymbolStatus::Unsupported);
+        assert!(p.pending_symbol_request().is_none());
+        assert!(
+            !wire(&mut p)
+                .iter()
+                .any(|m| m["method"] == "textDocument/documentSymbol")
         );
     }
     #[test]

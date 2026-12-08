@@ -2,6 +2,7 @@
 
 use super::EditorApp;
 use super::deletion::Deletion;
+use crate::lsp::{self, SymbolStatus, protocol::SymbolTarget};
 use crate::ui_theme::{self as theme, Icon};
 use eframe::egui;
 use std::{
@@ -321,10 +322,28 @@ impl EditorApp {
             self.creation_row(ui);
             ui.separator();
         }
-        if let Some(root) = workspace {
+        let outline_id = egui::Id::new("explorer_outline_expanded");
+        let expanded = ui
+            .ctx()
+            .data(|data| data.get_temp(outline_id).unwrap_or(true));
+        let header_height = ui.spacing().interact_size.y;
+        let project_height = workspace
+            .as_ref()
+            .map_or(0.0, |_| theme::metrics(ui).project_row_height);
+        let available = (ui.available_height() - project_height - header_height).max(0.0);
+        let outline_space = if expanded {
+            (available * 0.35).min(260.0)
+        } else {
+            0.0
+        };
+        let tree_scroll = egui::ScrollArea::vertical()
+            .id_salt("explorer_tree")
+            .max_height(available - outline_space)
+            .auto_shrink([false, true]);
+        if let Some(root) = workspace.as_deref() {
             let colors = theme::colors(ui);
             let (rect, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), theme::metrics(ui).project_row_height),
+                egui::vec2(ui.available_width(), project_height),
                 egui::Sense::hover(),
             );
             ui.painter().hline(
@@ -365,31 +384,144 @@ impl EditorApp {
                 galley,
                 colors.text,
             );
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.add_space(5.0);
-                    self.tree(ui, &root);
+        }
+        tree_scroll.show(ui, |ui| {
+            if let Some(root) = workspace.as_deref() {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(5.0);
+                self.tree(ui, root);
+            } else {
+                ui.vertical_centered(|ui| {
+                    theme::empty_art(ui, Icon::Folder, theme::colors(ui).accent);
+                    ui.strong("Your project starts here");
+                    ui.label("Choose a workspace to browse its files.");
+                    if theme::action_button(
+                        ui,
+                        Icon::Folder,
+                        "Open workspace",
+                        focus_addon_sdk::ButtonRole::Primary,
+                    )
+                    .clicked()
+                    {
+                        self.choose_workspace(ui.ctx());
+                    }
                 });
-        } else {
-            ui.vertical_centered(|ui| {
-                theme::empty_art(ui, Icon::Folder, theme::colors(ui).accent);
-                ui.strong("Your project starts here");
-                ui.label("Choose a workspace to browse its files.");
-                if theme::action_button(
-                    ui,
-                    Icon::Folder,
-                    "Open workspace",
-                    focus_addon_sdk::ButtonRole::Primary,
-                )
-                .clicked()
-                {
-                    self.choose_workspace(ui.ctx());
-                }
-            });
+            }
+        });
+        let header = focus_addon_support::ui_theme::control_button(
+            egui::RichText::new(if expanded {
+                "▾  Outline"
+            } else {
+                "▸  Outline"
+            })
+            .strong(),
+        )
+        .truncate()
+        .min_size(egui::vec2(0.0, header_height))
+        .frame_when_inactive(false);
+        let response = ui.add(header);
+        let border = theme::colors(ui).border;
+        ui.painter().hline(
+            response.rect.left()..=ui.max_rect().right(),
+            response.rect.top(),
+            egui::Stroke::new(1.0, border),
+        );
+        if response.clicked() {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(outline_id, !expanded));
+            ui.ctx().request_repaint();
+        }
+        if expanded && !response.clicked() {
+            self.explorer_outline(ui);
         }
     }
+
+    fn explorer_outline(&mut self, ui: &mut egui::Ui) {
+        let active = self.active_file.as_deref();
+        let output = active.and_then(|path| self.addons.document_outline(path, &self.buffer));
+        let scroll = egui::ScrollArea::vertical()
+            .auto_shrink([false, true])
+            .max_height(ui.available_height().max(0.0));
+        let (Some(active), Some(output)) = (active, output.filter(|o| !o.symbols.is_empty()))
+        else {
+            let message = match output.map(|o| o.symbol_status) {
+                _ if active.is_none() => "Open a file to see its symbols.",
+                Some(SymbolStatus::Ready) => "No symbols found.",
+                Some(SymbolStatus::Loading) => "Loading symbols…",
+                Some(SymbolStatus::Unsupported) => {
+                    "The language server does not provide document symbols."
+                }
+                Some(SymbolStatus::Failed) => "Could not load document symbols.",
+                _ => "No language server is running for this file.",
+            };
+            scroll.id_salt("explorer_outline_status").show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| ui.colored_label(theme::colors(ui).muted, message));
+            });
+            return;
+        };
+        let row_height = ui.spacing().interact_size.y;
+        let tree_indent = theme::metrics(ui).tree_indent;
+        let symbols = &output.symbols;
+        let mut target = None;
+        scroll
+            .id_salt(("explorer_outline_symbols", active))
+            .show_rows(ui, row_height, symbols.len(), |ui, rows| {
+                for index in rows {
+                    let symbol = &symbols[index];
+                    let mut depth = 0;
+                    let mut parent = symbol.parent;
+                    while let Some(index) = parent {
+                        depth += 1;
+                        parent = symbols[index].parent;
+                    }
+                    let kind = super::navigation::kind(symbol.kind);
+                    let name = match &symbol.container {
+                        Some(container) => format!("{} · {container}", symbol.name),
+                        None => symbol.name.clone(),
+                    };
+                    ui.horizontal(|ui| {
+                        let indent = (depth as f32 * tree_indent).min(ui.available_width() * 0.4);
+                        ui.add_space(8.0 + indent);
+                        if ui
+                            .add(
+                                focus_addon_support::ui_theme::control_button(&name)
+                                    .right_text(egui::RichText::new(kind).weak())
+                                    .truncate()
+                                    .frame_when_inactive(false),
+                            )
+                            .on_hover_text(format!("{name} · {kind} · line {}", symbol.line))
+                            .clicked()
+                        {
+                            target = Some(symbol.target.clone());
+                        }
+                    });
+                }
+            });
+        if let Some(target) = target {
+            match target {
+                SymbolTarget::Document(offset) => {
+                    if self.activate_file(active.to_path_buf()) {
+                        self.reveal_symbol(ui.ctx(), offset);
+                    }
+                }
+                SymbolTarget::File { uri, position } => {
+                    if let Some(path) = self
+                        .addons
+                        .language
+                        .as_ref()
+                        .and_then(|provider| provider.path(&uri))
+                        && self.open_file(path)
+                        && let Some(offset) = lsp::protocol::offset(&self.buffer, position)
+                    {
+                        self.reveal_symbol(ui.ctx(), offset);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn rename_dialog(&mut self, ctx: &egui::Context) {
         if let Some(path) = self.rename_target.clone() {
             egui::Window::new("Rename")

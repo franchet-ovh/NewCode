@@ -7,6 +7,148 @@ use eframe::egui;
 use std::fs;
 
 #[test]
+fn explorer_outline_jumps_to_nested_symbol_and_collapses_independently() {
+    use crate::lsp::{Provider, SymbolStatus, protocol};
+    use focus_addon_sdk::{Context, language::Start};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let path = root.join("active.py");
+    let other = root.join("other.py");
+    fs::write(&path, "class Outer:\n    def saved(self): pass\n").unwrap();
+    fs::write(&other, "other = 1\n").unwrap();
+    let mut app = test_app();
+    app.settings.workspace = Some(root);
+    assert!(app.open_file(path.clone()));
+    app.buffer = app.buffer.replace("saved", "renamed");
+    app.mark_modified();
+    let mut provider = Provider::new(
+        "fixture".into(),
+        1,
+        Start {
+            generation: 1,
+            session: 1,
+            language: "python".into(),
+            context: Context::default(),
+            command: None,
+            args: vec![],
+        },
+    );
+    provider.update(&path, 0, vec![(path.clone(), &app.buffer, true)]);
+    let range = |line, start, end| json!({"start":{"line":line,"character":start},"end":{"line":line,"character":end}});
+    let reply = json!([{"name":"Outer","kind":5,
+        "range":{"start":{"line":0,"character":0},"end":{"line":2,"character":0}},
+        "selectionRange":range(0,6,11),
+        "children":[{"name":"renamed","kind":6,"range":range(1,4,27),"selectionRange":range(1,8,15)}]
+    }]);
+    provider.output.symbols = Arc::new(protocol::symbols(&reply, &app.buffer, "").unwrap());
+    provider.output.symbol_status = SymbolStatus::Ready;
+    app.addons.language = Some(provider);
+
+    let ctx = egui::Context::default();
+    theme::apply(&ctx, crate::ui_theme::Appearance::Light);
+    let frame = |app: &mut EditorApp, events| {
+        crate::test_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(260.0, 500.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    app.explorer_panel(ui);
+                });
+            },
+        )
+    };
+    let rect_for = |output: &egui::FullOutput, text: &str| {
+        output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text.contains(text) => {
+                Some(t.visual_bounding_rect())
+            }
+            _ => None,
+        })
+    };
+    let click = |app: &mut EditorApp, pos| {
+        for pressed in [true, false] {
+            frame(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    };
+    frame(&mut app, vec![]);
+    let output = frame(&mut app, vec![]);
+    let header = rect_for(&output, "Outline").unwrap();
+    let class = rect_for(&output, "Outer").unwrap();
+    let method = rect_for(&output, "renamed").unwrap();
+    let tree_row = ctx
+        .read_response(egui::Id::new(("explorer_file_row", &other)))
+        .unwrap()
+        .rect;
+    assert!(tree_row.bottom() <= header.top() && header.bottom() < class.top());
+    assert!(method.left() > class.left() && method.top() > class.top());
+    click(&mut app, method.center());
+    assert_eq!(app.active_file.as_deref(), Some(path.as_path()));
+    assert_eq!(app.pending_editor_cursor, app.buffer.find("renamed"));
+    assert!(app.dirty && fs::read_to_string(&path).unwrap().contains("saved"));
+
+    click(&mut app, header.center());
+    let output = frame(&mut app, vec![]);
+    assert!(rect_for(&output, "Outline").is_some());
+    assert!(rect_for(&output, "renamed").is_none());
+    let tree_row = ctx
+        .read_response(egui::Id::new(("explorer_file_row", &other)))
+        .unwrap()
+        .rect;
+    click(&mut app, tree_row.center());
+    assert_eq!(app.active_file.as_deref(), Some(other.as_path()));
+    assert_eq!(app.preview_file.as_deref(), Some(other.as_path()));
+    assert!(app.unsaved_files[&path].contains("renamed"));
+
+    let output = frame(&mut app, vec![]);
+    click(&mut app, rect_for(&output, "Outline").unwrap().center());
+    let output = frame(&mut app, vec![]);
+    assert!(rect_for(&output, "No language server").is_some());
+    let provider = app.addons.language.as_mut().unwrap();
+    provider.update(&other, 0, vec![(other.clone(), &app.buffer, false)]);
+    provider.output.symbol_status = SymbolStatus::Unsupported;
+    let output = frame(&mut app, vec![]);
+    assert!(rect_for(&output, "language server does not provide").is_some());
+    app.addons.language.as_mut().unwrap().output.symbol_status = SymbolStatus::Ready;
+    let output = frame(&mut app, vec![]);
+    assert!(rect_for(&output, "No symbols found.").is_some());
+
+    let uri = reqwest::Url::from_file_path(&path).unwrap().to_string();
+    let reply = json!([{"name":"elsewhere","kind":6,"containerName":"Outer",
+        "location":{"uri":uri,"range":range(1,8,15)}
+    }]);
+    app.addons.language.as_mut().unwrap().output.symbols =
+        Arc::new(protocol::symbols(&reply, &app.buffer, "").unwrap());
+    let output = frame(&mut app, vec![]);
+    let link = rect_for(&output, "elsewhere · Outer").unwrap();
+    click(&mut app, link.center());
+    assert_eq!(app.active_file.as_deref(), Some(path.as_path()));
+    assert_eq!(app.pending_editor_cursor, app.buffer.find("renamed"));
+    assert!(app.dirty);
+}
+
+#[test]
 fn folder_context_menu_opens_delete_confirmation_when_closed_or_open() {
     let root = std::env::temp_dir().join(format!(
         "focus-folder-menu-{}-{}",
