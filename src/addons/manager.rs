@@ -200,6 +200,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut host = running_fixture(root.path());
         host.entries[0].manifest.version = "0.9.0".into();
+        host.entries[0].manifest.local_build = Some("20261208T143052123456Z".into());
         host.entries[0].enabled = false;
         host.manager.update_catalog = Some(Catalog {
             schema: 2,
@@ -1021,7 +1022,7 @@ impl Addons {
                         format!(
                             "{} · {} · {}",
                             a.manifest.category,
-                            a.manifest.version,
+                            a.manifest.display_version(),
                             state(a)
                         ),
                     )
@@ -1140,7 +1141,8 @@ impl Addons {
                                 ui,
                                 &format!(
                                     "Version {} · {}",
-                                    addon.manifest.version, addon.manifest.publisher
+                                    addon.manifest.display_version(),
+                                    addon.manifest.publisher
                                 ),
                                 focus_addon_sdk::TextRole::Muted,
                             );

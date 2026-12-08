@@ -176,6 +176,99 @@ mod tests {
     }
 
     #[test]
+    fn left_surface_keeps_its_hit_area_and_receives_clicks_and_focus() {
+        let ctx = egui::Context::default();
+        let mut host = Addons::default();
+        let mut left = addon("agents");
+        left.manifest.panel = focus_addon_sdk::Panel::Left;
+        let left_rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 550.0));
+        left.surface.rect = Some(left_rect);
+        host.entries.push(left);
+        crate::test_frame(&ctx, egui::RawInput::default(), |root| {
+            host.right_panel(root, &mut 300.0, &mut None);
+        });
+        assert_eq!(host.entries[0].surface.rect, Some(left_rect));
+
+        let mut right = addon("right-tool");
+        right.surface.rect = Some(Rect::from_min_size(
+            egui::pos2(600.0, 0.0),
+            egui::vec2(250.0, 550.0),
+        ));
+        right.surface.focused = true;
+        host.entries.push(right);
+
+        let panel_context = egui::Context::default();
+        let mut checked = false;
+        let mut checkbox = Rect::NOTHING;
+        let draw = |sequence, events, checked: &mut bool, checkbox: &mut Rect| {
+            focus_addon_support::surface::render(
+                &panel_context,
+                Input {
+                    generation: 1,
+                    sequence,
+                    input: egui::RawInput {
+                        screen_rect: Some(left_rect),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    pixels_per_point: 1.0,
+                    theme: None,
+                },
+                "ready".into(),
+                |ui| *checkbox = ui.checkbox(checked, "Show finished jobs").rect,
+            );
+        };
+        draw(0, vec![], &mut checked, &mut checkbox);
+        let pos = checkbox.center();
+        let button = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        let before = Event::Text("right panel".into());
+        let after = Event::Text("agents".into());
+        let mut raw = egui::RawInput {
+            events: vec![
+                before.clone(),
+                Event::PointerMoved(pos),
+                button(true),
+                after.clone(),
+            ],
+            ..Default::default()
+        };
+        host.route_input(&ctx, &mut raw);
+        assert!(host.entries[1].surface.events.contains(&before));
+        assert!(host.entries[0].surface.events.contains(&after));
+        assert!(!host.entries[1].surface.events.contains(&after));
+        assert!(!raw.events.contains(&before) && !raw.events.contains(&after));
+        draw(
+            1,
+            std::mem::take(&mut host.entries[0].surface.events),
+            &mut checked,
+            &mut checkbox,
+        );
+
+        raw.events = vec![button(false)];
+        host.route_input(&ctx, &mut raw);
+        draw(
+            2,
+            std::mem::take(&mut host.entries[0].surface.events),
+            &mut checked,
+            &mut checkbox,
+        );
+        assert!(checked, "the release should reach the left panel checkbox");
+
+        host.hide_surfaces_except(&["right-tool"]);
+        assert!(host.entries[0].surface.rect.is_none());
+        assert!(!host.entries[0].surface.focused);
+        raw.events = vec![button(true), Event::Text("editor".into())];
+        host.route_input(&ctx, &mut raw);
+        assert_eq!(raw.events.len(), 2);
+    }
+
+    #[test]
     fn fullscreen_addons_fit_phone_width_and_hidden_surfaces_release_input() {
         let mut host = Addons::default();
         host.entries = vec![addon("first-tool"), addon("second-tool")];
@@ -204,7 +297,7 @@ mod tests {
         host.entries[0].surface.rect = Some(Rect::EVERYTHING);
         host.entries[0].surface.focused = true;
         host.entries[1].surface.rect = Some(Rect::EVERYTHING);
-        host.hide_surfaces_except(Some("second-tool"));
+        host.hide_surfaces_except(&["second-tool"]);
         assert!(host.entries[0].surface.rect.is_none());
         assert!(!host.entries[0].surface.focused);
         assert!(host.entries[1].surface.rect.is_some());
@@ -397,9 +490,12 @@ impl Surface {
 }
 
 impl Addons {
-    pub fn hide_surfaces_except(&mut self, visible: Option<&str>) {
+    pub fn hide_surfaces_except(&mut self, visible: &[&str]) {
         for addon in &mut self.entries {
-            if visible != Some(addon.manifest.id.as_str()) {
+            if !addon.enabled
+                || addon.error.is_some()
+                || !visible.contains(&addon.manifest.id.as_str())
+            {
                 if addon.surface.focused {
                     addon.surface.focused = false;
                     addon.surface.events.push(Event::WindowFocused(false));
@@ -414,54 +510,65 @@ impl Addons {
     }
 
     pub fn route_input(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
-        for addon in &mut self.entries {
-            if !addon.enabled || addon.manifest.panel != focus_addon_sdk::Panel::Right {
-                continue;
-            }
-            let surface = &mut addon.surface;
-            let Some(rect) = surface.rect else { continue };
-            raw.events.retain(|event| {
-                match event {
-                    Event::PointerButton {
-                        pos, pressed: true, ..
-                    } => {
-                        let inside = rect.contains(*pos);
-                        if !inside && surface.focused {
-                            surface.events.push(Event::WindowFocused(false));
-                        }
-                        surface.focused = inside;
-                    }
-                    Event::WindowFocused(false) => surface.focused = false,
-                    _ => (),
+        raw.events.retain(|event| {
+            let press = match event {
+                Event::PointerButton {
+                    pos, pressed: true, ..
+                } => Some(*pos),
+                _ => None,
+            };
+            let target = press.and_then(|pos| {
+                self.entries.iter().position(|addon| {
+                    addon.enabled && addon.surface.rect.is_some_and(|rect| rect.contains(pos))
+                })
+            });
+            let keyboard = matches!(
+                event,
+                Event::Key { .. }
+                    | Event::Text(_)
+                    | Event::Paste(_)
+                    | Event::Copy
+                    | Event::Cut
+                    | Event::Ime(_)
+                    | Event::ModifiersChanged(_)
+            );
+            let pointer = matches!(
+                event,
+                Event::PointerMoved(_)
+                    | Event::PointerButton { .. }
+                    | Event::Touch { .. }
+                    | Event::PointerGone
+                    | Event::MouseWheel { .. }
+            );
+            let mut consumed = false;
+            for (index, addon) in self.entries.iter_mut().enumerate() {
+                let surface = &mut addon.surface;
+                if !addon.enabled || surface.rect.is_none() {
+                    continue;
                 }
-                let keyboard = matches!(
-                    event,
-                    Event::Key { .. }
-                        | Event::Text(_)
-                        | Event::Paste(_)
-                        | Event::Copy
-                        | Event::Cut
-                        | Event::Ime(_)
-                        | Event::ModifiersChanged(_)
-                );
-                let pointer = matches!(
-                    event,
-                    Event::PointerMoved(_)
-                        | Event::PointerButton { .. }
-                        | Event::Touch { .. }
-                        | Event::PointerGone
-                        | Event::MouseWheel { .. }
-                );
-                if (keyboard && surface.focused)
-                    || pointer
+                if press.is_some() {
+                    let focused = target == Some(index);
+                    if !focused && surface.focused {
+                        surface.events.push(Event::WindowFocused(false));
+                    }
+                    surface.focused = focused;
+                } else if matches!(event, Event::WindowFocused(false)) {
+                    surface.focused = false;
+                }
+                let keyboard_for_surface = keyboard && surface.focused;
+                // Continue sending releases and motion so drags can end outside the panel.
+                if keyboard_for_surface
+                    || (pointer && (press.is_none() || target == Some(index)))
                     || matches!(event, Event::WindowFocused(_))
                 {
                     surface.events.push(event.clone());
                 }
-                !(keyboard && surface.focused)
-            });
-        }
+                consumed |= keyboard_for_surface;
+            }
+            !consumed
+        });
     }
+
     pub fn right_panel(
         &mut self,
         root: &mut egui::Ui,
@@ -478,7 +585,9 @@ impl Addons {
             .map(|a| a.manifest.id.clone())
             .collect();
         for addon in &mut self.entries {
-            addon.surface.rect = None;
+            if addon.manifest.panel == focus_addon_sdk::Panel::Right {
+                addon.surface.rect = None;
+            }
         }
         if available.is_empty() {
             *selected = None;

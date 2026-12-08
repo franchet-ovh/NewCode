@@ -66,6 +66,11 @@ impl App {
         let enabled = !self.automation_enabled();
         self.stored.automation.insert(repo.slug(), enabled);
         self.store()?;
+        eprintln!(
+            "INFO Agents queue for {} is {}",
+            repo.slug(),
+            if enabled { "enabled" } else { "paused" }
+        );
         self.automation_checked = None;
         self.notice = if enabled {
             "Issue queue enabled"
@@ -293,9 +298,18 @@ impl App {
         )
         .map_err(|e| e.to_string())?;
         for record in jobs.iter().filter(|r| {
-            r.owner == "github" && matches!(r.status.as_str(), "completed" | "publishing")
+            r.owner == "github"
+                && matches!(
+                    r.status.as_str(),
+                    "completed" | "publishing" | "needs_input"
+                )
         }) {
-            if record.request.metadata["phase"] == "plan"
+            let needs_input = record
+                .result
+                .as_ref()
+                .is_some_and(|r| r.status == "needs_input");
+            if !needs_input
+                && record.request.metadata["phase"] == "plan"
                 && !self.assistants.iter().any(|a| {
                     a.id == record.request.assistant
                         && a.enabled
@@ -305,14 +319,31 @@ impl App {
                 })
             {
                 // Catalog notifications may arrive after retained jobs at editor startup.
+                eprintln!(
+                    "INFO Agents plan for {} is waiting for the harness catalog",
+                    record.request.key
+                );
                 continue;
             }
-            let result = if record.request.metadata["phase"] == "plan" {
+            let result = if needs_input {
+                self.agent_update(
+                    host,
+                    record,
+                    "publishing",
+                    "Posting clarification to the issue",
+                    record.pr_url.clone(),
+                )?;
+                self.publish_clarification(host, record)
+            } else if record.request.metadata["phase"] == "plan" {
                 self.publish_plan(host, record)
             } else {
                 self.publish_agent(host, record)
             };
             if let Err(error) = result {
+                eprintln!(
+                    "WARN Agents publication for {} stopped: {error}",
+                    record.request.key
+                );
                 self.agent_update(host, record, "blocked", &format!("Publication stopped: {error}. Retry explicitly after checking the remote state."), record.pr_url.clone())?;
             }
         }
@@ -339,16 +370,14 @@ impl App {
                 )?,
             }
         }
-        if !self.automation_enabled()
-            || jobs.iter().any(|r| {
-                matches!(
-                    r.status.as_str(),
-                    "preparing" | "running" | "completed" | "publishing"
-                )
-            })
-        {
+        if !self.automation_enabled() {
             return Ok(());
         }
+        if busy {
+            eprintln!("INFO Agents queue is waiting for an active job");
+            return Ok(());
+        }
+        let repo = self.repo()?;
         let harness = host
             .service(self.context.generation, Service::AgentHarness)?
             .result()?;
@@ -359,9 +388,16 @@ impl App {
             .and_then(|a| a.capabilities.clone())
             .filter(|c| !c.models.is_empty())
         else {
+            eprintln!(
+                "INFO Agents queue for {} is waiting for the {harness} model catalog",
+                repo.slug()
+            );
             return Ok(());
         };
-        let repo = self.repo()?;
+        eprintln!(
+            "INFO Agents scanning the issue queue for {} with {harness}",
+            repo.slug()
+        );
         // Validated work has priority. Both stages share the host's exclusive worker lease.
         for label in ["ai:validated", "ai:ready"] {
             for page in 1..=20 {
@@ -438,6 +474,7 @@ impl App {
                         };
                         host.service(self.context.generation, Service::StartAgent { request })?
                             .result()?;
+                        eprintln!("INFO Agents requested planning for {key} with {harness}");
                         return Ok(());
                     }
                     let selection = label_selection(issue, &caps)?;
@@ -462,6 +499,9 @@ impl App {
                     self.branch = previous_branch;
                     self.assistant = previous_assistant;
                     self.assistant_selection = previous_selection;
+                    if result.is_ok() {
+                        eprintln!("INFO Agents requested implementation for {key} with {harness}");
+                    }
                     return result;
                 }
                 if items.len() < 50 {
@@ -474,6 +514,7 @@ impl App {
                 }
             }
         }
+        eprintln!("INFO Agents found no eligible issues in {}", repo.slug());
         Ok(())
     }
 }

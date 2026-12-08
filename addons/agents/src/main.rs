@@ -19,10 +19,88 @@ struct App {
     show_finished: bool,
     pending_remove: Option<String>,
 }
+fn job_title(record: &AgentRecord) -> &str {
+    record.request.metadata["title"]
+        .as_str()
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(&record.request.key)
+}
+
+fn job_issue_number(record: &AgentRecord) -> Option<u64> {
+    record.request.metadata["number"].as_u64().or_else(|| {
+        let (_, suffix) = record.request.key.rsplit_once('#')?;
+        suffix.split(':').next()?.parse().ok()
+    })
+}
+
+fn job_title_preview(title: &str) -> String {
+    let line = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = line.chars();
+    let mut preview: String = chars.by_ref().take(24).collect();
+    if chars.next().is_some() {
+        preview.pop();
+        preview.push('…');
+    }
+    preview
+}
+
+fn job_row(ui: &mut egui::Ui, record: &AgentRecord, details: impl FnOnce(&mut egui::Ui)) {
+    let theme = focus_addon_support::ui_theme::colors(ui);
+    let (state, color) = match record.status.as_str() {
+        "preparing" => ("Preparing", theme.accent),
+        "running" => ("Running", theme.accent),
+        "completed" => ("Completed", theme.success),
+        "publishing" => ("Publishing", theme.accent),
+        "planned" => ("Planned", theme.success),
+        "published" => ("Published", theme.success),
+        "merging" => ("Merging", theme.accent),
+        "merged" => ("Merged", theme.success),
+        "blocked" => ("Blocked", theme.error),
+        "needs_input" => ("Needs input", theme.warning),
+        "interrupted" => ("Interrupted", theme.warning),
+        "cancelled" => ("Cancelled", theme.muted),
+        other => (other, theme.muted),
+    };
+    let id = ui.make_persistent_id(("agent-job", &record.id));
+    let state = egui::RichText::new(state).color(color);
+    let title = egui::RichText::new(job_title_preview(job_title(record))).strong();
+    let mut clicked = false;
+    let mut header =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
+            .show_header(ui, |ui| {
+                let row = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(state).extend().selectable(false));
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if let Some(number) = job_issue_number(record) {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("#{number}:")).strong(),
+                                )
+                                .extend()
+                                .selectable(false),
+                            );
+                        }
+                        ui.add(egui::Label::new(title).truncate().selectable(false));
+                    });
+                });
+                clicked = ui
+                    .interact(row.response.rect, id.with("summary"), egui::Sense::click())
+                    .clicked();
+            });
+    if clicked {
+        header.toggle();
+    }
+    header.body(details);
+}
+
 impl App {
     fn environment(&mut self, environment: AgentEnvironment) -> Result<(), String> {
         if self.jobs.root.as_ref() != Some(&environment.root) {
             self.jobs.load_from(environment.root.clone())?;
+            eprintln!("INFO Loaded {} agent jobs", self.jobs.records.len());
+        }
+        if self.jobs.environment.selected != environment.selected {
+            eprintln!("INFO Configured harness: {}", environment.selected);
         }
         self.jobs.environment = environment;
         Ok(())
@@ -247,31 +325,33 @@ impl Panel for App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             for record in records {
                 ui.separator();
-                ui.strong(record.request.metadata["title"].as_str().unwrap_or(&record.request.key));
-                ui.label(format!("{} · {}", record.request.assistant, record.status));
-                ui.label(&record.message);
-                ui.label(format!("Branch: {}", record.request.branch));
-                if record.request.session.selection.mode == "plan" { ui.label("Planning · no worktree"); } else { ui.label("Worktree:"); ui.monospace(record.worktree.display().to_string()); }
-                ui.horizontal_wrapped(|ui| {
-                    if !record.worktree.as_os_str().is_empty() && ui.button("Copy path").clicked() { ctx.copy_text(record.worktree.display().to_string()); }
-                    if ui.add_enabled(!self.jobs.is_removing(&record.id) && record.worktree.is_dir(), egui::Button::new("Open worktree")).clicked() { if let Some(host) = &self.host { host.request(Service::OpenWorkspace { path: record.worktree.clone() }); } }
-                    if record.status == "published" {
-                        if self.jobs.is_removing(&record.id) { ui.spinner(); ui.label("Removing job…"); }
-                        else if ui.button("Remove job").clicked() { self.pending_remove = Some(record.id.clone()); }
+                job_row(ui, &record, |ui| {
+                    ui.strong(job_title(&record));
+                    ui.label(format!("{} · {}", record.request.assistant, record.status));
+                    ui.label(&record.message);
+                    ui.label(format!("Branch: {}", record.request.branch));
+                    if record.request.session.selection.mode == "plan" { ui.label("Planning · no worktree"); } else { ui.label("Worktree:"); ui.monospace(record.worktree.display().to_string()); }
+                    ui.horizontal_wrapped(|ui| {
+                        if !record.worktree.as_os_str().is_empty() && ui.button("Copy path").clicked() { ctx.copy_text(record.worktree.display().to_string()); }
+                        if ui.add_enabled(!self.jobs.is_removing(&record.id) && record.worktree.is_dir(), egui::Button::new("Open worktree")).clicked() { if let Some(host) = &self.host { host.request(Service::OpenWorkspace { path: record.worktree.clone() }); } }
+                        if record.status == "published" {
+                            if self.jobs.is_removing(&record.id) { ui.spinner(); ui.label("Removing job…"); }
+                            else if ui.button("Remove job").clicked() { self.pending_remove = Some(record.id.clone()); }
+                        }
+                        if matches!(record.status.as_str(), "running" | "preparing") {
+                            if self.jobs.owns(&record.id) { if ui.button("Stop").clicked() { cancel = Some(record.id.clone()); } }
+                            else { ui.label("Running in another editor instance"); }
+                        }
+                    });
+                    if matches!(record.status.as_str(), "blocked" | "needs_input" | "interrupted" | "cancelled") {
+                        if record.result.as_ref().is_none_or(|r| r.status != "ready") { ui.label("Additional instructions for retry (optional)"); ui.text_edit_multiline(self.notes.entry(record.id.clone()).or_default()); }
+                        if ui.button("Retry / resume").clicked() { retry = Some((record.clone(), false)); }
+                        if record.result.as_ref().is_some_and(|r| r.status == "ready") && ui.button("Re-run coding and checks").clicked() { retry = Some((record.clone(), true)); }
                     }
-                    if matches!(record.status.as_str(), "running" | "preparing") {
-                        if self.jobs.owns(&record.id) { if ui.button("Stop").clicked() { cancel = Some(record.id.clone()); } }
-                        else { ui.label("Running in another editor instance"); }
-                    }
+                    if let Some(session) = &record.session_id { ui.label(format!("Session: {session}")); }
+                    if let Some(url) = &record.pr_url { ui.hyperlink_to("Open pull request", url); }
+                    if let Some(result) = &record.result { ui.collapsing("Result and validation", |ui| { ui.label(&result.summary); for test in &result.tests { ui.label(test); } }); }
                 });
-                if matches!(record.status.as_str(), "blocked" | "needs_input" | "interrupted" | "cancelled") {
-                    if record.result.as_ref().is_none_or(|r| r.status != "ready") { ui.label("Additional instructions for retry (optional)"); ui.text_edit_multiline(self.notes.entry(record.id.clone()).or_default()); }
-                    if ui.button("Retry / resume").clicked() { retry = Some((record.clone(), false)); }
-                    if record.result.as_ref().is_some_and(|r| r.status == "ready") && ui.button("Re-run coding and checks").clicked() { retry = Some((record.clone(), true)); }
-                }
-                if let Some(session) = &record.session_id { ui.label(format!("Session: {session}")); }
-                if let Some(url) = &record.pr_url { ui.hyperlink_to("Open pull request", url); }
-                if let Some(result) = &record.result { ui.collapsing("Result and validation", |ui| { ui.label(&result.summary); for test in &result.tests { ui.label(test); } }); }
             }
             ui.separator(); ui.strong("Foreground assistants");
             for harness in &self.jobs.environment.harnesses { if let Some(caps) = &harness.capabilities { ui.label(format!("{} · {}", harness.manifest.name, caps.status)); } }
@@ -310,9 +390,14 @@ impl Panel for App {
         }
     }
 }
+include!(concat!(env!("OUT_DIR"), "/addon_info.rs"));
+
 fn main() {
+    if print_addon_info() {
+        return;
+    }
     if std::env::args().any(|arg| arg == "--version") {
-        println!("focus-addon-agents {}", env!("CARGO_PKG_VERSION"));
+        println!("focus-addon-agents {}", ADDON_BUILD_VERSION);
         return;
     }
     if let Err(error) = runner::run(App::default()) {
@@ -367,6 +452,132 @@ mod tests {
         );
         assert!(app.jobs.records.is_empty());
     }
+    fn job(id: &str, status: &str, message: &str) -> AgentRecord {
+        AgentRecord {
+            id: id.into(),
+            owner: "github".into(),
+            workspace: PathBuf::new(),
+            worktree: PathBuf::new(),
+            request: focus_addon_sdk::AgentRequest {
+                key: "owner/repo#42:plan".into(),
+                assistant: "codex".into(),
+                remote: "origin".into(),
+                branch: String::new(),
+                session: focus_addon_sdk::AssistantSession {
+                    selection: Default::default(),
+                    prompt: String::new(),
+                },
+                skill: String::new(),
+                metadata: serde_json::json!({"title":"A long issue title that must stay on one row"}),
+                retry: false,
+            },
+            status: status.into(),
+            message: message.into(),
+            session_id: None,
+            result: None,
+            pr_url: None,
+            tree_fingerprint: None,
+        }
+    }
+
+    #[test]
+    fn job_row_preview_uses_issue_metadata_and_supports_older_records() {
+        let mut record = job("plan", "blocked", "Needs clarification");
+        assert_eq!(job_issue_number(&record), Some(42));
+        record.request.metadata["number"] = 17.into();
+        assert_eq!(job_issue_number(&record), Some(17));
+        record.request.metadata = serde_json::Value::Null;
+        assert_eq!(job_title(&record), "owner/repo#42:plan");
+        record.request.key = "legacy job".into();
+        assert_eq!(job_issue_number(&record), None);
+        assert_eq!(
+            job_title_preview(
+                "short
+  title"
+            ),
+            "short title"
+        );
+        assert_eq!(
+            job_title_preview(&"é".repeat(25)),
+            format!("{}…", "é".repeat(23))
+        );
+    }
+
+    #[test]
+    fn job_rows_are_compact_expand_independently_and_filter_finished_jobs() {
+        let label_position = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|clipped| {
+                let egui::Shape::Text(text) = &clipped.shape else {
+                    return None;
+                };
+                let pos = text.visual_bounding_rect().center();
+                (text.galley.job.text == label && clipped.clip_rect.contains(pos)).then_some(pos)
+            })
+        };
+        for width in [180.0, 360.0] {
+            let ctx = egui::Context::default();
+            let mut app = App::default();
+            for record in [
+                job("a-plan", "blocked", "Planning details"),
+                job("b-implementation", "running", "Implementation details"),
+                job("c-previous", "published", "Previous job details"),
+            ] {
+                app.jobs.records.insert(record.id.clone(), record);
+            }
+            let frame = |app: &mut App, events| {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 560.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.show(ui, &ctx),
+                );
+                output.textures_delta.clear();
+                output
+            };
+            let output = frame(&mut app, vec![]);
+            let running = label_position(&output, "Running").unwrap();
+            let blocked = label_position(&output, "Blocked").unwrap();
+            let number = label_position(&output, "#42:").unwrap();
+            assert!(
+                number.x < running.x && running.x < width,
+                "width {width}, issue number {number:?}, state {running:?}"
+            );
+            assert!(running.y < blocked.y);
+            assert!(label_position(&output, "Published").is_none());
+            assert!(label_position(&output, "Planning details").is_none());
+            assert!(label_position(&output, "Implementation details").is_none());
+
+            frame(&mut app, vec![egui::Event::PointerMoved(running)]);
+            for pressed in [true, false] {
+                frame(
+                    &mut app,
+                    vec![egui::Event::PointerButton {
+                        pos: running,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: Default::default(),
+                    }],
+                );
+            }
+            let mut output = frame(&mut app, vec![]);
+            for _ in 0..15 {
+                output = frame(&mut app, vec![]);
+            }
+            assert!(label_position(&output, "Implementation details").is_some());
+            assert!(label_position(&output, "Planning details").is_none());
+
+            app.show_finished = true;
+            let output = frame(&mut app, vec![]);
+            assert!(label_position(&output, "Published").is_some());
+            assert!(label_position(&output, "Previous job details").is_none());
+        }
+    }
+
     #[test]
     fn listing_retained_jobs_does_not_require_a_configured_harness() {
         let root = tempfile::tempdir().unwrap();

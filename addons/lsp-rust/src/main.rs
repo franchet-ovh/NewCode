@@ -1,3 +1,8 @@
+include!(concat!(env!("OUT_DIR"), "/addon_info.rs"));
+
 fn main() {
-    focus_language_addon::run("rust", env!("CARGO_PKG_VERSION"));
+    if print_addon_info() {
+        return;
+    }
+    focus_language_addon::run("rust", ADDON_BUILD_VERSION);
 }

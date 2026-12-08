@@ -33,6 +33,8 @@ pub struct Manifest {
     #[serde(deserialize_with = "required_category")]
     pub category: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_build: Option<String>,
     pub protocol: u32,
     #[serde(default)]
     pub editor_version_req: Option<String>,
@@ -56,6 +58,25 @@ pub struct Manifest {
     pub environment: Vec<String>,
     #[serde(default)]
     pub settings: Vec<Setting>,
+}
+
+impl Manifest {
+    pub fn display_version(&self) -> std::borrow::Cow<'_, str> {
+        version_with_local_build(&self.version, self.local_build.as_deref())
+    }
+}
+
+pub fn version_with_local_build<'a>(
+    version: &'a str,
+    timestamp: Option<&str>,
+) -> std::borrow::Cow<'a, str> {
+    match timestamp {
+        Some(timestamp) => {
+            let separator = if version.contains('+') { "." } else { "+" };
+            format!("{version}{separator}local.{timestamp}").into()
+        }
+        None => version.into(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

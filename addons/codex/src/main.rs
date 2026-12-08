@@ -105,13 +105,18 @@ impl Panel for App {
         self.current.state().into()
     }
 }
+include!(concat!(env!("OUT_DIR"), "/addon_info.rs"));
+
 fn main() {
+    if print_addon_info() {
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--agent-worker") {
         focus_addon_support::agent::entrypoint(agent_worker::run);
         return;
     }
     if std::env::args().any(|arg| arg == "--version") {
-        println!("focus-addon-codex {}", env!("CARGO_PKG_VERSION"));
+        println!("focus-addon-codex {}", ADDON_BUILD_VERSION);
         return;
     }
     if let Some(result) = focus_addon_support::container::entry() {

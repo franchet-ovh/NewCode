@@ -25,6 +25,13 @@ mod workspaces;
 #[cfg(test)]
 use eframe::egui;
 
+fn display_version() -> std::borrow::Cow<'static, str> {
+    focus_addon_sdk::version_with_local_build(
+        env!("CARGO_PKG_VERSION"),
+        option_env!("FOCUS_LOCAL_BUILD_TIMESTAMP"),
+    )
+}
+
 pub fn editor_main() -> Result<(), Box<dyn std::error::Error>> {
     let result = run();
     terminal::finish_shutdown();
@@ -36,7 +43,31 @@ pub fn editor_main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut raw = std::env::args_os().skip(1);
-    if raw.next().as_deref() == Some(std::ffi::OsStr::new("--check-addon-compatibility")) {
+    let first = raw.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--addon-info")) {
+        let directory = raw.next().ok_or("Expected an addon package directory")?;
+        if raw.next().is_some() {
+            return Err("Expected one addon package directory".into());
+        }
+        let manifest = addons::inspect_addon_directory(std::path::Path::new(&directory))?;
+        println!("{}", serde_json::to_string(&manifest)?);
+        return Ok(());
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--install-addon-directory")) {
+        let directory = raw.next().ok_or("Expected an addon package directory")?;
+        let root = raw.next().ok_or("Expected an application data directory")?;
+        if raw.next().is_some() {
+            return Err(
+                "Expected an addon package directory and an application data directory".into(),
+            );
+        }
+        addons::install_addon_directory(
+            std::path::Path::new(&root),
+            std::path::Path::new(&directory),
+        )?;
+        return Ok(());
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--check-addon-compatibility")) {
         let path = raw.next().ok_or("Expected an addon.toml path")?;
         if raw.next().is_some() {
             return Err("Expected one addon.toml path".into());
@@ -55,7 +86,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if arguments.version {
-        println!("focus-editor {}", env!("CARGO_PKG_VERSION"));
+        println!("focus-editor {}", display_version());
         return Ok(());
     }
     updates::apply_at_startup();
@@ -84,7 +115,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     logging::init(&arguments)?;
     log::debug!("Launch arguments validated");
-    log::info!("Application starting version={}", env!("CARGO_PKG_VERSION"));
+    log::info!("Application starting version={}", display_version());
     if arguments.headless {
         browser::run_headless(&arguments)?;
     } else if !arguments.ui {

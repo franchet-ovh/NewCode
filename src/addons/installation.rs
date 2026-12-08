@@ -1,6 +1,10 @@
 use super::*;
-use std::fs;
+use object::{Object, ObjectSection};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Component;
+
+const MAX_MANIFEST: usize = 64 * 1024;
 
 pub(super) fn load_manifest(path: &Path) -> Result<Manifest, String> {
     load_manifest_for_target(path, packages::target())
@@ -10,12 +14,110 @@ pub(super) fn load_manifest_for_target(
     path: &Path,
     target: Option<&str>,
 ) -> Result<Manifest, String> {
+    let directory = path.parent().ok_or("Missing addon directory")?;
     let metadata = fs::metadata(path).map_err(|e| e.to_string())?;
-    if metadata.len() > 64 * 1024 {
+    if metadata.len() > MAX_MANIFEST as u64 {
         return Err("Addon manifest is too large".into());
     }
-    let manifest: Manifest = toml::from_str(&fs::read_to_string(path).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    let mut legacy: Manifest =
+        toml::from_str(&fs::read_to_string(path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    validate_manifest(directory, &legacy, target)?;
+    if let Some(embedded) = embedded_manifest(&directory.join(&legacy.executable))? {
+        validate_manifest(directory, &embedded, target)?;
+        if legacy.target.is_none() {
+            legacy.target.clone_from(&embedded.target);
+        }
+        let legacy_json = serde_json::to_value(&legacy).map_err(|e| e.to_string())?;
+        let embedded_json = serde_json::to_value(&embedded).map_err(|e| e.to_string())?;
+        if legacy_json != embedded_json {
+            return Err("Embedded addon metadata does not match addon.toml".into());
+        }
+    }
+    Ok(legacy)
+}
+
+pub(crate) fn load_package_manifest(
+    directory: &Path,
+    target: Option<&str>,
+) -> Result<Manifest, String> {
+    let legacy = directory.join("addon.toml");
+    match legacy.symlink_metadata() {
+        Ok(_) => return load_manifest_for_target(&legacy, target),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.to_string()),
+    }
+    let mut found = None;
+    for entry in fs::read_dir(directory).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
+            continue;
+        }
+        let Some(manifest) = embedded_manifest(&entry.path())? else {
+            continue;
+        };
+        if manifest.executable != Path::new(&entry.file_name()) || found.is_some() {
+            return Err(
+                "Addon package must contain exactly one matching embedded executable".into(),
+            );
+        }
+        validate_manifest(directory, &manifest, target)?;
+        found = Some(manifest);
+    }
+    found.ok_or_else(|| "No embedded addon metadata or addon.toml found".into())
+}
+
+fn embedded_manifest(path: &Path) -> Result<Option<Manifest>, String> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut magic = [0; 4];
+    match file.read_exact(&mut magic) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    }
+    let section_name = match &magic {
+        b"\x7fELF" => ".focus_addon",
+        // Released addons are thin, 64-bit, little-endian Mach-O binaries.
+        b"\xcf\xfa\xed\xfe" => "__focus_addon",
+        _ => return Ok(None),
+    };
+    let reader = object::read::ReadCache::new(file);
+    let executable = object::File::parse(&reader).map_err(|e| e.to_string())?;
+    let mut sections = executable
+        .sections()
+        .filter(|s| s.name() == Ok(section_name));
+    let Some(section) = sections.next() else {
+        return Ok(None);
+    };
+    if sections.next().is_some() || section.size() > MAX_MANIFEST as u64 {
+        return Err("Invalid embedded addon metadata section".into());
+    }
+    #[derive(serde::Deserialize)]
+    struct Info {
+        schema: u32,
+        manifest: Manifest,
+    }
+    let data = section.data().map_err(|e| e.to_string())?;
+    let info: Info = serde_json::from_slice(data)
+        .map_err(|e| format!("Invalid embedded addon metadata: {e}"))?;
+    let expected_architecture = match (section_name, info.manifest.target.as_deref()) {
+        (".focus_addon", Some("x86_64-unknown-linux-gnu" | "x86_64-unknown-linux-musl"))
+        | ("__focus_addon", Some("x86_64-apple-darwin")) => object::Architecture::X86_64,
+        (".focus_addon", Some("aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"))
+        | ("__focus_addon", Some("aarch64-apple-darwin")) => object::Architecture::Aarch64,
+        _ => return Err("Invalid embedded addon target".into()),
+    };
+    if info.schema != 1 || executable.architecture() != expected_architecture {
+        return Err("Unsupported embedded addon schema or mismatched architecture".into());
+    }
+    Ok(Some(info.manifest))
+}
+
+fn validate_manifest(
+    directory: &Path,
+    manifest: &Manifest,
+    target: Option<&str>,
+) -> Result<(), String> {
     if manifest.id.is_empty()
         || !manifest
             .id
@@ -23,6 +125,11 @@ pub(super) fn load_manifest_for_target(
             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
     {
         return Err("Addon ID must contain letters, digits, - or _".into());
+    }
+    if manifest.local_build.as_deref().is_some_and(|timestamp| {
+        timestamp.is_empty() || semver::BuildMetadata::new(timestamp).is_err()
+    }) {
+        return Err("Invalid local addon build timestamp".into());
     }
     focus_addon_sdk::check_compatibility(
         manifest.editor_version_req.as_deref(),
@@ -58,11 +165,7 @@ pub(super) fn load_manifest_for_target(
             return Err("Invalid or duplicate addon language extension".into());
         }
     }
-    let root = path
-        .parent()
-        .ok_or("Missing addon directory")?
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
+    let root = directory.canonicalize().map_err(|e| e.to_string())?;
     for relative in [&manifest.executable, &manifest.icon] {
         if relative.as_os_str().is_empty()
             || !relative
@@ -99,6 +202,29 @@ pub(super) fn load_manifest_for_target(
             return Err("Invalid credential tool/environment".into());
         }
     }
+    Ok(())
+}
+
+pub(crate) fn load_installed_manifest(directory: &Path) -> Result<Manifest, String> {
+    let payload = packages::active_payload(directory)?;
+    let manifest = load_package_manifest(&payload, packages::target())?;
+    if payload != directory {
+        let version = format!("v{}", manifest.display_version());
+        if payload
+            .file_name()
+            .is_none_or(|name| name != version.as_str())
+        {
+            return Err("Active addon release does not match its version".into());
+        }
+        for asset in [&manifest.executable, &manifest.icon] {
+            let alias = asset.components().next().ok_or("Missing addon asset")?;
+            if !fs::read_link(directory.join(alias))
+                .is_ok_and(|link| link == Path::new(".current").join(alias))
+            {
+                return Err("Active addon asset link is missing or invalid".into());
+            }
+        }
+    }
     Ok(manifest)
 }
 
@@ -119,7 +245,7 @@ impl Addons {
                 {
                     continue;
                 }
-                match load_manifest(&path.join("addon.toml")) {
+                match load_installed_manifest(&path) {
                     Ok(manifest) if path.file_name().is_some_and(|n| n == manifest.id.as_str()) => {
                         let enabled = enabled
                             .get(&manifest.id)

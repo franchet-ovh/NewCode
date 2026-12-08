@@ -4,6 +4,7 @@ version = "0.8.3"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
+build = "../../scripts/addon-info.rs"
 [dependencies]
 egui = { version = "=0.36.2", features = ["serde"] }
 focus-addon-support = { path = "../../crates/addon-support" }
@@ -14,3 +15,7 @@ tempfile = "3"
 dirs = "6"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[build-dependencies]
+serde_json = "1"
+toml = "0.8"
