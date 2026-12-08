@@ -13,23 +13,35 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             "Focus Editor Server — authenticated browser gateway
 
 Usage: focus-editor-server [OPTIONS]
+       focus-editor-server --init [--config PATH]
 
 Options:
   --bind IP          Bind address (default: 0.0.0.0)
   --port PORT        Listening port (default: 8999)
-  --config PATH      Server TOML configuration; credentials must be configured
+  --config PATH      Read or initialize this server TOML file
   --log-level LEVEL  trace, debug, info, warn, error, or off
+  --init             Prompt for configuration and save it without starting the server
   -V, --version      Print version
   -h, --help         Print this help
 
 The server runs in the foreground and needs no desktop or Chromium.
-Default configuration: the OS config directory / focus-editor/server.toml
+Default configuration file:
+  Linux: $XDG_CONFIG_HOME/focus-editor/server.toml (~/.config if unset)
+  macOS: ~/Library/Application Support/focus-editor/server.toml
+
+The TOML file accepts bind, port, username, and password. Credentials are required
+and have no defaults. CLI --bind and --port override the file. Environment variables
+FOCUS_EDITOR_SERVER_USERNAME and FOCUS_EDITOR_SERVER_PASSWORD override file credentials.
+--log-level overrides RUST_LOG (default: warn,focus_editor=info).
 
 Examples:
-  focus-editor-server
+  focus-editor-server --init
   focus-editor-server --bind 127.0.0.1 --port 8999 --config ./server.toml"
         );
         return Ok(());
+    }
+    if args.init {
+        return config::Config::initialize(&args);
     }
     if args.version {
         println!("focus-editor-server {}", crate::display_version());

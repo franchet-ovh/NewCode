@@ -184,12 +184,15 @@ Clipboard actions may require browser clipboard permission. Browser-reserved sho
 Start the separate server when you want browser access:
 
 ```sh
+focus-editor-server --init
 focus-editor-server
 focus-editor-server --bind 0.0.0.0 --port 8999
 focus-editor-server --config /path/to/server.toml
 # From source:
 cargo run --release --bin focus-editor-server
 ```
+
+Use `--init --config /path/to/server.toml` to configure a custom file. Setup prompts for the bind address, port, username, and password, hides password input, and exits after saving. Run it again to edit the file. Press Enter to keep a displayed default or the saved password. Use `--help` to list server options.
 
 The server stays in the foreground and defaults to **0.0.0.0:8999**. It requires no display or Chromium installation. Configure its HTTP Basic Auth username and password before starting. On Linux, the default file is `$XDG_CONFIG_HOME/focus-editor/server.toml`, normally `~/.config/focus-editor/server.toml`. On macOS it is `~/Library/Application Support/focus-editor/server.toml`:
 
