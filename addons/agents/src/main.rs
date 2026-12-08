@@ -44,9 +44,19 @@ fn job_title_preview(title: &str) -> String {
     preview
 }
 
-fn job_row(ui: &mut egui::Ui, record: &AgentRecord, details: impl FnOnce(&mut egui::Ui)) {
+fn job_row(
+    ui: &mut egui::Ui,
+    group: &str,
+    record: &AgentRecord,
+    deleting: bool,
+    details: impl FnOnce(&mut egui::Ui),
+) {
     let theme = focus_addon_support::ui_theme::colors(ui);
-    let (state, color) = match record.status.as_str() {
+    let (state, color) = match if deleting {
+        "deleting-now"
+    } else {
+        record.status.as_str()
+    } {
         "preparing" => ("Preparing", theme.accent),
         "running" => ("Running", theme.accent),
         "completed" => ("Completed", theme.success),
@@ -59,10 +69,11 @@ fn job_row(ui: &mut egui::Ui, record: &AgentRecord, details: impl FnOnce(&mut eg
         "needs_input" => ("Needs input", theme.warning),
         "interrupted" => ("Interrupted", theme.warning),
         "cancelled" => ("Cancelled", theme.muted),
+        "deleting-now" => ("Deleting…", theme.warning),
         "deleting" => ("Deletion pending", theme.warning),
         other => (other, theme.muted),
     };
-    let id = ui.make_persistent_id(("agent-job", &record.id));
+    let id = ui.make_persistent_id(("agent-job", group));
     let state = egui::RichText::new(state).color(color);
     let title = egui::RichText::new(job_title_preview(job_title(record))).strong();
     let mut clicked = false;
@@ -316,21 +327,38 @@ impl Panel for App {
         ui.checkbox(&mut self.show_finished, "Show finished jobs");
         let mut cancel = None;
         let mut retry = None;
-        let mut records: Vec<_> = self
-            .jobs
-            .records
-            .values()
-            .filter(|r| self.show_finished || !matches!(r.status.as_str(), "published" | "merged"))
-            .cloned()
+        let mut issues = BTreeMap::new();
+        let priority = |record: &AgentRecord| {
+            (
+                record.status == "deleting",
+                record.request.key
+                    == focus_addon_support::agent::issue_key(&record.owner, &record.request.key),
+            )
+        };
+        for record in self.jobs.records.values() {
+            let current = issues.entry(jobs::issue_group(record)).or_insert(record);
+            if priority(record) > priority(current) {
+                *current = record;
+            }
+        }
+        let mut records: Vec<_> = issues
+            .into_iter()
+            .filter(|(_, record)| {
+                self.show_finished
+                    || self.jobs.is_removing(&record.id)
+                    || !matches!(record.status.as_str(), "published" | "merged")
+            })
+            .map(|(group, record)| (group, record.clone()))
             .collect();
-        records.sort_by_key(|r| !matches!(r.status.as_str(), "running" | "preparing"));
+        records
+            .sort_by_key(|(_, record)| !matches!(record.status.as_str(), "running" | "preparing"));
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for record in records {
+            for (group, record) in records {
                 ui.separator();
-                job_row(ui, &record, |ui| {
-                    let deleting = self.jobs.is_removing(&record.id);
+                let deleting = self.jobs.is_removing(&record.id);
+                job_row(ui, &group, &record, deleting, |ui| {
                     ui.strong(job_title(&record));
-                    ui.label(format!("{} · {}", record.request.assistant, record.status));
+                    ui.label(&record.request.assistant);
                     ui.label(&record.message);
                     ui.label(format!("Branch: {}", record.request.branch));
                     if record.request.session.selection.mode == "plan" { ui.label("Planning · no worktree"); } else { ui.label("Worktree:"); ui.monospace(record.worktree.display().to_string()); }
@@ -339,7 +367,6 @@ impl Panel for App {
                         if ui.add_enabled(!deleting && record.status != "deleting" && record.worktree.is_dir(), egui::Button::new("Open worktree")).clicked() { if let Some(host) = &self.host { host.request(Service::OpenWorkspace { path: record.worktree.clone() }); } }
                         if deleting {
                             ui.spinner();
-                            ui.label("Deleting issue…");
                         } else if self.jobs.can_delete(&record) {
                             let label = if record.status == "deleting" { "Retry deletion…" } else { "Delete issue…" };
                             if ui.button(label).clicked() { self.pending_remove = Some(record.id.clone()); }
@@ -540,8 +567,18 @@ mod tests {
                 job("b-implementation", "running", "Implementation details"),
                 job("c-previous", "published", "Previous job details"),
             ] {
+                let mut record = record;
+                record.request.key = match record.id.as_str() {
+                    "a-plan" => "other/repo#42:plan",
+                    "b-implementation" => "owner/repo#42",
+                    _ => "owner/repo#41",
+                }
+                .into();
                 app.jobs.records.insert(record.id.clone(), record);
             }
+            let mut plan = job("b-plan", "planned", "Earlier plan details");
+            plan.request.key = "owner/repo#42:plan".into();
+            app.jobs.records.insert(plan.id.clone(), plan);
             let frame = |app: &mut App, events| {
                 let mut output = ctx.run_ui(
                     egui::RawInput {
@@ -559,6 +596,7 @@ mod tests {
             };
             let output = frame(&mut app, vec![]);
             let running = label_position(&output, "Running").unwrap();
+            assert!(label_position(&output, "Planned").is_none());
             let blocked = label_position(&output, "Blocked").unwrap();
             let number = label_position(&output, "#42:").unwrap();
             assert!(
@@ -588,6 +626,19 @@ mod tests {
             }
             assert!(label_position(&output, "Implementation details").is_some());
             assert!(label_position(&output, "Planning details").is_none());
+
+            let implementation = app.jobs.records.remove("b-implementation").unwrap();
+            let output = frame(&mut app, vec![]);
+            assert!(label_position(&output, "Earlier plan details").is_some());
+
+            let mut implementation = implementation;
+            implementation.status = "merged".into();
+            app.jobs
+                .records
+                .insert(implementation.id.clone(), implementation);
+            let output = frame(&mut app, vec![]);
+            assert!(label_position(&output, "Planned").is_none());
+            assert!(label_position(&output, "Merged").is_none());
 
             app.show_finished = true;
             let output = frame(&mut app, vec![]);

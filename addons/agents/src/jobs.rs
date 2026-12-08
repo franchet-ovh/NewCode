@@ -24,7 +24,7 @@ fn active(status: &str) -> bool {
     matches!(status, "preparing" | "running")
 }
 
-fn issue_group(record: &AgentRecord) -> String {
+pub(crate) fn issue_group(record: &AgentRecord) -> String {
     services::job_id(
         &record.owner,
         services::issue_key(&record.owner, &record.request.key),
