@@ -571,6 +571,8 @@ Available models, thinking levels, and modes come from the installed Codex catal
 
 Codex initially selects **Plan** when offered, otherwise the first returned mode. While the message box is focused and Codex is idle, **Tab** cycles modes and **Shift+Tab** cycles backward.
 
+Open **Addons → Codex → Workspace settings** to choose **Launch security** for the current workspace. Save and restart the addon to apply the choice. **Use Codex configuration** and **No approval prompts** let Codex restore a resumed session's saved sandbox. Choose **Workspace write without approvals** to explicitly use the workspace-write sandbox when resuming. The Codex panel shows when the active session has full access.
+
 ### Replies, plans, and requests
 
 Replies appear as message cards. Commands and file activity are expandable. Readable reasoning starts expanded and can be collapsed; your choice remains in place as text streams and completes. New turns request automatic reasoning summaries. The panel prefers a supplied summary and falls back to readable reasoning content supplied by Codex, preserving section boundaries and streamed text in live and restored conversations. An empty running reasoning item shows **Thinking…**; empty completed items are hidden. Reasoning cannot be displayed when Codex supplies neither a summary nor readable content.

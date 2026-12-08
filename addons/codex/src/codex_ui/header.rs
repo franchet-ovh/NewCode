@@ -42,6 +42,9 @@ impl CodexUi {
                 more: self.sessions_cursor.is_some(),
             },
         );
+        if self.server.is_some() && self.session_full_access {
+            ui.small("Codex sandbox is off for this session.");
+        }
         match action {
             Some(Action::Start) => self.start(cwd, ctx.clone()),
             Some(Action::Stop) => self.stop(),

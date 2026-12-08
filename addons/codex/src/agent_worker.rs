@@ -15,7 +15,11 @@ fn plan_turn(input: &AgentWorkerInput, thread: &str) -> Value {
 }
 fn run_plan(input: &AgentWorkerInput) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let mut server = crate::app_server::AppServer::spawn(Some(&cwd), egui::Context::default())?;
+    let mut server = crate::app_server::AppServer::spawn(
+        Some(&cwd),
+        egui::Context::default(),
+        crate::app_server::LaunchSecurity::UseConfig,
+    )?;
     plan_session(input, &mut server, &cwd, &mut emit)
 }
 fn plan_session(

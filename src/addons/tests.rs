@@ -91,7 +91,7 @@ fn manifest_rejects_escapes_and_incompatible_protocols() {
     }
 }
 #[test]
-fn manifest_validates_text_setting_keys_and_labels() {
+fn manifest_validates_setting_keys_labels_and_options() {
     let fixture = Fixture::new();
     fixture.manifest();
     let path = fixture.0.join("addon.toml");
@@ -107,6 +107,20 @@ fn manifest_validates_text_setting_keys_and_labels() {
     ] {
         fs::write(&path, format!("{original}\n{settings}")).unwrap();
         assert_eq!(load_manifest(&path).is_ok(), valid);
+    }
+    for (options, valid) in [
+        ("[{value='read-only', label='Read only'}]", true),
+        ("[{value='', label='Default'}]", false),
+        ("[{value='read-only', label=' ' }]", false),
+        (
+            "[{value='read-only', label='First'}, {value='read-only', label='Second'}]",
+            false,
+        ),
+    ] {
+        let manifest =
+            format!("{original}\n[[settings]]\nkey='mode'\nlabel='Mode'\noptions={options}\n");
+        fs::write(&path, manifest).unwrap();
+        assert_eq!(load_manifest(&path).is_ok(), valid, "{options}");
     }
 }
 

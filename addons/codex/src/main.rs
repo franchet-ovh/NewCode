@@ -59,6 +59,7 @@ impl Panel for App {
         if let Some(root) = &self.context.workspace {
             self.current = self.cache.remove(root).unwrap_or_default();
         }
+        self.current.launch_security = app_server::LaunchSecurity::from_state(&self.context.state);
         self.sessions = std::fs::read(self.context.storage.join("sessions.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())

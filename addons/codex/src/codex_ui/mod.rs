@@ -1,5 +1,5 @@
 //! Codex panel state and lifecycle; rendering and protocol handling are separate modules.
-use crate::app_server::AppServer;
+use crate::app_server::{AppServer, LaunchSecurity};
 use egui;
 use messages::{Message, PendingRequest};
 use serde_json::{Value, json};
@@ -22,6 +22,8 @@ mod tests;
 
 pub(crate) struct CodexUi {
     server: Option<AppServer>,
+    pub(crate) launch_security: LaunchSecurity,
+    session_full_access: bool,
     input: String,
     thread_id: Option<String>,
     turn_id: Option<String>,
@@ -55,6 +57,8 @@ impl Default for CodexUi {
     fn default() -> Self {
         Self {
             server: None,
+            launch_security: LaunchSecurity::default(),
+            session_full_access: false,
             input: String::new(),
             thread_id: None,
             turn_id: None,
@@ -121,7 +125,7 @@ impl CodexUi {
         if self.server.is_some() {
             return;
         }
-        match AppServer::spawn(cwd, ctx) {
+        match AppServer::spawn(cwd, ctx, self.launch_security) {
             Ok(mut server) => {
                 self.initializing_id = match server.request("initialize", json!({
                     "clientInfo":{"name":"focus_editor","title":"Focus Editor","version":env!("CARGO_PKG_VERSION")},
@@ -135,6 +139,7 @@ impl CodexUi {
                 self.models.clear();
                 self.modes.clear();
                 self.last_usage = None;
+                self.session_full_access = false;
                 self.server = Some(server);
                 self.status = "Connecting to Codex…".into();
                 self.thread_id = None;
@@ -156,6 +161,7 @@ impl CodexUi {
         }
         self.clear_plan();
         self.server = None;
+        self.session_full_access = false;
         self.thread_id = None;
         self.busy = false;
         self.turn_id = None;

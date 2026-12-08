@@ -151,6 +151,15 @@ fn validate_manifest(
         {
             return Err("Invalid or duplicate addon setting".into());
         }
+        let mut option_values = std::collections::HashSet::new();
+        for option in &setting.options {
+            if !focus_addon_sdk::valid_id(&option.value)
+                || option.label.trim().is_empty()
+                || !option_values.insert(&option.value)
+            {
+                return Err("Invalid or duplicate addon setting option".into());
+            }
+        }
     }
     let mut extensions = std::collections::HashSet::new();
     for language in &manifest.languages {

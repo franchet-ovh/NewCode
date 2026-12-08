@@ -81,6 +81,13 @@ impl CodexUi {
         }
         let method = if let Some(id) = previous {
             params["threadId"] = json!(id);
+            // Saved thread settings can take precedence over the App Server defaults.
+            if let Some(policy) = self.launch_security.approval_policy() {
+                params["approvalPolicy"] = json!(policy);
+            }
+            if let Some(mode) = self.launch_security.sandbox_mode() {
+                params["sandbox"] = json!(mode);
+            }
             "thread/resume"
         } else {
             "thread/start"
