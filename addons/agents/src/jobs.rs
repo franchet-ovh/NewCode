@@ -333,6 +333,7 @@ impl Manager {
             .into(),
             session_id: previous_session,
             session_history,
+            diagnostic: None,
             result: None,
             pr_url: previous_pr,
             tree_fingerprint: None,
@@ -388,16 +389,29 @@ impl Manager {
                 .into();
                 job.message = services::scrub(&error, None);
             }
-            if matches!(job.status.as_str(), "blocked" | "cancelled") {
-                eprintln!(
-                    "WARN Job {} {}: {}",
-                    job.request.key, job.status, job.message
-                );
-            } else {
-                eprintln!(
+            if job.status != "blocked" {
+                job.diagnostic = None;
+            }
+            match job.status.as_str() {
+                "blocked" => {
+                    let detail = job
+                        .diagnostic
+                        .as_deref()
+                        .filter(|detail| *detail != job.message);
+                    let detail = detail
+                        .map(|detail| format!(" | {}", detail.replace('\n', " ")))
+                        .unwrap_or_default();
+                    eprintln!(
+                        "ERROR Job {} blocked: {}{detail}",
+                        job.request.key,
+                        job.message.replace('\n', " ")
+                    );
+                }
+                "cancelled" => eprintln!("WARN Job {} cancelled: {}", job.request.key, job.message),
+                _ => eprintln!(
                     "INFO Job {} finished with status {}",
                     job.request.key, job.status
-                );
+                ),
             }
             update(&job);
         });
@@ -745,6 +759,9 @@ fn run(
     let started = Instant::now();
     loop {
         for event in events.try_iter() {
+            if let Some(detail) = event.diagnostic.as_deref().and_then(services::diagnostic) {
+                record.diagnostic = Some(detail);
+            }
             if let Some(message) = event.message {
                 record.message = services::scrub(&message, None).chars().take(8192).collect();
             }
@@ -777,6 +794,9 @@ fn run(
             }
             // stdout closes after the worker exits. Drain the final result before deciding success.
             while let Ok(event) = events.recv_timeout(Duration::from_secs(1)) {
+                if let Some(detail) = event.diagnostic.as_deref().and_then(services::diagnostic) {
+                    record.diagnostic = Some(detail);
+                }
                 if let Some(session) = event.session_id {
                     record.remember_session(session);
                 }
@@ -883,6 +903,51 @@ mod tests {
         }
     }
     #[test]
+    fn blocked_planning_retains_sanitized_diagnostic_and_retry_clears_it() {
+        let (_temp, repo, worker, mut manager, manifest, mut request) = fixture();
+        request.session.selection.mode = "plan".into();
+        fs::write(&worker, r#"#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secret)"}' '{"result":{"status":"blocked","summary":"Repository inspection failed","tests":[],"title":"","body":""}}'
+"#).unwrap();
+        let ctx = egui::Context::default();
+        let record = manager
+            .start(
+                "github".into(),
+                repo.clone(),
+                manifest.clone(),
+                worker.clone(),
+                request.clone(),
+                ctx.clone(),
+            )
+            .unwrap();
+        let blocked = wait(&mut manager, &record.id);
+        assert_eq!(blocked.status, "blocked");
+        assert_eq!(blocked.message, "Repository inspection failed");
+        let job_file = manager
+            .root
+            .as_ref()
+            .unwrap()
+            .join("jobs")
+            .join(&record.id)
+            .join("job.json");
+        let saved: AgentRecord = serde_json::from_slice(&fs::read(job_file).unwrap()).unwrap();
+        assert_eq!(
+            saved.diagnostic.as_deref(),
+            Some("fatal: read-only file system (api_key=[redacted]")
+        );
+        fs::write(&worker, "#!/bin/sh\ncat >/dev/null\nexit 1\n").unwrap();
+        request.retry = true;
+        manager
+            .start("github".into(), repo, manifest, worker, request, ctx)
+            .unwrap();
+        let failed = wait(&mut manager, &record.id);
+        assert_eq!(failed.status, "blocked");
+        assert!(failed.message.contains("worker exited"));
+        assert!(failed.diagnostic.is_none());
+    }
+
+    #[test]
     fn deletion_replies_keep_both_jobs_on_failure_and_clear_both_on_success() {
         let (_temp, repo, _worker, mut manager, _manifest, request) = fixture();
         let root = manager.root.clone().unwrap();
@@ -897,6 +962,7 @@ mod tests {
             message: "Published".into(),
             session_id: None,
             session_history: vec![],
+            diagnostic: None,
             result: None,
             pr_url: None,
             tree_fingerprint: None,

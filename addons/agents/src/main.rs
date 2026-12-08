@@ -65,7 +65,7 @@ fn job_row(
         "published" => ("Published", theme.success),
         "merging" => ("Merging", theme.accent),
         "merged" => ("Merged", theme.success),
-        "blocked" => ("Blocked", theme.error),
+        "blocked" => ("Error", theme.error),
         "needs_input" => ("Needs input", theme.warning),
         "interrupted" => ("Interrupted", theme.warning),
         "cancelled" => ("Cancelled", theme.muted),
@@ -189,6 +189,7 @@ impl App {
                 fresh.status = "completed".into();
                 fresh.message = "Publication retry requested; waiting for source addon".into();
             }
+            fresh.diagnostic = None;
             jobs::save(&root, &fresh)?;
             self.jobs.records.insert(fresh.id.clone(), fresh);
         } else {
@@ -360,6 +361,11 @@ impl Panel for App {
                     ui.strong(job_title(&record));
                     ui.label(&record.request.assistant);
                     ui.label(&record.message);
+                    if record.status == "blocked" && let Some(detail) = &record.diagnostic
+                        && detail != &record.message
+                    {
+                        ui.collapsing("Harness error", |ui| { ui.monospace(detail); });
+                    }
                     ui.label(format!("Branch: {}", record.request.branch));
                     if record.request.session.selection.mode == "plan" { ui.label("Planning · no worktree"); } else { ui.label("Worktree:"); ui.monospace(record.worktree.display().to_string()); }
                     ui.horizontal_wrapped(|ui| {
@@ -519,6 +525,7 @@ mod tests {
             message: message.into(),
             session_id: None,
             session_history: vec![],
+            diagnostic: None,
             result: None,
             pr_url: None,
             tree_fingerprint: None,
@@ -597,7 +604,7 @@ mod tests {
             let output = frame(&mut app, vec![]);
             let running = label_position(&output, "Running").unwrap();
             assert!(label_position(&output, "Planned").is_none());
-            let blocked = label_position(&output, "Blocked").unwrap();
+            let blocked = label_position(&output, "Error").unwrap();
             let number = label_position(&output, "#42:").unwrap();
             assert!(
                 number.x < running.x && running.x < width,
