@@ -96,7 +96,11 @@ impl EditorApp {
                                 text.clone(),
                                 crate::filesystem::DiskVersion::read(path),
                             );
-                            self.buffer = text;
+                            self.clear_columns();
+                            if self.buffer != text {
+                                self.source_history.remove(&self.editor_id());
+                                self.buffer = text;
+                            }
                         }
                         Err(error) => {
                             self.status =

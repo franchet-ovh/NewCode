@@ -80,6 +80,7 @@ impl EditorApp {
                 return false;
             }
         };
+        self.clear_columns();
         if self.dirty {
             if let Some(outgoing) = self.active_file.clone() {
                 self.keep_preview(&outgoing);
@@ -93,7 +94,9 @@ impl EditorApp {
                 if self.file_is_dirty(&preview) {
                     return None;
                 }
-                self.document_ids.remove(&preview);
+                if let Some(id) = self.document_ids.remove(&preview) {
+                    self.source_history.remove(&id);
+                }
                 self.disk_changes.forget(&preview);
                 self.open_files.iter().position(|open| open == &preview)
             });
@@ -199,13 +202,16 @@ impl EditorApp {
         let was_active = self.active_file.as_ref() == Some(&path);
         self.open_files.remove(index);
         self.disk_changes.forget(&path);
-        self.document_ids.remove(&path);
+        if let Some(id) = self.document_ids.remove(&path) {
+            self.source_history.remove(&id);
+        }
         self.unsaved_files.remove(&path);
         self.keep_preview(&path);
         if self.close_confirmation.as_ref() == Some(&path) {
             self.close_confirmation = None;
         }
         if was_active {
+            self.clear_columns();
             self.active_file = None;
             self.buffer.clear();
             self.dirty = false;

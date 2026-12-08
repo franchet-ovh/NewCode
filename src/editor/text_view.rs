@@ -98,11 +98,8 @@ impl EditorApp {
         let editor_id = self.editor_id();
         let jump_cursor = self.pending_editor_cursor.take();
         if let Some(cursor) = jump_cursor {
-            let mut state = egui::TextEdit::load_state(ctx, editor_id).unwrap_or_default();
-            state
-                .cursor
-                .set_char_range(Some(CCursorRange::one(CCursor::new(cursor))));
-            egui::TextEdit::store_state(ctx, editor_id, state);
+            self.clear_columns();
+            self.set_source_cursor(ctx, CCursorRange::one(CCursor::new(cursor)));
         }
         let metrics = theme::metrics(ui);
         let scroll_id = editor_id.with("source_scroll");
@@ -153,7 +150,7 @@ impl EditorApp {
                         );
                         ui.set_clip_rect(source_clip);
                         let edit =
-                            super::indentation::source_edit(self, ui, text_width, &mut layouter);
+                            super::source_edit::source_edit(self, ui, text_width, &mut layouter);
                         ui.set_clip_rect(viewport_clip);
                         let painter = ui
                             .painter()
