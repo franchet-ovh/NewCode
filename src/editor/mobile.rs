@@ -99,18 +99,35 @@ impl EditorApp {
             ctx.data_mut(|data| data.remove::<egui::Rect>(id.with("rect")));
         }
         if changed_layout || (compact && self.mobile.drawer_open) {
-            self.addons.hide_surfaces_except(None);
+            self.addons.hide_surfaces_except(&[]);
         } else if compact {
-            let selected = match &self.mobile.panel {
-                Some(MobilePanel::RightAddon(id)) => Some(id.as_str()),
-                _ => None,
-            };
-            self.addons.hide_surfaces_except(selected);
+            match &self.mobile.panel {
+                Some(MobilePanel::LeftAddon(id)) if !self.addons.detail => {
+                    self.addons.hide_surfaces_except(&[id]);
+                }
+                Some(MobilePanel::RightAddon(id)) => self.addons.hide_surfaces_except(&[id]),
+                _ => self.addons.hide_surfaces_except(&[]),
+            }
+        } else {
+            let left = (self.sidebar_mode == SidebarMode::Addon)
+                .then(|| self.addons.active.clone())
+                .flatten();
+            let visible: Vec<_> = [
+                left.as_deref(),
+                self.settings.selected_right_addon.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            self.addons.hide_surfaces_except(&visible);
         }
     }
 
     pub(super) fn mobile_layout(&mut self, root: &mut egui::Ui, opened_find: bool) {
         let ctx = root.ctx().clone();
+        if self.addons.take_manager_request() {
+            self.select_mobile_panel(MobilePanel::Manager, &ctx);
+        }
         if self.mobile.panel.is_none() {
             self.mobile.panel = Some(self.default_mobile_panel());
         }

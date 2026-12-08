@@ -96,6 +96,24 @@ fn switching_panels_and_resizing_preserves_unsaved_text_and_desktop_sizes() {
     assert!(app.dirty);
 }
 
+#[test]
+fn desktop_and_compact_layouts_open_addon_management_on_a_panel_request() {
+    for size in [egui::vec2(1440.0, 900.0), egui::vec2(390.0, 844.0)] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        frame(&mut app, &ctx, size, vec![]);
+        app.sidebar_mode = crate::editor::SidebarMode::Addon;
+        app.mobile.panel = Some(MobilePanel::LeftAddon("agents".into()));
+        app.addons.open_manager();
+        frame(&mut app, &ctx, size, vec![]);
+        assert!(app.sidebar_mode == crate::editor::SidebarMode::AddonManager);
+        if is_compact(size.x) {
+            assert_eq!(app.mobile.panel, Some(MobilePanel::Manager));
+        }
+        assert!(!app.addons.take_manager_request());
+    }
+}
+
 fn click(app: &mut super::EditorApp, ctx: &egui::Context, pos: egui::Pos2) {
     for pressed in [true, false] {
         frame(
