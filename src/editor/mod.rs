@@ -15,6 +15,7 @@ use text_view::EditorLayoutCache;
 mod addons;
 mod clipboard;
 mod close_dialog;
+mod column_selection;
 mod container_attach;
 mod creation;
 mod deletion;
@@ -32,6 +33,8 @@ mod persistence;
 mod search;
 mod shell;
 mod sidebar;
+mod source_edit;
+mod source_history;
 mod status;
 mod tab_layout;
 mod tabs;
@@ -67,6 +70,9 @@ pub(crate) struct EditorApp {
     document_ids: HashMap<PathBuf, egui::Id>,
     next_document_id: u64,
     buffer: String,
+    columns: Option<column_selection::ColumnSelection>,
+    column_drag: Option<egui::Vec2>,
+    source_history: HashMap<egui::Id, source_history::SourceHistory>,
     dirty: bool,
     top: Option<Terminal>,
     terminal_error: Option<String>,
@@ -188,6 +194,9 @@ impl EditorApp {
             document_ids,
             next_document_id,
             buffer,
+            columns: None,
+            column_drag: None,
+            source_history: Default::default(),
             dirty: false,
             top,
             terminal_error,

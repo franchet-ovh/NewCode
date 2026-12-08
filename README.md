@@ -493,6 +493,12 @@ Right-click a file row or a folder header (name, icon, or expand arrow) to **Ren
 
 Use **Ctrl+C** and **Ctrl+V** for the editor clipboard. **Edit** also provides Save, Copy, Paste, Find in File, and Select All.
 
+### Column selection on macOS
+
+Hold **Option+Command** and drag with the primary mouse button in the editor. Drag straight down or up to place insertion carets at the same visual column, or drag across columns to select a rectangle. Tabs use their displayed width, and short or empty lines stop at the line end.
+
+Typing, pasting, **Backspace**, and **Delete** edit all carets or selected spans together. Paste inserts the entire clipboard at each target. Press **Escape** to keep just the active caret. **Command+Z** undoes a batch, and **Command+Shift+Z** redoes it.
+
 ### Restore open files
 
 On relaunch, the editor restores the last workspace, open tabs in order, and active file. Missing or unreadable files are skipped. Launching with a different workspace argument does not restore unrelated tabs.

@@ -7,21 +7,17 @@ use eframe::egui::{
 impl EditorApp {
     pub(super) fn copy_selection(&mut self, ctx: &egui::Context) {
         log::debug!("Copy selection requested");
-        let id = self.editor_id();
-        let Some(range) = egui::TextEdit::load_state(ctx, id)
-            .and_then(|state| state.cursor.char_range())
-            .filter(|range| !range.is_empty())
-        else {
+        let selection = if let Some(columns) = &self.columns {
+            columns.copied_text(&self.buffer)
+        } else {
+            self.source_cursor(ctx)
+                .filter(|range| !range.is_empty())
+                .map(|range| range.slice_str(&self.buffer).to_owned())
+        };
+        let Some(copied) = selection else {
             self.status = "Select text in the editor to copy".into();
             return;
         };
-        let range = range.as_sorted_char_range();
-        let copied: String = self
-            .buffer
-            .chars()
-            .skip(range.start.0)
-            .take(range.end.0 - range.start.0)
-            .collect();
         ctx.copy_text(copied);
         self.status = "Copied selection".into();
     }
@@ -35,12 +31,11 @@ impl EditorApp {
 
     pub(super) fn select_all(&mut self, ctx: &egui::Context) {
         let id = self.editor_id();
-        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
-        state.cursor.set_char_range(Some(CCursorRange::two(
-            CCursor::new(0),
-            CCursor::new(self.buffer.chars().count()),
-        )));
-        egui::TextEdit::store_state(ctx, id, state);
+        self.clear_columns();
+        self.set_source_cursor(
+            ctx,
+            CCursorRange::two(CCursor::new(0), CCursor::new(self.buffer.chars().count())),
+        );
         ctx.memory_mut(|memory| memory.request_focus(id));
     }
 }

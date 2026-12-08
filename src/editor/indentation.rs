@@ -1,7 +1,7 @@
 //! Settings UI, configuration resolution, and source-editor input integration.
 use super::EditorApp;
 use crate::indentation::{self, Action, Config, Overrides, Preferences};
-use eframe::egui::{self, text::CCursorRange};
+use eframe::egui;
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -170,9 +170,7 @@ impl EditorApp {
             .as_deref()
             .map(indentation::file_type)
             .unwrap_or("plain");
-        let id = self.editor_id();
-        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
-        let before_cursor = state.cursor.char_range().unwrap_or_default();
+        let before_cursor = self.source_cursor(ctx).unwrap_or_default();
         let mut cursor = before_cursor;
         let before = self.buffer.clone();
         indentation::edit(
@@ -186,12 +184,16 @@ impl EditorApp {
         if before == self.buffer {
             return false;
         }
-        let mut undo = state.undoer();
-        undo.add_undo(&(before_cursor, before));
-        undo.add_undo(&(cursor, self.buffer.clone()));
-        state.set_undoer(undo);
-        state.cursor.set_char_range(Some(cursor));
-        state.store(ctx, id);
+        let before_columns = self.columns.take();
+        self.column_drag = None;
+        self.record_source_edit(
+            ctx.input(|i| i.time),
+            before,
+            before_cursor,
+            before_columns,
+            cursor,
+        );
+        self.set_source_cursor(ctx, cursor);
         self.mark_modified();
         ctx.request_repaint();
         true
@@ -430,103 +432,4 @@ fn bool_control(ui: &mut egui::Ui, label: &str, value: &mut Option<bool>, inheri
     ui.end_row();
     *value = enabled.then_some(flag);
     changed
-}
-
-/// Preserve egui's ordered input processing by flushing ordinary events before
-/// each indentation command. Preliminary widgets share the final widget's ID and
-/// rectangle. Their paint shapes are discarded; only the final widget is painted.
-pub(super) fn source_edit(
-    app: &mut EditorApp,
-    ui: &mut egui::Ui,
-    width: f32,
-    layouter: &mut dyn FnMut(&egui::Ui, &dyn egui::TextBuffer, f32) -> std::sync::Arc<egui::Galley>,
-) -> egui::text_edit::TextEditOutput {
-    let ctx = ui.ctx().clone();
-    let id = app.editor_id();
-    let focused = ctx.memory(|m| m.has_focus(id));
-    if focused {
-        // A programmatic focus request may not yet have installed TextEdit's
-        // code-editor filter when egui processes this frame's raw Tab/arrows.
-        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
-    }
-    let events = if focused {
-        ctx.input_mut(|i| std::mem::take(&mut i.events))
-    } else {
-        Vec::new()
-    };
-    let mut pending = Vec::new();
-    let mut changed = false;
-    for event in events {
-        let action = match &event {
-            egui::Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } if !modifiers.ctrl && !modifiers.alt && !modifiers.command => match key {
-                egui::Key::Tab => Some(Action::Tab {
-                    backwards: modifiers.shift,
-                }),
-                egui::Key::Enter if !modifiers.shift => Some(Action::Enter),
-                egui::Key::Backspace if !modifiers.shift => Some(Action::Backspace),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(action) = action {
-            if !pending.is_empty() {
-                ctx.input_mut(|i| i.events = std::mem::take(&mut pending));
-                let mut child =
-                    ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()));
-                let layer = child.layer_id();
-                let first_shape = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-                changed |= widget(app, &mut child, width, layouter).response.changed();
-                ctx.graphics_mut(|g| {
-                    let list = g.entry(layer);
-                    let end = list.next_idx();
-                    for index in first_shape.0..end.0 {
-                        list.reset_shape(egui::layers::ShapeIdx(index));
-                    }
-                });
-                ctx.input_mut(|i| i.events.clear());
-            }
-            let galley = layouter(ui, &app.buffer, width);
-            let range = egui::TextEdit::load_state(&ctx, id)
-                .and_then(|s| s.cursor.char_range())
-                .unwrap_or(CCursorRange::one(galley.end()));
-            let cursor = range.sorted_cursors()[0];
-            let x = galley.pos_from_cursor(cursor).left();
-            let space = ui
-                .fonts_mut(|f| f.glyph_width(&egui::TextStyle::Monospace.resolve(ui.style()), ' '));
-            let column = (x / space).round().max(0.0) as usize;
-            changed |= app.apply_indent_action(&ctx, action, Some(column));
-        } else {
-            pending.push(event);
-        }
-    }
-    if focused {
-        ctx.input_mut(|i| i.events = pending);
-    }
-    let mut output = widget(app, ui, width, layouter);
-    if changed {
-        output.response.mark_changed();
-    }
-    output
-}
-fn widget(
-    app: &mut EditorApp,
-    ui: &mut egui::Ui,
-    width: f32,
-    layouter: &mut dyn FnMut(&egui::Ui, &dyn egui::TextBuffer, f32) -> std::sync::Arc<egui::Galley>,
-) -> egui::text_edit::TextEditOutput {
-    let id = app.editor_id();
-    focus_addon_support::ui_theme::multiline(&mut app.buffer)
-        .id(id)
-        .font(egui::TextStyle::Monospace)
-        .desired_width(width)
-        .desired_rows(1)
-        .code_editor()
-        .frame(egui::Frame::NONE)
-        .layouter(layouter)
-        .show(ui)
 }

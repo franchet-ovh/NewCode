@@ -263,6 +263,7 @@ impl EditorApp {
                 }
             };
             if self.active_file.as_deref() == Some(path) {
+                self.clear_columns();
                 self.buffer = text.clone();
                 self.dirty = false;
                 self.pending_editor_cursor = None;
@@ -270,10 +271,12 @@ impl EditorApp {
             }
             // A new identity also clears stale undo history containing discarded edits.
             self.next_document_id += 1;
-            self.document_ids.insert(
+            if let Some(id) = self.document_ids.insert(
                 path.to_path_buf(),
                 egui::Id::new(("document_editor", self.next_document_id)),
-            );
+            ) {
+                self.source_history.remove(&id);
+            }
             self.unsaved_files.remove(path);
             self.disk_changes.remember(path, text, version);
         }

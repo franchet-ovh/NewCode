@@ -26,18 +26,13 @@ impl EditorApp {
             if self.buffer == edit.after {
                 continue;
             }
-            let id = self.editor_id();
-            let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
-            let before_cursor = state.cursor.char_range().unwrap_or_default();
-            let mut undo = state.undoer();
-            undo.add_undo(&(before_cursor, self.buffer.clone()));
-            self.buffer = edit.after;
+            let before_cursor = self.source_cursor(ctx).unwrap_or_default();
+            self.clear_columns();
+            let before = std::mem::replace(&mut self.buffer, edit.after);
             let cursor = edit.cursor.min(self.buffer.chars().count());
             let range = CCursorRange::one(CCursor::new(cursor));
-            undo.add_undo(&(range, self.buffer.clone()));
-            state.set_undoer(undo);
-            state.cursor.set_char_range(Some(range));
-            state.store(ctx, id);
+            self.record_source_edit(ctx.input(|i| i.time), before, before_cursor, None, range);
+            self.set_source_cursor(ctx, range);
             self.pending_editor_cursor = Some(cursor);
             self.mark_modified();
             ctx.request_repaint();
@@ -51,6 +46,9 @@ impl EditorApp {
         let Some(provider) = &mut self.addons.language else {
             return;
         };
+        if self.columns.is_some() {
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Space)) {
             provider.complete();
         }
@@ -403,14 +401,9 @@ mod tests {
         assert_eq!(app.buffer, "print()");
         assert!(app.dirty);
         assert_eq!(fs::read_to_string(&path).unwrap(), "pr");
-        let state = egui::TextEdit::load_state(&ctx, app.editor_id()).unwrap();
-        let mut undo = state.undoer();
-        assert_eq!(
-            undo.undo(&(state.cursor.char_range().unwrap(), app.buffer.clone()))
-                .unwrap()
-                .1,
-            "pr"
-        );
+        assert!(app.restore_source_edit(&ctx, false));
+        assert_eq!(app.buffer, "pr");
+        assert!(app.restore_source_edit(&ctx, true));
         app.addons
             .language
             .as_mut()

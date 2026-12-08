@@ -31,11 +31,19 @@ impl EditorApp {
         let affected = |p: &Path| p == path || (directory && p.starts_with(path));
         self.open_files.retain(|p| !affected(p));
         self.unsaved_files.retain(|p, _| !affected(p));
-        self.document_ids.retain(|p, _| !affected(p));
+        self.document_ids.retain(|p, id| {
+            if affected(p) {
+                self.source_history.remove(id);
+                false
+            } else {
+                true
+            }
+        });
         if self.preview_file.as_deref().is_some_and(affected) {
             self.preview_file = None;
         }
         if self.active_file.as_deref().is_some_and(affected) {
+            self.clear_columns();
             self.active_file = None;
             self.buffer.clear();
             self.dirty = false;
