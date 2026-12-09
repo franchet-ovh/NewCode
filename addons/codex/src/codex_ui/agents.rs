@@ -11,6 +11,7 @@ pub(super) struct Job {
     input: AgentWorkerInput,
     cwd: PathBuf,
     request: Option<u64>,
+    checking_sandbox: bool,
     thread: Option<String>,
     turn: Option<String>,
     text: String,
@@ -55,6 +56,7 @@ impl CodexUi {
                         input: *input,
                         cwd: directory,
                         request: None,
+                        checking_sandbox: false,
                         thread: None,
                         turn: None,
                         text: String::new(),
@@ -112,7 +114,7 @@ impl CodexUi {
                         && self.initializing_id.is_none()
                         && job.request.is_none() =>
                 {
-                    match job.open(server, self.launch_security) {
+                    match job.prepare(server, self.launch_security) {
                         Ok(id) => job.request = Some(id),
                         Err(error) => job.update.finished = Some(Err(error)),
                     }
@@ -155,8 +157,37 @@ impl Job {
         self.input.session.selection.mode == "plan"
     }
 
-    fn open(&self, server: &mut AppServer, security: LaunchSecurity) -> Result<u64, String> {
+    fn prepare(&mut self, server: &mut AppServer, security: LaunchSecurity) -> Result<u64, String> {
         security.validate()?;
+        if cfg!(target_os = "linux")
+            && (self.planning() || !matches!(security, LaunchSecurity::FullAccess))
+        {
+            self.checking_sandbox = true;
+            return server.request(
+                "command/exec",
+                json!({
+                    "command": ["/bin/true"],
+                    "cwd": self.cwd,
+                    "sandboxPolicy": self.sandbox_policy(security),
+                    "timeoutMs": 3000,
+                    "outputBytesCap": 4096,
+                }),
+            );
+        }
+        self.open(server, security)
+    }
+
+    fn sandbox_policy(&self, security: LaunchSecurity) -> Value {
+        if self.planning() {
+            json!({"type":"readOnly"})
+        } else if matches!(security, LaunchSecurity::FullAccess) {
+            json!({"type":"dangerFullAccess"})
+        } else {
+            json!({"type":"workspaceWrite","writableRoots":self.input.writable_roots,"networkAccess":true})
+        }
+    }
+
+    fn open(&self, server: &mut AppServer, security: LaunchSecurity) -> Result<u64, String> {
         let sandbox = if self.planning() {
             "read-only"
         } else {
@@ -178,13 +209,8 @@ impl Job {
         if self.planning() {
             return crate::agent_worker::plan_turn(&self.input, thread);
         }
-        let sandbox = if matches!(security, LaunchSecurity::FullAccess) {
-            json!({"type":"dangerFullAccess"})
-        } else {
-            json!({"type":"workspaceWrite","writableRoots":self.input.writable_roots,"networkAccess":true})
-        };
         let mut params = json!({"threadId":thread,"cwd":self.cwd,"approvalPolicy":"never",
-            "sandboxPolicy":sandbox,"outputSchema":schema(),"input":[{"type":"text","text":prompt(&self.input)}]});
+            "sandboxPolicy":self.sandbox_policy(security),"outputSchema":schema(),"input":[{"type":"text","text":prompt(&self.input)}]});
         if !self.input.session.selection.model.is_empty() {
             params["model"] = json!(self.input.session.selection.model);
         }
@@ -213,6 +239,29 @@ impl Job {
             return Ok(());
         }
         if reply {
+            if self.checking_sandbox {
+                self.checking_sandbox = false;
+                if self.cancelled {
+                    return Err("Codex session cancelled".into());
+                }
+                // Older App Servers can still run turns even if they lack the probe RPC.
+                if event["error"]["code"] != -32601 && event["result"]["exitCode"] != 0 {
+                    let detail = event["error"]["message"]
+                        .as_str()
+                        .or_else(|| event["result"]["stderr"].as_str())
+                        .and_then(diagnostic);
+                    if let Some(detail) = detail {
+                        self.add_diagnostic(Some(&detail));
+                        return Err(format!("Codex sandbox check failed: {detail}"));
+                    }
+                    return Err(
+                        "Codex sandbox check failed before the background session could start"
+                            .into(),
+                    );
+                }
+                self.request = Some(self.open(server, security)?);
+                return Ok(());
+            }
             if let Some(error) = event["error"]["message"].as_str() {
                 return Err(error.into());
             }
@@ -335,6 +384,69 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    fn start_command(mode: &str) -> AgentSessionCommand {
+        AgentSessionCommand::Start {
+            cwd: "/worktree".into(),
+            input: Box::new(AgentWorkerInput {
+                settings: Value::Null,
+                resume: None,
+                directory: "/job".into(),
+                writable_roots: vec!["/git".into()],
+                skill: "/job/SKILL.md".into(),
+                session: focus_addon_sdk::AssistantSession {
+                    selection: focus_addon_sdk::AssistantSelection {
+                        mode: mode.into(),
+                        ..Default::default()
+                    },
+                    prompt: "Fix issue".into(),
+                },
+            }),
+            skill_text: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn namespace_failure_stops_planning_before_opening_a_thread() {
+        let (server, requests) = AppServer::capture_requests();
+        let mut ui = CodexUi {
+            server: Some(server),
+            launch_security: LaunchSecurity::FullAccess,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        ui.agent_session(
+            "job".into(),
+            start_command("plan"),
+            Path::new("/job"),
+            None,
+            &ctx,
+        )
+        .unwrap();
+        let check = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(check["method"], "command/exec");
+        assert_eq!(check["params"]["sandboxPolicy"], json!({"type":"readOnly"}));
+        let failure = "bwrap: Creating new namespace failed: Permission denied";
+        assert!(ui.handle_agent_event(
+            &json!({"id":check["id"], "result":{"exitCode":1,"stderr":failure}})
+        ));
+        let update = ui
+            .agent_session(
+                "job".into(),
+                AgentSessionCommand::Poll,
+                Path::new("/job"),
+                None,
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            update.finished,
+            Some(Err(format!("Codex sandbox check failed: {failure}")))
+        );
+        assert_eq!(update.events[0].diagnostic.as_deref(), Some(failure));
+        assert!(requests.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+
     #[test]
     fn background_turn_uses_the_connected_server_and_only_interrupts_its_own_turn() {
         let (server, requests) = AppServer::capture_requests();
@@ -345,24 +457,16 @@ mod tests {
             ..Default::default()
         };
         let receive = || requests.recv_timeout(Duration::from_secs(2)).unwrap();
-        let command = AgentSessionCommand::Start {
-            cwd: "/worktree".into(),
-            input: Box::new(AgentWorkerInput {
-                settings: Value::Null,
-                resume: None,
-                directory: "/job".into(),
-                writable_roots: vec!["/git".into()],
-                skill: "/job/SKILL.md".into(),
-                session: focus_addon_sdk::AssistantSession {
-                    selection: focus_addon_sdk::AssistantSelection::default(),
-                    prompt: "Fix issue".into(),
-                },
-            }),
-            skill_text: None,
-        };
+        let command = start_command("build");
         let ctx = egui::Context::default();
         ui.agent_session("job".into(), command, Path::new("/job"), None, &ctx)
             .unwrap();
+        if cfg!(target_os = "linux") {
+            let check = receive();
+            assert_eq!(check["method"], "command/exec");
+            assert_eq!(check["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+            assert!(ui.handle_agent_event(&json!({"id":check["id"],"result":{"exitCode":0}})));
+        }
         let open = receive();
         assert_eq!(open["method"], "thread/start");
         assert_eq!(open["params"]["cwd"], "/worktree");
