@@ -32,6 +32,7 @@ fn input(epoch: u64, events: Vec<egui::Event>) -> Input {
         focused: false,
         events,
         epoch: Some(epoch),
+        is_mac: cfg!(target_os = "macos"),
     }
 }
 
@@ -69,46 +70,45 @@ fn close_result(worker: &Worker, action: CloseAction) -> CloseResult {
     }
 }
 
-fn replace_text(worker: &Worker, epoch: u64, text: &str) {
+fn key_event(key: egui::Key, modifiers: Modifiers, pressed: bool) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn replace_text_events(text: &str, modifiers: Modifiers) -> Vec<egui::Event> {
     // Source begins below the toolbar, tabs, and breadcrumb row.
     let metrics = crate::ui_theme::preset(crate::ui_theme::Appearance::Light).metrics;
     let position = egui::pos2(
         600.0,
         metrics.toolbar_height + metrics.tab_height + 28.0 + metrics.editor_top_padding + 10.0,
     );
-    let mut next = input(
-        epoch,
-        vec![
-            egui::Event::PointerMoved(position),
-            egui::Event::PointerButton {
-                pos: position,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: Modifiers::NONE,
-            },
-            egui::Event::PointerButton {
-                pos: position,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: Modifiers::NONE,
-            },
-            egui::Event::Key {
-                key: egui::Key::A,
-                physical_key: Some(egui::Key::A),
-                pressed: true,
-                repeat: false,
-                modifiers: command_modifiers(),
-            },
-            egui::Event::Key {
-                key: egui::Key::A,
-                physical_key: Some(egui::Key::A),
-                pressed: false,
-                repeat: false,
-                modifiers: command_modifiers(),
-            },
-            egui::Event::Text(text.into()),
-        ],
-    );
+    vec![
+        egui::Event::PointerMoved(position),
+        egui::Event::PointerButton {
+            pos: position,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        },
+        egui::Event::PointerButton {
+            pos: position,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        },
+        key_event(egui::Key::A, modifiers, true),
+        key_event(egui::Key::A, modifiers, false),
+        egui::Event::Text(text.into()),
+    ]
+}
+
+fn replace_text(worker: &Worker, epoch: u64, text: &str) {
+    let mut next = input(epoch, replace_text_events(text, command_modifiers()));
     next.focused = true;
     worker.sender.send(Command::Input(next)).unwrap();
 }
@@ -226,8 +226,14 @@ fn native_session_idle_delivery_backpressure_input_close_and_cleanup() {
     );
     assert_eq!(std::fs::read_to_string(&source).unwrap(), "original");
     assert!(worker.incoming.try_recv().is_err());
+    let mut save = input(
+        epoch,
+        vec![key_event(egui::Key::S, command_modifiers(), true)],
+    );
+    save.focused = true;
+    worker.sender.send(Command::Input(save)).unwrap();
     assert_eq!(
-        close_result(&worker, CloseAction::Save),
+        close_result(&worker, CloseAction::Check),
         CloseResult::Allowed
     );
     assert_eq!(
@@ -356,9 +362,39 @@ fn native_session_idle_delivery_backpressure_input_close_and_cleanup() {
         "Clipboard command was replayed"
     );
     acknowledge(&worker, false);
+    let browser_frame = |events| {
+        let mut next = input(remote.epoch, events);
+        next.is_mac = true;
+        next.focused = true;
+        post("frame")
+            .json(&next)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Frame>()
+            .unwrap()
+    };
+    let command = Modifiers::COMMAND | Modifiers::MAC_CMD;
+    let mut events = replace_text_events("remote Mac edit", command);
+    events.push(key_event(egui::Key::F, command, true));
+    events.push(key_event(egui::Key::S, Modifiers::CTRL, true));
+    let editing = browser_frame(events);
+    assert!(editing.dirty);
+    assert!(editing.output.ime.is_some(), "Find should own text input");
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), "second edit");
+    let saved = browser_frame(vec![key_event(egui::Key::S, command, true)]);
+    assert!(!saved.dirty);
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), "remote Mac edit");
     worker.sender.send(Command::Claim).unwrap();
-    let reclaimed = frame(&worker);
-    assert!(reclaimed.control.owned && reclaimed.control.epoch > remote.epoch);
+    let reclaimed = loop {
+        let next = frame(&worker);
+        if next.control.owned {
+            break next;
+        }
+        acknowledge(&worker, false);
+    };
+    assert!(reclaimed.control.epoch > remote.epoch);
 
     let pid: i32 = std::fs::read_to_string(root.join("shell-pid"))
         .unwrap()

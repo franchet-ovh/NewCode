@@ -12,6 +12,8 @@ pub(super) struct Input {
     pub events: Vec<egui::Event>,
     #[serde(default)]
     pub epoch: Option<u64>,
+    #[serde(default)]
+    pub is_mac: bool,
 }
 
 impl Input {
@@ -164,6 +166,10 @@ pub(super) struct Frame {
     pub dirty: bool,
     #[serde(default)]
     pub dark_mode: bool,
+    #[serde(default)]
+    pub shortcut_keys: Vec<egui::Key>,
+    #[serde(default)]
+    pub terminal_focused: bool,
     pub pixels_per_point: f32,
     pub size: [f32; 2],
     pub revision: u64,
@@ -244,6 +250,8 @@ impl Frame {
             paste: false,
             dirty: false,
             dark_mode: ctx.global_style().visuals.dark_mode,
+            shortcut_keys: Vec::new(),
+            terminal_focused: false,
             pixels_per_point: output.pixels_per_point,
             size: [ctx.viewport_rect().width(), ctx.viewport_rect().height()],
             revision: 0,
@@ -358,6 +366,7 @@ mod tests {
             focused: true,
             events: vec![],
             epoch: None,
+            is_mac: false,
         };
         assert!(invalid.raw(0.0, 1.0).is_err());
     }

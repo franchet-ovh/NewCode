@@ -294,6 +294,7 @@ impl eframe::App for NativeApp {
                 .unwrap_or(1.0)
                 .clamp(0.5, 4.0),
             focused: raw.focused,
+            is_mac: ctx.os().is_mac(),
             events: if accepts_input {
                 raw.events.clone()
             } else {
@@ -463,6 +464,7 @@ mod tests {
             focused: true,
             events: vec![],
             epoch: Some(2),
+            is_mac: false,
         };
         assert!(tracker.changed(&input));
         assert!(!tracker.changed(&input));

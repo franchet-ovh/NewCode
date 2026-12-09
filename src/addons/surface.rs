@@ -134,16 +134,26 @@ mod tests {
             pressed: true,
             modifiers: Default::default(),
         };
-        let ctx = egui::Context::default();
+        let save = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
+        let save_pressed = Event::Key {
+            key: save.logical_key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND | egui::Modifiers::MAC_CMD,
+        };
         let mut input = egui::RawInput {
             events: vec![
                 click(egui::pos2(700.0, 300.0)),
                 Event::Text("addon draft".into()),
                 Event::Copy,
+                save_pressed.clone(),
             ],
             ..Default::default()
         };
-        host.route_input(&ctx, &mut input);
+        host.route_input(&mut input, &[save]);
+        assert!(input.events.contains(&save_pressed));
+        assert!(!host.entries[0].surface.events.contains(&save_pressed));
         assert!(
             !input
                 .events
@@ -164,7 +174,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        host.route_input(&ctx, &mut input);
+        host.route_input(&mut input, &[]);
         assert!(input.events.contains(&Event::Text("editor text".into())));
         assert!(
             !host.entries[0]
@@ -238,7 +248,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        host.route_input(&ctx, &mut raw);
+        host.route_input(&mut raw, &[]);
         assert!(host.entries[1].surface.events.contains(&before));
         assert!(host.entries[0].surface.events.contains(&after));
         assert!(!host.entries[1].surface.events.contains(&after));
@@ -251,7 +261,7 @@ mod tests {
         );
 
         raw.events = vec![button(false)];
-        host.route_input(&ctx, &mut raw);
+        host.route_input(&mut raw, &[]);
         draw(
             2,
             std::mem::take(&mut host.entries[0].surface.events),
@@ -264,7 +274,7 @@ mod tests {
         assert!(host.entries[0].surface.rect.is_none());
         assert!(!host.entries[0].surface.focused);
         raw.events = vec![button(true), Event::Text("editor".into())];
-        host.route_input(&ctx, &mut raw);
+        host.route_input(&mut raw, &[]);
         assert_eq!(raw.events.len(), 2);
     }
 
@@ -305,7 +315,7 @@ mod tests {
             events: vec![Event::Text("must reach editor".into())],
             ..Default::default()
         };
-        host.route_input(&ctx, &mut raw);
+        host.route_input(&mut raw, &[]);
         assert_eq!(raw.events.len(), 1);
         assert!(host.entries[0].surface.events.is_empty());
         assert_eq!(host.entries[0].values["draft"], "keep this");
@@ -509,8 +519,18 @@ impl Addons {
         }
     }
 
-    pub fn route_input(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    pub fn route_input(
+        &mut self,
+        raw: &mut egui::RawInput,
+        host_shortcuts: &[egui::KeyboardShortcut],
+    ) {
         raw.events.retain(|event| {
+            if host_shortcuts
+                .iter()
+                .any(|shortcut| crate::editor::shortcuts::matches(event, *shortcut))
+            {
+                return true;
+            }
             let press = match event {
                 Event::PointerButton {
                     pos, pressed: true, ..

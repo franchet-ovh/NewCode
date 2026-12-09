@@ -225,8 +225,5 @@ impl EditorApp {
             self.mark_modified();
         }
         self.language_context_menu(&response);
-        if response.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
-            self.save_file();
-        }
     }
 }
