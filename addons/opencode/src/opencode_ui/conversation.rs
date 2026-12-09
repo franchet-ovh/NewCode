@@ -26,7 +26,6 @@ impl OpenCodeUi {
                 {
                     self.older_messages();
                 }
-                self.approvals(ui);
                 if self.messages.is_empty() {
                     crate::assistant_ui::empty(ui);
                 }

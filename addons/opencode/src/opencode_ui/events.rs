@@ -18,6 +18,9 @@ impl OpenCodeUi {
                 Event::Data(value) => self.event(value),
                 Event::Reconnected => {
                     self.stream_online = true;
+                    if let Some(session) = self.session.clone() {
+                        self.refresh_permissions(&session, true);
+                    }
                     self.refresh();
                 }
                 Event::Disconnected(error) => {
@@ -86,6 +89,9 @@ impl OpenCodeUi {
             }
             return;
         }
+        if self.permission_event(kind, props) {
+            return;
+        }
         let session = props["sessionID"]
             .as_str()
             .or_else(|| props.pointer("/part/sessionID").and_then(Value::as_str))
@@ -106,14 +112,10 @@ impl OpenCodeUi {
             self.next_event(kind, props);
             return;
         }
-        if matches!(kind, "permission.v2.asked" | "question.v2.asked") {
+        if kind == "question.v2.asked" {
             let mut request = props.clone();
             request["_v2"] = Value::Bool(true);
-            if kind == "permission.v2.asked" {
-                upsert(&mut self.permissions, request);
-            } else {
-                upsert(&mut self.questions, request);
-            }
+            upsert(&mut self.questions, request);
             return;
         }
         match kind {
@@ -168,10 +170,6 @@ impl OpenCodeUi {
                 self.error = Some(self.status.clone());
                 self.refresh();
             }
-            "permission.asked" => upsert(&mut self.permissions, props.clone()),
-            "permission.replied" | "permission.v2.replied" => self
-                .permissions
-                .retain(|p| string(p, "id") != string(props, "requestID")),
             "question.asked" => upsert(&mut self.questions, props.clone()),
             "question.replied"
             | "question.rejected"
