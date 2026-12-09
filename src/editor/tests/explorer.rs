@@ -507,3 +507,76 @@ fn explorer_keeps_cached_listing_until_reload() {
     draw(&mut app);
     assert_eq!(app.explorer_cache[directory.path()].len(), 2);
 }
+
+#[test]
+fn explorer_git_badge_is_inside_the_preview_row() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let path = root.join("untracked.txt");
+    fs::write(&path, "text\n").unwrap();
+    let ctx = egui::Context::default();
+    theme::apply(&ctx, theme::Appearance::Light);
+    let mut app = test_app();
+    app.settings.workspace = Some(root.clone());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.git_ui.explorer_decoration(&path).is_none() {
+        app.git_ui.background_tick(Some(&root), None, &ctx);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let draw = |app: &mut EditorApp, events| {
+        crate::test_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(260.0, 500.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.sidebar_content(ui));
+            },
+        )
+    };
+    let output = draw(&mut app, vec![]);
+    let badge = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "N" => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("untracked badge");
+    let row = ctx
+        .read_response(egui::Id::new(("explorer_file_row", &path)))
+        .unwrap();
+    assert!(row.rect.contains(badge));
+    for pressed in [true, false] {
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(badge),
+                egui::Event::PointerButton {
+                    pos: badge,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert_eq!(app.preview_file.as_deref(), Some(path.as_path()));
+}

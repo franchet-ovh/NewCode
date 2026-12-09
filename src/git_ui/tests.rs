@@ -18,6 +18,7 @@ fn commit_focus_survives_refresh_and_failure() {
         tracking: Default::default(),
         files: Vec::new(),
         counts: [HashMap::new(), HashMap::new()],
+        explorer: HashMap::new(),
     };
     let mut git_ui = GitUi {
         workspace: Some(workspace.clone()),
@@ -98,7 +99,10 @@ fn commit_focus_survives_refresh_and_failure() {
 
 #[test]
 fn parses_partial_changes_renames_and_unusual_names() {
-    let files = changes(b"MM partial.rs\0R  new name\0old name\0?? tab\tline\n.txt\0UU conflict\0");
+    let files: Vec<_> =
+        changes(b"MM partial.rs\0R  new name\0old name\0?? tab\tline\n.txt\0UU conflict\0")
+            .map(|(change, _)| change)
+            .collect();
     assert_eq!(files.len(), 4);
     assert_eq!((files[0].index, files[0].work), ('M', 'M'));
     assert_eq!(files[1].old.as_deref(), Some("old name"));

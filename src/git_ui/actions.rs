@@ -9,7 +9,12 @@ use super::{
     review::{DiffView, ReviewStatus, ReviewUpdate},
 };
 use eframe::egui;
-use std::{sync::mpsc, time::Instant};
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+const EXPLORER_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Ticket {
@@ -76,20 +81,41 @@ pub(super) struct Reply {
 pub(super) type ReviewReply = Result<DiffView, String>;
 
 impl GitUi {
+    pub(crate) fn explorer_visible(&mut self, ctx: &egui::Context, reload: bool) {
+        let frame = ctx.cumulative_frame_nr();
+        let opened = self
+            .explorer_frame
+            .is_none_or(|previous| frame > previous + 1);
+        self.explorer_frame = Some(frame);
+        // A reload during an in-flight read needs a fresh result after that read.
+        self.refresh_requested |= reload || (opened && self.refresh.is_none());
+        if self.workspace.is_none() || self.refresh.is_some() {
+            return;
+        }
+        let remaining = self.last_discovery.map_or(Duration::ZERO, |finished| {
+            EXPLORER_REFRESH_INTERVAL.saturating_sub(finished.elapsed())
+        });
+        if self.refresh_requested || (self.snapshot.is_some() && remaining.is_zero()) {
+            self.schedule_status(ctx, false, true);
+        } else if self.snapshot.is_some() {
+            ctx.request_repaint_after(remaining);
+        }
+    }
+
     pub(super) fn schedule_refresh(&mut self, ctx: &egui::Context, manual: bool) {
+        self.schedule_status(ctx, manual, false);
+    }
+
+    fn schedule_status(&mut self, ctx: &egui::Context, manual: bool, discover: bool) {
         if let Some(refresh) = &mut self.refresh {
             refresh.foreground |= manual;
             return;
         }
         self.refresh_requested |= manual;
-        if self.refresh.is_some()
-            || self.busy()
-            || self.review_request.is_some()
-            || self.workspace.is_none()
-        {
+        if self.busy() || self.review_request.is_some() || self.workspace.is_none() {
             return;
         }
-        if !self.refresh_requested && self.refreshed.is_some() {
+        if !discover && !self.refresh_requested && self.refreshed.is_some() {
             if self.snapshot.is_some() {
                 self.schedule_poll(ctx);
             }
@@ -291,7 +317,13 @@ impl GitUi {
         match result {
             Ok(snapshot) => {
                 self.refresh_error = None;
+                self.explorer_discovery_failed = false;
                 if self.snapshot.as_ref() != Some(&snapshot) {
+                    // A change in status can also mean a file was added, removed, or renamed.
+                    self.explorer_changed |= self.snapshot.as_ref().map_or_else(
+                        || !snapshot.explorer.is_empty(),
+                        |previous| previous.explorer != snapshot.explorer,
+                    );
                     self.snapshot = Some(snapshot);
                 }
                 if let (Some(snapshot), Some(selection)) = (&self.snapshot, &mut self.diff_target) {
@@ -331,8 +363,10 @@ impl GitUi {
         self.poll_metadata_reply();
         if let Some((ticket, result)) = receive(&mut self.refresh) {
             if ticket == self.ticket() {
+                self.last_discovery = Some(Instant::now());
                 match result {
                     Ok(reply) => {
+                        self.explorer_discovery_failed = reply.snapshot.is_err();
                         self.apply_snapshot(reply.snapshot);
                         if let Some(update) = reply.invalidation {
                             self.accept_review(update);
@@ -361,6 +395,7 @@ impl GitUi {
             if ticket == self.ticket() {
                 match result {
                     Ok(reply) => {
+                        self.last_discovery = Some(Instant::now());
                         let status_error = reply.snapshot.as_ref().err().cloned();
                         self.apply_snapshot(reply.snapshot);
                         if reply

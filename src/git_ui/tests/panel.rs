@@ -25,6 +25,7 @@ fn panel() -> GitUi {
                 work: 'M',
             }],
             counts: [HashMap::new(), HashMap::new()],
+            explorer: HashMap::new(),
         }),
         commit: "Draft".into(),
         refreshed: Some(Instant::now()),

@@ -1,6 +1,9 @@
 //! Git command execution, status parsing, snapshots, and conflict classification.
 
-use super::stats::{self, LineStats};
+use super::{
+    model::ExplorerDecoration,
+    stats::{self, LineStats},
+};
 use crate::dev_container::Runtime;
 use std::{
     collections::HashMap,
@@ -49,13 +52,10 @@ pub(super) struct Change {
     pub(super) work: char,
 }
 
-pub(super) fn changes(bytes: &[u8]) -> Vec<Change> {
+pub(super) fn changes(bytes: &[u8]) -> impl Iterator<Item = (Change, &[u8])> {
     let mut fields = bytes.split(|b| *b == 0).filter(|s| !s.is_empty());
-    let mut result = Vec::new();
-    while let Some(field) = fields.next() {
-        if field.len() < 4 {
-            continue;
-        }
+    std::iter::from_fn(move || {
+        let field = fields.find(|field| field.len() >= 4)?;
         let index = field[0] as char;
         let work = field[1] as char;
         let old = if matches!(index, 'R' | 'C') || matches!(work, 'R' | 'C') {
@@ -65,14 +65,15 @@ pub(super) fn changes(bytes: &[u8]) -> Vec<Change> {
         } else {
             None
         };
-        result.push(Change {
-            path: String::from_utf8_lossy(&field[3..]).into_owned(),
+        let path = &field[3..];
+        let change = Change {
+            path: String::from_utf8_lossy(path).into_owned(),
             old,
             index,
             work,
-        });
-    }
-    result
+        };
+        Some((change, path))
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -123,6 +124,7 @@ pub(super) struct Snapshot {
     pub(super) tracking: Tracking,
     pub(super) files: Vec<Change>,
     pub(super) counts: [HashMap<String, LineStats>; 2],
+    pub(super) explorer: HashMap<PathBuf, ExplorerDecoration>,
 }
 
 #[cfg(test)]
@@ -137,12 +139,13 @@ pub(super) fn snapshot_with(
     let root = git_with(workspace, &["rev-parse", "--show-toplevel"], runtime)?;
     let root = PathBuf::from(String::from_utf8_lossy(&root).trim_end());
     let root = runtime.map_or(Ok(root.clone()), |runtime| runtime.host_path(&root))?;
-    snapshot_at(root, runtime, None)
+    snapshot_at(root, workspace, runtime, None)
 }
 
 /// Restrict working-tree access to known changes; an empty scope matches no paths.
 pub(super) fn snapshot_at(
     root: PathBuf,
+    workspace: &Path,
     runtime: Option<&Runtime>,
     paths: Option<&[String]>,
 ) -> Result<Snapshot, String> {
@@ -173,12 +176,44 @@ pub(super) fn snapshot_at(
         "-z",
         "--untracked-files=no",
     ]))?);
-    let files = changes(&run(scope(vec![
+    let status = run(scope(vec![
         "status",
         "--porcelain=v1",
         "-z",
         "--untracked-files=all",
-    ]))?);
+    ]))?;
+    // Explorer uses the spelling from its workspace setting. Git reports a
+    // resolved root, which can differ for relative or symlinked workspace paths.
+    let resolved_workspace =
+        crate::app_paths::workspace_path(workspace).unwrap_or_else(|_| workspace.into());
+    let mut explorer = HashMap::<_, ExplorerDecoration>::new();
+    let mut files = Vec::new();
+    for (change, path) in changes(&status) {
+        if change.index != '!' {
+            #[cfg(unix)]
+            let path = {
+                use std::os::unix::ffi::OsStrExt;
+                std::ffi::OsStr::from_bytes(path)
+            };
+            #[cfg(not(unix))]
+            let path = {
+                let _ = path;
+                change.path.as_str()
+            };
+            if let Ok(relative) = root.join(path).strip_prefix(&resolved_workspace) {
+                let decoration = ExplorerDecoration::from_change(&change);
+                explorer
+                    .entry(workspace.join(relative))
+                    .and_modify(|current| {
+                        if decoration.priority() > current.priority() {
+                            *current = decoration;
+                        }
+                    })
+                    .or_insert(decoration);
+            }
+        }
+        files.push(change);
+    }
     let counts = |cached: bool| -> Result<HashMap<String, LineStats>, String> {
         let mut args = vec!["diff", "--numstat", "-z", "--find-renames"];
         if cached {
@@ -201,6 +236,7 @@ pub(super) fn snapshot_at(
         branch,
         tracking,
         files,
+        explorer,
     })
 }
 

@@ -1,6 +1,6 @@
 use super::super::{
     actions::{Action, Pending, RefreshReply, Reply, Ticket},
-    model::{Group, Selection, Side},
+    model::{ExplorerDecoration, Group, Selection, Side},
     presentation::Notice,
     repository::{Change, snapshot},
     review::{DiffView, ReviewStatus},
@@ -103,9 +103,91 @@ fn one_model_classifies_partial_new_renamed_deleted_and_conflicted_files() {
     assert_eq!(snapshot.files[1].status(Side::Working), "New");
     assert_eq!(snapshot.files[2].paths(), ["renamed", "old"]);
     assert_eq!(
+        ExplorerDecoration::from_change(&snapshot.files[4]).letter,
+        'U'
+    );
+    assert_eq!(
         state.commit_blocker(),
         Some("Resolve conflicts before committing")
     );
+}
+
+#[test]
+fn explorer_discovers_changes_and_uses_workspace_paths_and_status_precedence() {
+    let repo = Repo::new();
+    let workspace = repo.0.join("nested");
+    std::fs::create_dir(&workspace).unwrap();
+    repo.write("nested/old", "rename me\n");
+    repo.write("nested/clean", "keep me\n");
+    repo.write("nested/.gitignore", "ignored\n");
+    repo.run(&["add", "."]);
+    repo.run(&["-c", "core.hooksPath=/dev/null", "commit", "-qm", "initial"]);
+    repo.run(&["mv", "nested/old", "nested/renamed"]);
+    repo.write("nested/partial", "stage me\n");
+    repo.run(&["add", "nested/partial"]);
+    repo.write("nested/partial", "changed after staging\n");
+    repo.write("nested/ignored", "ignored\n");
+
+    let ctx = egui::Context::default();
+    let mut state = GitUi::default();
+    state.sync_workspace(Some(&workspace), None);
+    state.explorer_visible(&ctx, false);
+    assert!(state.refresh.is_some());
+    wait(&mut state);
+    assert!(state.take_explorer_changed());
+    assert_eq!(
+        state
+            .explorer_decoration(&workspace.join("renamed"))
+            .unwrap()
+            .letter,
+        'R'
+    );
+    assert_eq!(
+        state
+            .explorer_decoration(&workspace.join("partial"))
+            .unwrap()
+            .letter,
+        'M'
+    );
+    for path in ["old", "clean", "ignored", "new"] {
+        assert!(state.explorer_decoration(&workspace.join(path)).is_none());
+    }
+
+    repo.write("nested/new", "external addition\n");
+    repo.run(&["rm", "--cached", "nested/clean"]);
+    state.last_discovery = Some(Instant::now() - Duration::from_secs(3));
+    state.explorer_visible(&ctx, false);
+    wait(&mut state);
+    for path in ["new", "clean"] {
+        assert_eq!(
+            state
+                .explorer_decoration(&workspace.join(path))
+                .unwrap()
+                .letter,
+            'N'
+        );
+    }
+    assert!(state.take_explorer_changed());
+
+    repo.run(&["add", "nested/new"]);
+    state.explorer_visible(&ctx, true);
+    wait(&mut state);
+    assert_eq!(
+        state
+            .explorer_decoration(&workspace.join("new"))
+            .unwrap()
+            .scope(),
+        " (staged)"
+    );
+
+    let runtime = crate::dev_container::Runtime {
+        host_workspace: workspace.clone(),
+        workspace_folder: "/workspace".into(),
+        container_id: "another-backend".into(),
+        remote_user: None,
+    };
+    state.sync_workspace(Some(&workspace), Some(&runtime));
+    assert!(state.explorer_decoration(&workspace.join("new")).is_none());
 }
 
 #[test]

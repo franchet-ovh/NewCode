@@ -73,6 +73,58 @@ impl Group {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExplorerDecoration {
+    group: Group,
+    pub(crate) letter: char,
+    pub(crate) description: &'static str,
+}
+
+impl ExplorerDecoration {
+    pub(super) fn from_change(change: &Change) -> Self {
+        let group = if conflict(change) {
+            Group::Conflicts
+        } else if change.index == '?' {
+            Group::Untracked
+        } else if change.has_working() {
+            Group::Changes
+        } else {
+            Group::Staged
+        };
+        let side = group.side();
+        Self {
+            group,
+            letter: change.status_letter(side),
+            description: if group == Group::Untracked {
+                super::presentation::label('?')
+            } else {
+                change.status(side)
+            },
+        }
+    }
+
+    pub(super) fn priority(self) -> u8 {
+        match self.group {
+            Group::Conflicts => 2,
+            Group::Changes | Group::Untracked => 1,
+            Group::Staged => 0,
+        }
+    }
+
+    pub(crate) fn color(self, colors: crate::ui_theme::Colors) -> eframe::egui::Color32 {
+        super::presentation::group_color(colors, self.group)
+    }
+
+    pub(crate) fn scope(self) -> &'static str {
+        match self.group {
+            Group::Changes => " (unstaged)",
+            Group::Staged => " (staged)",
+            Group::Conflicts | Group::Untracked => "",
+        }
+    }
+}
+
 impl Change {
     pub(super) fn has_staged(&self) -> bool {
         self.index != ' ' && self.index != '?' && !conflict(self)
