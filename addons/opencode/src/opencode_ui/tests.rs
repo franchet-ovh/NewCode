@@ -108,7 +108,7 @@ fn next_stream_and_replayed_events_do_not_duplicate_text() {
     assert!(ui.busy);
     ui.event(json!({"type":"permission.v2.asked","properties":{"sessionID":"session1","id":"p1","action":"edit","resources":["file.rs"]}}));
     assert_eq!(ui.state(), "Waiting for you");
-    assert_eq!(ui.permissions[0]["_v2"], true);
+    assert!(ui.has_permissions());
 }
 
 #[test]
@@ -217,10 +217,10 @@ fn bootstrap_restores_only_current_workspace_and_reconnect_keeps_history() {
                 json!([{"info":{"id":"answer","role":"assistant","agent":"plan","time":{"created":1,"completed":2}},"parts":[{"id":"text","type":"text","text":"A plan"}]}])
             }
             Operation::Status => json!({"saved":{"type":"idle"}}),
-            Operation::Permissions
-            | Operation::Questions
-            | Operation::PermissionsV2
-            | Operation::QuestionsV2 => json!([]),
+            Operation::Permissions { v2: true, .. } => json!({"data": []}),
+            Operation::Permissions { .. } | Operation::Questions | Operation::QuestionsV2 => {
+                json!([])
+            }
             _ => panic!("unexpected bootstrap operation"),
         };
         ui.reply(request.id, Ok(result));
@@ -257,3 +257,5 @@ fn transport_queue_failure_does_not_leave_go_running() {
     assert_eq!(ui.input, "draft");
     assert!(ui.error.is_some());
 }
+
+mod permissions;

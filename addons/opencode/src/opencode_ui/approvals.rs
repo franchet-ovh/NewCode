@@ -5,61 +5,72 @@ use egui;
 use serde_json::json;
 impl OpenCodeUi {
     pub(super) fn approvals(&mut self, ui: &mut egui::Ui) {
-        if self.permissions.is_empty() && self.questions.is_empty() {
+        if !self.has_permissions() && self.questions.is_empty() {
             return;
         }
         let mut action = None;
+        let mut permission_action = None;
         egui::ScrollArea::vertical()
-            .id_salt("opencode_approvals")
-            .max_height(200.0)
+            .id_salt(("opencode_approvals", &self.session))
+            .max_height((ui.available_height() * 0.4).min(200.0))
             .show(ui, |ui| {
-                for permission in &self.permissions {
-                    let id = string(permission, "id");
-                    ui.push_id(id, |ui| {
+                for (key, permission) in self.permissions.pending(self.session.as_deref()) {
+                    let data = &permission.data;
+                    ui.push_id(key, |ui| {
                         crate::assistant_ui::content::approval_frame(ui).show(ui, |ui| {
                             ui.colored_label(
                                 theme::colors(ui).warning,
                                 format!(
-                                    "Permission: {}",
-                                    permission["permission"]
+                                    "Permission requested for {}",
+                                    data["permission"]
                                         .as_str()
-                                        .or_else(|| permission["action"].as_str())
-                                        .unwrap_or("Permission")
+                                        .or_else(|| data["action"].as_str())
+                                        .unwrap_or("Tool")
                                 ),
                             );
-                            for pattern in permission
-                                .get("patterns")
-                                .or_else(|| permission.get("resources"))
-                                .and_then(serde_json::Value::as_array)
-                                .into_iter()
-                                .flatten()
-                                .filter_map(serde_json::Value::as_str)
-                            {
-                                ui.add(egui::Label::new(pattern).wrap());
-                            }
-                            ui.add_enabled_ui(!self.answering(id), |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    for (label, reply) in [
-                                        ("Allow once", "once"),
-                                        ("Always allow", "always"),
-                                        ("Deny", "reject"),
-                                    ] {
-                                        if ui
-                                            .add(focus_addon_support::ui_theme::control_button(
-                                                label,
-                                            ))
-                                            .clicked()
-                                        {
-                                            action = Some((
-                                                false,
-                                                id.to_owned(),
-                                                format!("/permission/{id}/reply"),
-                                                Some(json!({"reply":reply})),
-                                            ));
-                                        }
+                            egui::ScrollArea::vertical()
+                                .id_salt("permission_context")
+                                .max_height(80.0)
+                                .show(ui, |ui| {
+                                    let command = data
+                                        .pointer("/metadata/command")
+                                        .and_then(serde_json::Value::as_str);
+                                    if let Some(command) = command {
+                                        crate::assistant_ui::content::literal(ui, command);
+                                    }
+                                    for pattern in data
+                                        .get("patterns")
+                                        .or_else(|| data.get("resources"))
+                                        .and_then(serde_json::Value::as_array)
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(serde_json::Value::as_str)
+                                        .filter(|pattern| Some(*pattern) != command)
+                                    {
+                                        crate::assistant_ui::content::literal(ui, pattern);
                                     }
                                 });
-                            });
+                            ui.add_enabled_ui(
+                                self.stream_online && permission.can_answer(),
+                                |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (label, reply) in [
+                                            ("Allow once", "once"),
+                                            ("Always allow", "always"),
+                                            ("Deny", "reject"),
+                                        ] {
+                                            if ui
+                                                .add(focus_addon_support::ui_theme::control_button(
+                                                    label,
+                                                ))
+                                                .clicked()
+                                            {
+                                                permission_action = Some((key.clone(), reply));
+                                            }
+                                        }
+                                    });
+                                },
+                            );
                         })
                     });
                 }
@@ -149,7 +160,6 @@ impl OpenCodeUi {
                                             })
                                             .collect();
                                         action = Some((
-                                            true,
                                             id.to_owned(),
                                             format!("/question/{id}/reply"),
                                             Some(json!({"answers":values})),
@@ -162,7 +172,6 @@ impl OpenCodeUi {
                                         .clicked()
                                     {
                                         action = Some((
-                                            true,
                                             id.to_owned(),
                                             format!("/question/{id}/reject"),
                                             None,
@@ -174,13 +183,12 @@ impl OpenCodeUi {
                     });
                 }
             });
-        if let Some((question, id, mut path, body)) = action {
-            let requests = if question {
-                &self.questions
-            } else {
-                &self.permissions
-            };
-            if requests
+        if let Some((key, reply)) = permission_action {
+            self.answer_permission(key, reply);
+        }
+        if let Some((id, mut path, body)) = action {
+            if self
+                .questions
                 .iter()
                 .any(|r| string(r, "id") == id && r["_v2"] == true)
             {
@@ -188,12 +196,14 @@ impl OpenCodeUi {
                     path = format!("/api/session/{session}{path}");
                 }
             }
-            self.request(Operation::Answer { question, id }, "POST", path, body);
+            self.request(Operation::QuestionAnswer { id }, "POST", path, body);
         }
     }
+
     fn answering(&self, id: &str) -> bool {
-        self.requests
-            .values()
-            .any(|p| matches!(&p.operation,Operation::Answer{id:current,..} if current==id))
+        self.requests.values().any(|p| {
+            p.epoch == self.epoch
+                && matches!(&p.operation, Operation::QuestionAnswer { id: current } if current == id)
+        })
     }
 }

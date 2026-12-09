@@ -15,6 +15,7 @@ mod events;
 mod header;
 mod issue;
 mod next_events;
+mod permissions;
 mod requests;
 mod responses;
 mod usage;
@@ -28,9 +29,13 @@ enum Operation {
     Session,
     History(bool),
     Status,
-    Permissions,
+    Permissions {
+        session: String,
+        v2: bool,
+        revision: u64,
+    },
+    PermissionAnswer(permissions::PermissionKey),
     Questions,
-    PermissionsV2,
     QuestionsV2,
     Send {
         text: String,
@@ -38,8 +43,7 @@ enum Operation {
         previous_agent: Option<String>,
     },
     Abort,
-    Answer {
-        question: bool,
+    QuestionAnswer {
         id: String,
     },
 }
@@ -75,7 +79,7 @@ pub(crate) struct OpenCodeUi {
     variant: String,
     agent: String,
     messages: Vec<Message>,
-    permissions: Vec<Value>,
+    permissions: permissions::Permissions,
     questions: Vec<Value>,
     answers: HashMap<String, Answers>,
     busy: bool,
@@ -112,7 +116,7 @@ impl Default for OpenCodeUi {
             variant: String::new(),
             agent: String::new(),
             messages: Vec::new(),
-            permissions: Vec::new(),
+            permissions: Default::default(),
             questions: Vec::new(),
             answers: HashMap::new(),
             busy: false,
@@ -196,13 +200,13 @@ impl OpenCodeUi {
         self.stream_online = false;
         self.busy = false;
         self.requests.clear();
-        self.permissions.clear();
+        self.permissions = Default::default();
         self.questions.clear();
         self.answers.clear();
         self.status = "OpenCode is offline".into();
     }
     pub(crate) fn state(&self) -> &'static str {
-        if !self.permissions.is_empty() || !self.questions.is_empty() {
+        if self.has_permissions() || !self.questions.is_empty() {
             "Waiting for you"
         } else if self.busy {
             "Running"
@@ -215,22 +219,25 @@ impl OpenCodeUi {
         }
     }
     fn locked(&self) -> bool {
+        self.has_permissions() || self.session_controls_locked()
+    }
+    fn session_controls_locked(&self) -> bool {
         self.issue_launch.is_some()
-            || self.busy
-            || !self.permissions.is_empty()
+            || (self.busy && !self.has_permissions())
             || !self.questions.is_empty()
             || self.requests.values().any(|p| {
-                matches!(
-                    p.operation,
-                    Operation::Create
-                        | Operation::History(_)
-                        | Operation::Send { .. }
-                        | Operation::Status
-                        | Operation::Session
-                        | Operation::Permissions
-                        | Operation::Questions
-                        | Operation::Abort
-                )
+                p.epoch == self.epoch
+                    && matches!(
+                        p.operation,
+                        Operation::Create
+                            | Operation::History(_)
+                            | Operation::Send { .. }
+                            | Operation::Status
+                            | Operation::Session
+                            | Operation::Permissions { .. }
+                            | Operation::Questions
+                            | Operation::Abort
+                    )
             })
     }
     pub(crate) fn tick(&mut self, ctx: &egui::Context) {
@@ -257,6 +264,7 @@ impl OpenCodeUi {
                 self.header(ui, ctx);
                 self.usage(ui);
             });
+        self.approvals(ui);
         let full = ui.available_rect_before_wrap();
         let (conversation, composer, input_height) = crate::assistant_ui::body(ui, &self.input);
         self.composer_input_height = input_height;

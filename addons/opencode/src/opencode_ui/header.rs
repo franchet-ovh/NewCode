@@ -23,7 +23,7 @@ impl OpenCodeUi {
                 state: self.state(),
                 status: &self.status,
                 connected: self.server.is_some(),
-                enabled: self.online && !self.locked(),
+                enabled: self.online && !self.session_controls_locked(),
                 selected: self.session.as_deref(),
                 sessions: &sessions,
                 more: self.online,

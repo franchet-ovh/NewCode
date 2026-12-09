@@ -49,7 +49,7 @@ impl OpenCodeUi {
 
     pub(super) fn select_session(&mut self, id: Option<String>) {
         log::info!("OpenCode session selection existing={}", id.is_some());
-        if self.busy || !self.permissions.is_empty() || !self.questions.is_empty() {
+        if (self.busy && !self.has_permissions()) || !self.questions.is_empty() {
             return;
         }
         self.epoch += 1;
@@ -60,7 +60,7 @@ impl OpenCodeUi {
         self.messages.clear();
         self.session_info = Value::Null;
         self.history_before = None;
-        self.permissions.clear();
+        self.busy = false;
         self.questions.clear();
         self.answers.clear();
         if self.session.is_some() {
@@ -79,6 +79,7 @@ impl OpenCodeUi {
         let Some(id) = self.session.clone() else {
             return;
         };
+        self.refresh_permissions(&id, false);
         for (operation, path) in [
             (Operation::Session, format!("/session/{id}")),
             (
@@ -86,12 +87,7 @@ impl OpenCodeUi {
                 format!("/session/{id}/message?limit=100"),
             ),
             (Operation::Status, "/session/status".into()),
-            (Operation::Permissions, "/permission".into()),
             (Operation::Questions, "/question".into()),
-            (
-                Operation::PermissionsV2,
-                format!("/api/session/{id}/permission"),
-            ),
             (
                 Operation::QuestionsV2,
                 format!("/api/session/{id}/question"),
@@ -182,7 +178,7 @@ impl OpenCodeUi {
             || self.agent != "plan"
             || !self.agents.iter().any(|a| a == "build")
             || self.busy
-            || !self.permissions.is_empty()
+            || self.has_permissions()
             || !self.questions.is_empty()
         {
             return false;

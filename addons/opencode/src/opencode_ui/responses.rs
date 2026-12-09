@@ -7,9 +7,29 @@ impl OpenCodeUi {
         let Some(pending) = self.requests.remove(&id) else {
             return;
         };
+        // Permission replies and snapshots carry their own session identity.
+        let operation = match pending.operation {
+            Operation::PermissionAnswer(key) => {
+                self.permission_answer_result(key, result);
+                return;
+            }
+            Operation::Permissions {
+                session,
+                v2,
+                revision,
+            } => {
+                match result {
+                    Ok(value) => self.apply_permission_snapshot(&session, v2, revision, value),
+                    Err(error) if v2 && error.contains("404") => {}
+                    Err(error) => self.error = Some(error),
+                }
+                return;
+            }
+            operation => operation,
+        };
         if pending.epoch != self.epoch
             && !matches!(
-                pending.operation,
+                operation,
                 Operation::Providers | Operation::Agents | Operation::Sessions(_)
             )
         {
@@ -18,26 +38,22 @@ impl OpenCodeUi {
         let value = match result {
             Ok(value) => value,
             Err(error) => {
-                if matches!(pending.operation, Operation::Create) {
+                if matches!(operation, Operation::Create) {
                     self.issue_launch = None;
                 }
-                if matches!(
-                    pending.operation,
-                    Operation::PermissionsV2 | Operation::QuestionsV2
-                ) && error.contains("404")
-                {
+                if matches!(operation, Operation::QuestionsV2) && error.contains("404") {
                     return;
                 }
                 log::warn!("OpenCode request failed; details available in the panel");
                 self.error = Some(error.clone());
-                if let Operation::Send { previous_agent, .. } = &pending.operation {
+                if let Operation::Send { previous_agent, .. } = &operation {
                     self.busy = false;
                     if let Some(agent) = previous_agent {
                         self.agent = agent.clone();
                     }
                     self.refresh();
                 }
-                if matches!(pending.operation, Operation::Session) && error.contains("404") {
+                if matches!(operation, Operation::Session) && error.contains("404") {
                     self.session = None;
                     self.select_session(None);
                 }
@@ -45,7 +61,7 @@ impl OpenCodeUi {
                 return;
             }
         };
-        match pending.operation {
+        match operation {
             Operation::Providers => self.load_models(value),
             Operation::Agents => self.load_agents(value),
             Operation::Sessions(resume) => {
@@ -109,33 +125,18 @@ impl OpenCodeUi {
                     self.busy = value[id]["type"].as_str().is_some_and(|s| s != "idle");
                 }
             }
-            Operation::Permissions => {
-                let mut requests = self.session_requests(value);
-                requests.extend(
-                    self.permissions
-                        .iter()
-                        .filter(|p| p["_v2"] == true)
-                        .cloned(),
-                );
-                self.permissions = requests;
-            }
             Operation::Questions => {
                 let mut requests = self.session_requests(value);
                 requests.extend(self.questions.iter().filter(|p| p["_v2"] == true).cloned());
                 self.questions = requests;
             }
-            Operation::PermissionsV2 | Operation::QuestionsV2 => {
-                let question = matches!(pending.operation, Operation::QuestionsV2);
+            Operation::QuestionsV2 => {
                 let mut rows = value.as_array().cloned().unwrap_or_default();
                 for row in &mut rows {
                     row["_v2"] = Value::Bool(true);
                     row["sessionID"] = serde_json::json!(self.session);
                 }
-                let target = if question {
-                    &mut self.questions
-                } else {
-                    &mut self.permissions
-                };
+                let target = &mut self.questions;
                 target.retain(|r| r["_v2"] != true);
                 for row in rows {
                     if let Some(old) = target.iter_mut().find(|r| r["id"] == row["id"]) {
@@ -155,14 +156,11 @@ impl OpenCodeUi {
                 self.busy = false;
                 self.refresh();
             }
-            Operation::Answer { question, id } => {
-                if question {
-                    self.questions.retain(|q| string(q, "id") != id);
-                    self.answers.remove(&id);
-                } else {
-                    self.permissions.retain(|p| string(p, "id") != id);
-                }
+            Operation::QuestionAnswer { id } => {
+                self.questions.retain(|q| string(q, "id") != id);
+                self.answers.remove(&id);
             }
+            Operation::PermissionAnswer(_) | Operation::Permissions { .. } => unreachable!(),
         }
     }
     fn session_requests(&self, value: Value) -> Vec<Value> {
