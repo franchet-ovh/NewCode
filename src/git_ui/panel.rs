@@ -1,5 +1,5 @@
 //! Fixed header/composer and a separately scrolling, compact file list.
-use super::{GitUi, actions::Action, presentation::fixed_label};
+use super::{GitUi, presentation::fixed_label};
 use crate::ui_theme::{self as theme, Icon};
 use eframe::egui::{self, RichText};
 use std::{path::Path, time::Duration};
@@ -98,32 +98,82 @@ impl GitUi {
     }
     pub(super) fn commit_form(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("Commit message").small().strong());
+        let amending = self.amend.is_some();
+        let editable = !amending || self.pending.is_none();
+        let editor_id = if amending {
+            "git_amend_message"
+        } else {
+            "git_commit_message"
+        };
+        let message = self
+            .amend
+            .as_mut()
+            .map_or(&mut self.commit, |draft| &mut draft.message);
         egui::ScrollArea::vertical()
-            .id_salt(("git_commit_draft", &self.workspace))
+            .id_salt(("git_commit_draft", &self.workspace, amending))
             .max_height(52.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add(
-                    focus_addon_support::ui_theme::multiline(&mut self.commit)
-                        .id(egui::Id::new(("git_commit_message", &self.workspace)))
+                ui.add_enabled(
+                    editable,
+                    focus_addon_support::ui_theme::multiline(message)
+                        .id(egui::Id::new((editor_id, &self.workspace)))
                         .hint_text("Commit message")
                         .desired_rows(2)
                         .desired_width(f32::INFINITY),
                 );
             });
         let blocker = self.commit_blocker();
-        let button = ui.add_enabled(
-            blocker.is_none(),
-            focus_addon_support::ui_theme::control_button(
-                RichText::new("Commit staged").color(theme::colors(ui).on_accent),
-            )
-            .fill(theme::colors(ui).success)
-            .stroke(egui::Stroke::NONE)
-            .min_size(egui::vec2(ui.available_width(), 28.0)),
-        );
-        let clicked = button
-            .on_hover_text(blocker.unwrap_or("Commit only the staged changes"))
-            .clicked();
+        let amend_help = "Amending rewrites the latest commit";
+        ui.horizontal_wrapped(|ui| {
+            let (label, help) = if amending {
+                ("Amend Commit", amend_help)
+            } else {
+                ("Commit staged", "Commit only the staged changes")
+            };
+            if ui
+                .add_enabled(
+                    blocker.is_none(),
+                    focus_addon_support::ui_theme::control_button(
+                        RichText::new(label).color(theme::colors(ui).on_accent),
+                    )
+                    .fill(theme::colors(ui).success)
+                    .stroke(egui::Stroke::NONE)
+                    .min_size(egui::vec2(0.0, 28.0)),
+                )
+                .on_hover_text(help)
+                .on_disabled_hover_text(blocker.unwrap_or_default())
+                .clicked()
+            {
+                self.submit_commit(ui.ctx());
+            }
+            if amending {
+                if ui
+                    .add_enabled(
+                        self.pending.is_none(),
+                        focus_addon_support::ui_theme::control_button("Cancel"),
+                    )
+                    .on_hover_text("Discard the amend draft")
+                    .clicked()
+                {
+                    self.amend = None;
+                }
+            } else {
+                let blocker = self.amend_blocker();
+                if ui
+                    .add_enabled(
+                        blocker.is_none(),
+                        focus_addon_support::ui_theme::control_button("Amend Commit")
+                            .min_size(egui::vec2(0.0, 28.0)),
+                    )
+                    .on_hover_text(amend_help)
+                    .on_disabled_hover_text(blocker.unwrap_or_default())
+                    .clicked()
+                {
+                    self.open_amend(ui.ctx());
+                }
+            }
+        });
         let hint = blocker.map(str::to_owned).unwrap_or_else(|| {
             format!(
                 "{} staged files",
@@ -136,17 +186,22 @@ impl GitUi {
             ui,
             [ui.available_width(), 18.0],
             egui::Label::new(
-                RichText::new(hint)
-                    .size(12.0)
-                    .color(theme::colors(ui).muted),
+                RichText::new(if amending && blocker.is_none() {
+                    amend_help
+                } else {
+                    &hint
+                })
+                .size(12.0)
+                .color(theme::colors(ui).muted),
             )
             .halign(egui::Align::Min)
             .truncate(),
         )
-        .on_hover_text("Git uses saved files. Save editor changes before staging.");
-        if clicked {
-            self.start(Action::Commit(self.commit.clone()), ui.ctx());
-        }
+        .on_hover_text(if amending {
+            amend_help
+        } else {
+            "Git uses saved files. Save editor changes before staging."
+        });
     }
     pub(super) fn notice_area(&self, ui: &mut egui::Ui) {
         let width = ui.available_width();

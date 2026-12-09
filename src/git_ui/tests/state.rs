@@ -1,5 +1,5 @@
 use super::super::{
-    actions::{Action, Pending, RefreshReply, Reply, Ticket},
+    actions::{Action, CommitOutcome, MutationReply, Pending, RefreshReply, Reply, Ticket},
     model::{ExplorerDecoration, Group, Selection, Side},
     presentation::Notice,
     repository::{Change, snapshot},
@@ -44,6 +44,159 @@ fn initial() -> (Repo, GitUi) {
         ..Default::default()
     };
     (repo, state)
+}
+
+#[test]
+fn amend_prefills_the_full_message_and_works_without_staging_on_detached_head() {
+    let (repo, mut state) = initial();
+    repo.run(&["restore", "file"]);
+    repo.run(&[
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "--amend",
+        "-qm",
+        "Title\n\nBody line\nSecond line",
+    ]);
+    repo.run(&["checkout", "--detach", "HEAD"]);
+    let previous_head = repo.run(&["rev-parse", "HEAD"]);
+    let previous_tree = repo.run(&["rev-parse", "HEAD^{tree}"]);
+    state.apply_snapshot(snapshot(&repo.0));
+    state.commit = "Ordinary draft".into();
+    let ctx = egui::Context::default();
+    state.open_amend(&ctx);
+    wait(&mut state);
+    assert_eq!(
+        state.amend.as_ref().unwrap().message,
+        "Title\n\nBody line\nSecond line\n"
+    );
+    assert!(state.commit_blocker().is_none());
+    state.amend.as_mut().unwrap().message = "Revised title\n\nRevised body".into();
+    state.submit_commit(&ctx);
+    state.external_change();
+    wait(&mut state);
+    state.schedule_refresh(&ctx, false);
+    wait(&mut state);
+    assert_ne!(repo.run(&["rev-parse", "HEAD"]), previous_head);
+    assert_eq!(repo.run(&["rev-parse", "HEAD^{tree}"]), previous_tree);
+    assert_eq!(
+        repo.run(&["log", "-1", "--format=format:%B"]),
+        b"Revised title\n\nRevised body\n"
+    );
+    assert_eq!(repo.run(&["rev-list", "--count", "HEAD"]), b"1\n");
+    assert!(state.amend.is_none());
+    assert_eq!(state.commit, "Ordinary draft");
+    assert_eq!(state.notice.unwrap().title, "Commit amended");
+}
+
+#[test]
+fn amend_uses_the_current_index_and_preserves_unstaged_edits() {
+    let (repo, mut state) = initial();
+    let ctx = egui::Context::default();
+    state.open_amend(&ctx);
+    wait(&mut state);
+    repo.run(&["add", "file"]);
+    repo.write("file", "unstaged\n");
+    state.submit_commit(&ctx);
+    wait(&mut state);
+    assert_eq!(repo.run(&["show", "HEAD:file"]), b"modified\n");
+    assert_eq!(std::fs::read(repo.0.join("file")).unwrap(), b"unstaged\n");
+    let snapshot = state.snapshot.as_ref().unwrap();
+    assert_eq!(snapshot.staged_count(), 0);
+    assert_eq!(snapshot.group(Group::Changes).len(), 1);
+    assert!(state.amend.is_none());
+}
+
+#[test]
+fn unborn_branch_disables_amend_and_allows_ordinary_commit() {
+    let repo = Repo::new();
+    let ctx = egui::Context::default();
+    repo.write("file", "staged\n");
+    repo.run(&["add", "file"]);
+    let mut state = GitUi {
+        workspace: Some(repo.0.clone()),
+        snapshot: Some(snapshot(&repo.0).unwrap()),
+        commit: "First commit".into(),
+        ..Default::default()
+    };
+    assert_eq!(state.amend_blocker(), Some("No commit to amend"));
+    state.open_amend(&ctx);
+    assert!(!state.busy());
+    assert!(state.amend.is_none());
+    state.submit_commit(&ctx);
+    wait(&mut state);
+    assert_eq!(repo.run(&["log", "-1", "--format=%s"]), b"First commit\n");
+    assert!(state.commit.is_empty());
+    assert!(state.amend_blocker().is_none());
+}
+
+#[test]
+fn changed_head_or_branch_rejects_amend_and_preserves_the_draft() {
+    let new_commit = [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "External commit",
+    ];
+    for change in [&new_commit[..], &["checkout", "-qb", "same-commit"]] {
+        let (repo, mut state) = initial();
+        let ctx = egui::Context::default();
+        state.open_amend(&ctx);
+        wait(&mut state);
+        state.amend.as_mut().unwrap().message = "Keep this draft".into();
+        repo.run(change);
+        let head = repo.run(&["rev-parse", "HEAD"]);
+        state.submit_commit(&ctx);
+        wait(&mut state);
+        assert_eq!(repo.run(&["rev-parse", "HEAD"]), head);
+        assert_eq!(state.amend.unwrap().message, "Keep this draft");
+        assert_eq!(
+            state.notice.unwrap().title,
+            "HEAD changed. Reopen Amend Commit."
+        );
+    }
+}
+
+#[test]
+fn failed_git_amend_preserves_the_draft_for_retry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (repo, mut state) = initial();
+    let ctx = egui::Context::default();
+    repo.run(&["config", "core.hooksPath", ".git/hooks"]);
+    let hook = ".git/hooks/pre-commit";
+    repo.write(
+        hook,
+        "#!/bin/sh\necho 'test hook rejected amend' >&2\nexit 1\n",
+    );
+    std::fs::set_permissions(repo.0.join(hook), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let head = repo.run(&["rev-parse", "HEAD"]);
+    state.open_amend(&ctx);
+    wait(&mut state);
+    state.amend.as_mut().unwrap().message = "Retry this message".into();
+    state.submit_commit(&ctx);
+    wait(&mut state);
+    assert_eq!(repo.run(&["rev-parse", "HEAD"]), head);
+    assert_eq!(state.amend.as_ref().unwrap().message, "Retry this message");
+    let notice = state.notice.as_ref().unwrap();
+    assert!(notice.error);
+    assert!(
+        notice
+            .details
+            .as_ref()
+            .unwrap()
+            .contains("test hook rejected amend")
+    );
+    std::fs::remove_file(repo.0.join(hook)).unwrap();
+    state.submit_commit(&ctx);
+    wait(&mut state);
+    assert_eq!(
+        repo.run(&["log", "-1", "--format=%s"]),
+        b"Retry this message\n"
+    );
+    assert!(state.amend.is_none());
 }
 
 #[test]
@@ -296,23 +449,23 @@ fn commit_completion_preserves_a_new_draft_and_failed_actions_keep_the_old_one()
     state.commit = "Next draft".into();
     let (tx, request) = pending(state.ticket());
     state.pending = Some(request);
-    tx.send(Reply {
+    tx.send(Reply::Mutation(MutationReply {
         snapshot: Ok(state.snapshot.clone().unwrap()),
         notice: Notice::success("Commit created"),
-        committed: Some("Submitted draft".into()),
+        committed: Some(CommitOutcome::Created("Submitted draft".into())),
         diff: None,
-    })
+    }))
     .unwrap();
     state.poll_reply();
     assert_eq!(state.commit, "Next draft");
     let (tx, request) = pending(state.ticket());
     state.pending = Some(request);
-    tx.send(Reply {
+    tx.send(Reply::Mutation(MutationReply {
         snapshot: Ok(state.snapshot.clone().unwrap()),
         notice: Notice::error("Could not create commit", "hook rejected it"),
         committed: None,
         diff: None,
-    })
+    }))
     .unwrap();
     state.poll_reply();
     assert_eq!(state.commit, "Next draft");
