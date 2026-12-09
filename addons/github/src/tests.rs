@@ -124,6 +124,79 @@ fn issue_list_excludes_pull_requests() {
     assert_eq!(app.items.len(), 1);
     assert_eq!(app.items[0]["number"], 1);
 }
+
+#[test]
+fn issue_list_displays_ordered_labels_from_the_list_response() {
+    let mut app = app();
+    let labeled = json!({
+        "number": 3,
+        "title": "Multiple labels",
+        "labels": [
+            {"name": "light", "color": "F0f0f0"},
+            {"name": "dark", "color": "13203a"},
+            {"name": "invalid", "color": "#ffffff"},
+            {"name": "missing color"},
+            {"name": "signed", "color": "+12345"}
+        ]
+    });
+    let mut host = Fake::from(vec![
+        ok(json!([
+            {"number": 1, "title": "Missing labels"},
+            {"number": 2, "title": "One label", "labels": [{"name": "bug", "color": "ff0000"}]},
+            labeled,
+            {"number": 4, "title": "Empty labels", "labels": []}
+        ])),
+        text("main\n"),
+        ok(labeled),
+        ok(json!([])),
+    ]);
+    app.refresh(&mut host, false).unwrap();
+    assert!(matches!(
+        host.requests.as_slice(),
+        [Service::Run { args, .. }, Service::Git { .. }] if args[5].contains("/issues?")
+    ));
+
+    let view: View =
+        serde_json::from_value(serde_json::to_value(app.view(false)).unwrap()).unwrap();
+    let badges = |id: &str| {
+        view.sidebar
+            .iter()
+            .find_map(|widget| match widget {
+                Widget::Button {
+                    id: button, style, ..
+                } if button == id => Some(
+                    style
+                        .badges
+                        .iter()
+                        .map(|badge| (badge.text.as_str(), badge.color))
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(badges("item:1").is_empty());
+    assert_eq!(badges("item:2"), [("bug", Some([255, 0, 0]))]);
+    assert_eq!(
+        badges("item:3"),
+        [
+            ("light", Some([240, 240, 240])),
+            ("dark", Some([19, 32, 58])),
+            ("invalid", None),
+            ("missing color", None),
+            ("signed", None),
+        ]
+    );
+    assert!(badges("item:4").is_empty());
+
+    app.perform(&mut host, action("item:3", json!({}))).unwrap();
+    let view = app.view(false);
+    assert_eq!(view.title, "#3 Multiple labels");
+    assert!(view.sidebar.iter().any(|widget| matches!(
+        widget,
+        Widget::Button { id, style, .. } if id == "item:3" && style.selected
+    )));
+}
 #[test]
 fn issue_branch_links_fetches_and_checks_out_without_creating_pr() {
     let mut app = app();

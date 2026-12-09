@@ -5,6 +5,23 @@ use focus_addon_sdk::{RowLayout, Widget};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+fn badge_colors(ui: &egui::Ui, color: Option<[u8; 3]>) -> (egui::Color32, egui::Color32) {
+    let Some([r, g, b]) = color else {
+        let colors = theme::colors(ui);
+        return (colors.text, colors.hover);
+    };
+    let fill = egui::Color32::from_rgb(r, g, b);
+    let linear = egui::Rgba::from(fill);
+    let luminance = 0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b();
+    // Choose the higher contrast ratio against the label background.
+    let text = if luminance + 0.05 >= (1.05_f32 * 0.05).sqrt() {
+        egui::Color32::BLACK
+    } else {
+        egui::Color32::WHITE
+    };
+    (text, fill)
+}
+
 /// Reactive choices are owned by the addon so dependent defaults can change
 /// without clearing unrelated text fields in the same form.
 pub(super) fn sync_selections(widgets: &[Widget], values: &mut BTreeMap<String, Value>) {
@@ -61,6 +78,30 @@ pub(super) fn render(
                     .inner;
                 if response.clicked() {
                     *action = Some(id.clone());
+                }
+                if !style.badges.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for badge in &style.badges {
+                            let (text, fill) = badge_colors(ui, badge.color);
+                            egui::AtomLayout::new(
+                                egui::RichText::new(&badge.text)
+                                    .small()
+                                    .strong()
+                                    .color(text),
+                            )
+                            .frame(
+                                egui::Frame::new()
+                                    .fill(fill)
+                                    .corner_radius(ui.visuals().widgets.inactive.corner_radius)
+                                    .inner_margin(egui::Margin::symmetric(6, 3)),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Truncate)
+                            .allocate(ui)
+                            .paint(ui)
+                            .response
+                            .on_hover_text(&badge.text);
+                        }
+                    });
                 }
             }
             Widget::Input {
@@ -173,6 +214,25 @@ pub(super) fn render(
 mod tests {
     use super::*;
     #[test]
+    fn badge_colors_choose_contrasting_text_and_themed_fallback() {
+        let ctx = egui::Context::default();
+        crate::test_frame(&ctx, Default::default(), |ui| {
+            for (rgb, foreground) in [
+                ([240, 240, 240], egui::Color32::BLACK),
+                ([19, 32, 58], egui::Color32::WHITE),
+                ([0, 0, 255], egui::Color32::WHITE),
+            ] {
+                assert_eq!(
+                    badge_colors(ui, Some(rgb)),
+                    (foreground, egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                );
+            }
+            let colors = theme::colors(ui);
+            assert_eq!(badge_colors(ui, None), (colors.text, colors.hover));
+        });
+    }
+
+    #[test]
     fn dependent_select_defaults_update_without_losing_branch_edits() {
         let mut values = BTreeMap::from([
             ("branch".into(), Value::String("my-edited-branch".into())),
@@ -248,12 +308,20 @@ mod tests {
                         .styled(focus_addon_sdk::ButtonRole::Primary),
                 ],
             ),
-            Widget::button(
-                "item:75",
-                "A long issue title that should wrap within the panel",
-            )
-            .description("#75 · selected issue")
-            .selected(true),
+            Widget::Button {
+                id: "item:75".into(),
+                label: "A long issue title that should wrap within the panel".into(),
+                enabled: true,
+                style: focus_addon_sdk::ButtonStyle {
+                    selected: true,
+                    description: "#75 · selected issue".into(),
+                    badges: ["bug".into(), "very-long-label-".repeat(12), "docs".into()]
+                        .into_iter()
+                        .map(|text| focus_addon_sdk::Badge { text, color: None })
+                        .collect(),
+                    ..Default::default()
+                },
+            },
         ];
         for width in [150.0, 320.0, 700.0] {
             let ctx = egui::Context::default();
