@@ -47,6 +47,9 @@ function setControl(next) {
     events = [];
     composing = false;
     input.value = "";
+    shortcutKeys = [];
+    terminalFocused = false;
+    hadIme = false;
   }
   control = next;
   controlBar.hidden = control.owned;
@@ -54,9 +57,9 @@ function setControl(next) {
   if (!control.owned) input.blur();
   ownerLabel.textContent = control.owner ? `${control.owner} has control.` : "Viewing this editor.";
 }
-const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+const isMac = /Mac|iOS|iPhone|iPad|iPod/i.test(navigator.userAgentData?.platform || navigator.platform);
 let events = [], running = false, dirty = false, composing = false, timer, inFlight;
-let lastComposition = null, hadIme = false;
+let lastComposition = null, hadIme = false, shortcutKeys = [], terminalFocused = false;
 
 
 function showNotice(text, retry = false) {
@@ -224,7 +227,7 @@ async function copyText(text) {
 
 async function pasteText() {
   try { queue({ Paste: await navigator.clipboard.readText() }); }
-  catch { showNotice("Use Ctrl+V (Command+V on macOS) to paste, or allow clipboard access in your browser."); }
+  catch { showNotice(`Use ${isMac ? "Command" : "Ctrl"}+V to paste, or allow clipboard access in your browser.`); }
 }
 
 function platform(frame) {
@@ -234,6 +237,8 @@ function platform(frame) {
   setControl(frame.control);
   canvas.style.cursor = control.owned ? cursors[frame.output.cursor_icon] || "default" : "default";
   if (!control.owned) return;
+  shortcutKeys = frame.shortcut_keys;
+  terminalFocused = frame.terminal_focused;
   for (const command of frame.output.commands) {
     if (command.CopyText !== undefined) void copyText(command.CopyText);
     if (command.OpenUrl) {
@@ -278,7 +283,7 @@ async function tick() {
     inFlight = api("frame", JSON.stringify({
       size: [Math.max(1, canvas.clientWidth), Math.max(1, canvas.clientHeight)],
       pixels_per_point: Math.min(4, Math.max(0.5, devicePixelRatio || 1)),
-      focused: document.hasFocus(), events: batch, epoch: control.epoch,
+      focused: document.hasFocus(), events: batch, epoch: control.epoch, is_mac: isMac,
     }));
     const response = await inFlight;
     if (!running) return;
@@ -344,18 +349,26 @@ function keyboard(event, pressed) {
   queue({ ModifiersChanged: mods });
   if (composing || event.isComposing || event.keyCode === 229) return;
   const key = keyName(event.key, event.code);
-  // Let the browser deliver paste through ClipboardEvent, with its actual clipboard contents.
-  if (mods.command && key === "V") return;
-  if (pressed && mods.command && !mods.shift && (key === "C" || key === "X")) {
+  if (!key) return;
+  const primary = mods.command && !mods.alt && !(isMac && mods.ctrl);
+  const clipboardTarget = hadIme || terminalFocused;
+  // The hidden textarea relays clipboard input to egui. Real DOM fields keep their defaults.
+  if (primary && key === "V" && (!mods.shift || !isMac)) return;
+  if (pressed && primary && !mods.shift && (key === "C" || key === "X")) {
     queue(key === "C" ? "Copy" : "Cut");
-    event.preventDefault();
+    if (clipboardTarget && event.cancelable) event.preventDefault();
     return;
   }
-  if (key) queue({ Key: { key, physical_key: null, pressed, repeat: event.repeat, modifiers: mods } });
-  if (mods.command || ["Tab", "Enter", "Backspace", "Delete", "Escape", "ArrowDown", "ArrowUp", "ArrowLeft",
-    "ArrowRight", "Home", "End", "PageUp", "PageDown", "Insert"].includes(key) || /^F\d+$/.test(key || "")) {
-    event.preventDefault();
-  }
+  queue({ Key: { key, physical_key: null, pressed, repeat: event.repeat, modifiers: mods } });
+  if (!pressed || !event.cancelable) return;
+
+  const documentShortcut = primary && !mods.shift && shortcutKeys.includes(key);
+  const fieldShortcut = primary && hadIme &&
+    (key === "Z" || (!mods.shift && (key === "A" || key === "Y")));
+  const terminalShortcut = terminalFocused && (mods.ctrl || mods.alt);
+  const editorKey = ["Tab", "Enter", "Backspace", "Delete", "Escape", "ArrowDown", "ArrowUp", "ArrowLeft",
+    "Home", "End", "PageUp", "PageDown", "Insert"].includes(key) || /^F\d+$/.test(key);
+  if (documentShortcut || fieldShortcut || terminalShortcut || editorKey) event.preventDefault();
 }
 document.addEventListener("keydown", event => keyboard(event, true));
 document.addEventListener("keyup", event => keyboard(event, false));
@@ -364,14 +377,17 @@ input.addEventListener("beforeinput", event => {
   if (composing || event.isComposing) return;
   if (event.data && event.data === lastComposition) {
     lastComposition = null;
-    event.preventDefault();
+    if (event.cancelable) event.preventDefault();
     return;
   }
-  if (event.inputType === "insertText" && event.data) { queue({ Text: event.data }); event.preventDefault(); }
+  if (event.inputType === "insertText" && event.data) {
+    queue({ Text: event.data });
+    if (event.cancelable) event.preventDefault();
+  }
   const editKey = { deleteContentBackward: "Backspace", deleteContentForward: "Delete", insertLineBreak: "Enter", insertParagraph: "Enter" }[event.inputType];
   if (editKey) {
     for (const pressed of [true, false]) queue({ Key: { key: editKey, physical_key: null, pressed, repeat: false, modifiers: modifiers(event) } });
-    event.preventDefault();
+    if (event.cancelable) event.preventDefault();
   }
 });
 input.addEventListener("input", () => { if (!composing) input.value = ""; });
@@ -388,8 +404,9 @@ input.addEventListener("compositionend", event => {
 });
 document.addEventListener("paste", event => {
   if (!running || !control.owned || (event.target !== input && event.target !== canvas)) return;
+  if (!event.clipboardData) return;
   queue({ Paste: event.clipboardData.getData("text/plain") });
-  event.preventDefault();
+  if ((hadIme || terminalFocused) && event.cancelable) event.preventDefault();
 });
 
 function position(event) {

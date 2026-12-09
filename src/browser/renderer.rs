@@ -100,7 +100,16 @@ impl Renderer {
         self.ctx
             .data_mut(|data| data.insert_temp(egui::Id::new("remote_controller"), remote));
         let raw = match input {
-            Some(input) => input.raw(self.start.elapsed().as_secs_f64(), self.ctx.zoom_factor())?,
+            Some(input) => {
+                let os = if input.is_mac {
+                    egui::os::OperatingSystem::Mac
+                } else {
+                    egui::os::OperatingSystem::Nix
+                };
+                let raw = input.raw(self.start.elapsed().as_secs_f64(), self.ctx.zoom_factor())?;
+                self.ctx.set_os(os);
+                raw
+            }
             None => {
                 let mut raw = self.input.clone();
                 raw.time = Some(self.start.elapsed().as_secs_f64());
@@ -115,6 +124,8 @@ impl Renderer {
             false,
         );
         frame.dirty = self.app.has_unsaved_changes();
+        frame.shortcut_keys = self.app.browser_shortcut_keys(&self.ctx);
+        frame.terminal_focused = self.app.terminal_focused(&self.ctx);
         frame.title = Some(self.app.window_title());
         frame.output.accesskit_update = None;
         Ok(frame)

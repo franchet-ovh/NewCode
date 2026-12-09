@@ -141,6 +141,84 @@ fn terminal_captures_keys_from_first_tab_without_editor_actions() {
 }
 
 #[test]
+fn mac_client_preserves_terminal_control_keys() {
+    let mut h = Harness::new();
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    h.frame(vec![]);
+    h.click(h.rect().center());
+    assert!(h.focused());
+    h.frame(vec![
+        key(Key::C, Modifiers::CTRL),
+        key(Key::Z, Modifiers::CTRL),
+        key(Key::S, Modifiers::CTRL),
+    ]);
+    // On a Mac client, clipboard events represent Command even on a Linux host.
+    h.frame(vec![Event::Copy, Event::Cut]);
+    h.frame(vec![Event::Paste("pasted".into())]);
+    assert_eq!(*h.capture.0.lock().unwrap(), b"\x03\x1a\x13pasted");
+}
+
+#[test]
+fn mac_editing_shortcuts_target_the_document_and_focused_find_field() {
+    let mut h = Harness::new();
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    let command = Modifiers::COMMAND | Modifiers::MAC_CMD;
+    let undo = key(Key::Z, command);
+    let redo = key(Key::Z, command | Modifiers::SHIFT);
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("example.txt");
+    std::fs::write(&path, "original").unwrap();
+    assert!(h.app.open_file(path.clone()));
+    h.frame(vec![]);
+    let editor = h.ctx.read_response(h.app.editor_id()).unwrap().rect;
+    h.click(editor.center());
+    h.frame(vec![key(Key::A, command)]);
+    let output = h.frame(vec![Event::Copy]);
+    assert_eq!(
+        output.platform_output.commands,
+        [egui::OutputCommand::CopyText("original".into())]
+    );
+    let output = h.frame(vec![Event::Cut]);
+    assert_eq!(
+        output.platform_output.commands,
+        [egui::OutputCommand::CopyText("original".into())]
+    );
+    assert!(h.app.buffer.is_empty());
+    h.frame(vec![undo.clone()]);
+    assert_eq!(h.app.buffer, "original");
+    h.frame(vec![redo.clone()]);
+    assert!(h.app.buffer.is_empty());
+    h.frame(vec![Event::Paste("draft".into())]);
+
+    h.frame(vec![key(Key::F, command)]);
+    let find_id = egui::Id::new("find_in_file_query");
+    assert!(h.app.find_open && h.ctx.memory(|m| m.has_focus(find_id)));
+    h.frame(vec![Event::Paste("query".into())]);
+    assert_eq!(h.app.find_query, "query");
+    h.frame(vec![undo]);
+    assert!(h.app.find_query.is_empty());
+    h.frame(vec![redo]);
+    assert_eq!(h.app.find_query, "query");
+    h.frame(vec![key(Key::A, command)]);
+    for event in [Event::Copy, Event::Cut] {
+        let output = h.frame(vec![event]);
+        assert_eq!(
+            output.platform_output.commands,
+            [egui::OutputCommand::CopyText("query".into())]
+        );
+    }
+    assert!(h.app.find_query.is_empty());
+
+    assert_eq!(h.app.buffer, "draft");
+    h.frame(vec![key(Key::S, Modifiers::CTRL)]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+    h.frame(vec![key(Key::S, command)]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "draft");
+    assert!(!h.app.dirty);
+    assert!(h.ctx.memory(|m| m.has_focus(find_id)));
+}
+
+#[test]
 fn outside_click_restores_editor_shortcuts() {
     let mut h = Harness::new();
     h.frame(vec![]);
@@ -313,6 +391,11 @@ fn selecting_text_copies_with_shift_and_ctrl_c_still_interrupts() {
         Event::ModifiersChanged(Modifiers::CTRL | Modifiers::SHIFT),
         Event::Copy,
     ]);
+    assert!(output.platform_output.commands.iter().any(
+        |command| matches!(command, egui::OutputCommand::CopyText(text) if text.trim() == "copy me")
+    ));
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    let output = h.frame(vec![Event::Copy]);
     assert!(output.platform_output.commands.iter().any(
         |command| matches!(command, egui::OutputCommand::CopyText(text) if text.trim() == "copy me")
     ));

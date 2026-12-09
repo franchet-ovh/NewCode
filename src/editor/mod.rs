@@ -32,6 +32,7 @@ mod navigation;
 mod persistence;
 mod search;
 mod shell;
+pub(crate) mod shortcuts;
 mod sidebar;
 mod source_edit;
 mod source_history;
@@ -296,6 +297,14 @@ impl EditorApp {
         {
             self.restart_terminal(ctx, cwd.as_deref(), runtime.as_ref());
         }
+        let save_path = if self.document_active()
+            && !self.terminal_focused(ctx)
+            && shortcuts::consume(ctx, shortcuts::SAVE)
+        {
+            self.active_file.clone()
+        } else {
+            None
+        };
         let opened_find = self.editor_shortcuts(ctx);
         self.update_addons(ctx);
         self.updates.tick(ctx);
@@ -327,6 +336,9 @@ impl EditorApp {
         }
         self.mobile.was_compact = mobile::is_compact(ctx.viewport_rect().width());
         self.prepare_panel_input(ctx, self.mobile.was_compact);
+        if let Some(path) = save_path {
+            self.save_document(&path);
+        }
         self.poll_disk_changes(ctx);
         self.update_navigation(ctx);
         if !self.disk_changes.has_conflict() {
@@ -353,7 +365,8 @@ impl eframe::App for EditorApp {
                 .width(),
         );
         self.prepare_panel_input(ctx, compact);
-        self.addons.route_input(ctx, raw);
+        let host_shortcuts = self.document_shortcuts();
+        self.addons.route_input(raw, host_shortcuts);
         self.route_terminal_input(ctx, raw);
     }
     fn persist_egui_memory(&self) -> bool {

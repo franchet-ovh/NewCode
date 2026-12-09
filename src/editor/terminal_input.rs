@@ -10,6 +10,10 @@ pub(super) fn focused(ctx: &egui::Context) -> bool {
         .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
 }
 impl EditorApp {
+    pub(crate) fn terminal_focused(&self, ctx: &egui::Context) -> bool {
+        self.bottom_tab == super::logs::Tab::Terminal && focused(ctx)
+    }
+
     pub(super) fn route_terminal_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if self.bottom_tab != super::logs::Tab::Terminal || !raw.focused {
             return;
@@ -33,6 +37,7 @@ impl EditorApp {
         let Some(terminal) = self.top.as_mut() else {
             return;
         };
+        let is_mac = ctx.os().is_mac();
         let mut owned = true;
         let mut modifiers = ctx.input(|input| input.modifiers);
         raw.events.retain_mut(|event| {
@@ -58,12 +63,23 @@ impl EditorApp {
                     *event = Event::Text(text.clone());
                     true
                 }
+                // A Linux host's terminal widget treats an empty copy as Ctrl+C.
+                Event::Copy | Event::Cut if is_mac => {
+                    if let Some(text) = terminal
+                        .view
+                        .selected_text()
+                        .filter(|text| !text.is_empty())
+                    {
+                        ctx.copy_text(text);
+                    }
+                    false
+                }
                 // Preserve the app's existing Ctrl+C interrupt, even with a selection.
-                Event::Copy if !modifiers.shift && !cfg!(target_os = "macos") => {
+                Event::Copy if !modifiers.shift => {
                     *event = control_key(egui::Key::C);
                     true
                 }
-                Event::Cut if !modifiers.shift && !cfg!(target_os = "macos") => {
+                Event::Cut if !modifiers.shift => {
                     *event = control_key(egui::Key::X);
                     true
                 }

@@ -1,6 +1,6 @@
 //! Window chrome, global shortcuts, and central/right pane composition.
 
-use super::{EditorApp, SidebarMode};
+use super::{EditorApp, SidebarMode, shortcuts};
 use crate::ui_theme::{self as theme, Icon};
 use eframe::egui;
 
@@ -20,17 +20,43 @@ impl EditorApp {
         }
     }
 
+    pub(super) fn document_shortcuts(&self) -> &'static [egui::KeyboardShortcut] {
+        if self.document_active() {
+            &[shortcuts::SAVE, shortcuts::FIND, shortcuts::CLOSE]
+        } else if self.git_ui.diff_active() {
+            &[shortcuts::CLOSE]
+        } else {
+            &[]
+        }
+    }
+
+    pub(crate) fn browser_shortcut_keys(&self, ctx: &egui::Context) -> Vec<egui::Key> {
+        if self.terminal_focused(ctx) {
+            return vec![];
+        }
+        self.document_shortcuts()
+            .iter()
+            .map(|shortcut| shortcut.logical_key)
+            .collect()
+    }
+
+    fn open_find(&mut self, ctx: &egui::Context) {
+        self.find_open = true;
+        if super::mobile::is_compact(ctx.viewport_rect().width()) {
+            self.select_mobile_panel(super::mobile::MobilePanel::Editor, ctx);
+        }
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("find_in_file_query")));
+    }
+
     pub(super) fn editor_shortcuts(&mut self, ctx: &egui::Context) -> bool {
-        if self.bottom_tab == super::logs::Tab::Terminal && super::terminal_input::focused(ctx) {
+        if self.terminal_focused(ctx) {
             return false;
         }
-        let opened_find = ctx
-            .input(|input| input.modifiers.command && input.key_pressed(egui::Key::F))
-            && self.document_active();
+        let opened_find = self.document_active() && shortcuts::consume(ctx, shortcuts::FIND);
         if opened_find {
-            self.find_open = true;
+            self.open_find(ctx);
         }
-        if ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::W)) {
+        if shortcuts::consume(ctx, shortcuts::CLOSE) {
             if self.git_ui.diff_active() {
                 self.close_tabs(super::close_dialog::CloseTabs::Diff);
             } else if let Some(path) = self.active_file.clone() {
@@ -127,10 +153,11 @@ impl EditorApp {
     pub(super) fn toolbar_actions(&mut self, ui: &mut egui::Ui) {
         let context = ui.ctx().clone();
         let ctx = &context;
+        let save_shortcut = ctx.format_shortcut(&shortcuts::SAVE);
         let save = ui
             .add_enabled_ui(self.document_active(), |ui| {
                 if egui::containers::menu::is_in_menu(ui) {
-                    ui.add(theme::menu_item("Save").shortcut_text("Ctrl+S"))
+                    ui.add(theme::menu_item("Save").shortcut_text(save_shortcut.as_str()))
                 } else {
                     theme::action_button(
                         ui,
@@ -141,7 +168,7 @@ impl EditorApp {
                 }
             })
             .inner
-            .on_hover_text("Save file · Ctrl+S");
+            .on_hover_text(format!("Save file · {save_shortcut}"));
         if save.clicked() {
             self.save_file();
             if egui::containers::menu::is_in_menu(ui) {
@@ -152,7 +179,10 @@ impl EditorApp {
         theme::menu_button(ui, "Edit", |ui| {
             let active = self.document_active();
             if ui
-                .add_enabled(active, theme::menu_item("Save").shortcut_text("Ctrl+S"))
+                .add_enabled(
+                    active,
+                    theme::menu_item("Save").shortcut_text(save_shortcut.as_str()),
+                )
                 .clicked()
             {
                 self.save_file();
@@ -160,14 +190,22 @@ impl EditorApp {
             }
             ui.separator();
             if ui
-                .add_enabled(active, theme::menu_item("Copy").shortcut_text("Ctrl+C"))
+                .add_enabled(
+                    active,
+                    theme::menu_item("Copy")
+                        .shortcut_text(ctx.format_shortcut(&shortcuts::command(egui::Key::C))),
+                )
                 .clicked()
             {
                 self.copy_selection(ctx);
                 ui.close();
             }
             if ui
-                .add_enabled(active, theme::menu_item("Paste").shortcut_text("Ctrl+V"))
+                .add_enabled(
+                    active,
+                    theme::menu_item("Paste")
+                        .shortcut_text(ctx.format_shortcut(&shortcuts::command(egui::Key::V))),
+                )
                 .clicked()
             {
                 self.paste_from_clipboard(ctx);
@@ -176,7 +214,8 @@ impl EditorApp {
             if ui
                 .add_enabled(
                     active,
-                    theme::menu_item("Select All").shortcut_text("Ctrl+A"),
+                    theme::menu_item("Select All")
+                        .shortcut_text(ctx.format_shortcut(&shortcuts::command(egui::Key::A))),
                 )
                 .clicked()
             {
@@ -187,12 +226,12 @@ impl EditorApp {
             if ui
                 .add_enabled(
                     active,
-                    theme::menu_item("Find in File").shortcut_text("Ctrl+F"),
+                    theme::menu_item("Find in File")
+                        .shortcut_text(ctx.format_shortcut(&shortcuts::FIND)),
                 )
                 .clicked()
             {
-                self.find_open = true;
-                ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("find_in_file_query")));
+                self.open_find(ctx);
                 ui.close();
             }
             ui.separator();
@@ -364,7 +403,12 @@ impl EditorApp {
                     .color(theme::colors(ui).muted),
                 );
                 ui.add_space(12.0);
-                ui.small("Ctrl+S  Save     Ctrl+F  Find     Ctrl+W  Close tab");
+                ui.small(format!(
+                    "{}  Save     {}  Find     {}  Close tab",
+                    ctx.format_shortcut(&shortcuts::SAVE),
+                    ctx.format_shortcut(&shortcuts::FIND),
+                    ctx.format_shortcut(&shortcuts::CLOSE),
+                ));
             });
         }
     }

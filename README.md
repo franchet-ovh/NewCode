@@ -177,7 +177,7 @@ On Linux and macOS, both modes open in the background and immediately release th
 
 Each app window uses a private loopback connection. Refreshing or reconnecting preserves unsaved buffers, running terminals, and addon state in the same backend process. The session stays alive while its app window is running, including during temporary connection loss. Closing the window warns about unsaved documents, then saves workspace settings, stops owned PTY and addon processes, and removes the temporary browser profile. Waiting at that warning keeps the session alive until you respond. Unsaved buffers are not written to disk automatically. Separate launches use independent browser profiles and editor instances.
 
-Clipboard actions may require browser clipboard permission. Browser-reserved shortcuts can still take precedence; use the editor's buttons and menus or `--ui` when needed. The app window displays an instruction to use desktop mode if WebGL 2 is unavailable.
+Clipboard actions may require browser clipboard permission. The browser uses the shortcuts for the computer running the browser. Chrome also binds Command+S and Command+F on macOS and Ctrl+S and Ctrl+F on Linux. If the browser handles either shortcut, use **Save** or **Edit → Find in File**. If it handles Command+W or Ctrl+W, use the close button on the editor tab. The app window displays an instruction to use desktop mode if WebGL 2 is unavailable.
 
 ### Shared remote server
 
@@ -543,7 +543,7 @@ The terminal uses an installed monospace font with Nerd/symbol fallbacks, indepe
 
 Click the terminal surface to give it keyboard focus. **Tab** performs shell completion; **Shift+Tab**, **Escape**, arrows, Home/End, Insert/Delete, Page Up/Down, and F1–F12 go to the terminal. Ctrl and Alt combinations reach the shell, including **Ctrl+C** to interrupt, **Ctrl+R** to search history, and **Ctrl+W** to delete the previous word. Editor shortcuts are suspended while the terminal owns focus. Click the editor or Codex to return keyboard input there.
 
-**Ctrl+C** interrupts even with a selection. **Ctrl+Shift+C** copies the terminal selection; **Ctrl+V** and **Ctrl+Shift+V** paste. On macOS, Command+C/V use the clipboard. Pasted text uses bracketed paste when requested by the shell. Application-cursor mode is respected for navigation. The terminal starts your configured shell (`$SHELL`, then your account shell, with `/bin/sh` as a fallback) interactively and loads its normal startup configuration, prompt, aliases, history, and completion. Dev Container terminals resolve the shell inside the container for the selected user. Shortcuts reserved by your Linux desktop remain controlled by the desktop. Restart is the icon at the right of the Terminal/Logs title row. Logs keeps the shell running without capturing its keys. Shell exit preserves the screen with an exit notice; startup failures stay visible and can be retried with Restart. Restart, workspace/container changes, and application shutdown close the old terminal session without stopping the container.
+**Ctrl+C** interrupts even with a selection. **Ctrl+Shift+C** copies the terminal selection, and **Ctrl+Shift+V** pastes. On macOS, **Command+C** and **Command+V** use the clipboard. On Linux, **Ctrl+V** also pastes. Pasted text uses bracketed paste when requested by the shell. Application-cursor mode is respected for navigation. The terminal starts your configured shell (`$SHELL`, then your account shell, with `/bin/sh` as a fallback) interactively and loads its normal startup configuration, prompt, aliases, history, and completion. Dev Container terminals resolve the shell inside the container for the selected user. Shortcuts reserved by your Linux desktop remain controlled by the desktop. Restart is the icon at the right of the Terminal/Logs title row. Logs keeps the shell running without capturing its keys. Shell exit preserves the screen with an exit notice; startup failures stay visible and can be retried with Restart. Restart, workspace/container changes, and application shutdown close the old terminal session without stopping the container.
 
 ## Assistant addons: Codex and OpenCode
 
@@ -616,19 +616,22 @@ Switching tabs continues processing both backends. Stream reconnects reload auth
 
 | Shortcut | Context | Action |
 | --- | --- | --- |
-| Ctrl+S | Editor | Save the file |
-| Ctrl+W | Editor | Close the active tab |
-| Ctrl+F | Editor | Open Find |
+| Cmd+S on macOS, Ctrl+S on Linux | Active document | Save the file |
+| Cmd+W on macOS, Ctrl+W on Linux | Editor | Close the active tab |
+| Cmd+F on macOS, Ctrl+F on Linux | Active document | Open Find |
 | Enter / Shift+Enter | Find field | Next / previous match |
-| Ctrl+C / Ctrl+V | Editor | Copy / paste |
+| Cmd+C / Cmd+X / Cmd+V on macOS, Ctrl+C / Ctrl+X / Ctrl+V on Linux | Focused editable field or document | Copy / cut / paste |
+| Cmd+A on macOS, Ctrl+A on Linux | Focused editable field or document | Select all |
+| Cmd+Z on macOS, Ctrl+Z on Linux | Focused editable field or document | Undo |
+| Cmd+Shift+Z on macOS, Ctrl+Shift+Z or Ctrl+Y on Linux | Focused editable field or document | Redo |
 | Enter | New-entry field | Create the file or folder |
 | Escape | New-entry field | Cancel creation |
 | Escape | Delete confirmation | Cancel deletion |
 | Space | Focused Source Control file row | Stage / unstage the file |
 | Tab / Shift+Tab, Escape, navigation, F1–F12 | Terminal | Send to the shell |
 | Ctrl+C / Ctrl+R / Ctrl+W | Terminal | Interrupt / history search / delete previous word |
-| Ctrl+V / Ctrl+Shift+V | Terminal | Paste |
-| Ctrl+Shift+C | Terminal | Copy terminal selection |
+| Cmd+V on macOS, Ctrl+V on Linux, Ctrl+Shift+V on both | Terminal | Paste |
+| Cmd+C on macOS, Ctrl+Shift+C on both | Terminal | Copy terminal selection |
 | Ctrl+Enter | Codex or OpenCode message box | Send |
 | Tab / Shift+Tab | Idle assistant message box | Next / previous Codex mode or OpenCode agent |
 

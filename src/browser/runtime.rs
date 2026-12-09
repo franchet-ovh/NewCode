@@ -153,6 +153,8 @@ impl Runtime {
                 || previous.title != frame.title
                 || previous.dirty != frame.dirty
                 || previous.dark_mode != frame.dark_mode
+                || previous.shortcut_keys != frame.shortcut_keys
+                || previous.terminal_focused != frame.terminal_focused
                 || previous.pixels_per_point != frame.pixels_per_point
                 || previous.output != frame.output
         }) || !frame.textures.is_empty()
@@ -331,6 +333,7 @@ mod tests {
         assert!(!runtime.connect("remote", true).owned);
         let input = |epoch, size| Input {
             epoch: Some(epoch),
+            is_mac: false,
             size,
             pixels_per_point: 1.0,
             focused: true,

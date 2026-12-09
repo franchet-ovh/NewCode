@@ -438,11 +438,18 @@ fn compact_more_menu_uses_submenu_rows_and_preserves_edit_actions_in_both_themes
             None
         })
     };
-    for appearance in [
-        crate::ui_theme::Appearance::Light,
-        crate::ui_theme::Appearance::Dark,
+    for (appearance, os) in [
+        (
+            crate::ui_theme::Appearance::Light,
+            egui::os::OperatingSystem::Nix,
+        ),
+        (
+            crate::ui_theme::Appearance::Dark,
+            egui::os::OperatingSystem::Mac,
+        ),
     ] {
         let ctx = egui::Context::default();
+        ctx.set_os(os);
         crate::ui_theme::apply(&ctx, appearance);
         let mut app = test_app();
         let original = app.buffer.clone();
@@ -458,16 +465,14 @@ fn compact_more_menu_uses_submenu_rows_and_preserves_edit_actions_in_both_themes
         frame(&mut app, &ctx, size, vec![]);
         let output = frame(&mut app, &ctx, size, vec![]);
         let find = position(&output, "Find in File").expect("Edit submenu should offer Find");
-        for label in [
-            "Copy",
-            "Paste",
-            "Select All",
-            "Ctrl+C",
-            "Ctrl+V",
-            "Ctrl+A",
-            "Ctrl+F",
-        ] {
+        for label in ["Save", "Copy", "Paste", "Select All"] {
             assert!(position(&output, label).is_some(), "missing {label}");
+        }
+        for key in ["S", "C", "V", "A", "F"] {
+            let ctrl = position(&output, &format!("Ctrl+{key}")).is_some();
+            let command = position(&output, &format!("Cmd+{key}")).is_some()
+                || position(&output, &format!("⌘{key}")).is_some();
+            assert_eq!((ctrl, command), (!os.is_mac(), os.is_mac()), "key {key}");
         }
         assert!(ctx.globally_used_rect().right() <= size.x + 1.0);
         assert!(ctx.globally_used_rect().bottom() <= size.y + 1.0);
