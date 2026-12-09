@@ -293,6 +293,7 @@ impl App {
         }
         self.automation_checked = Some(Instant::now());
         let jobs = self.tracked_jobs(host)?;
+        let mut publication_finished = false;
         for record in jobs.iter().filter(|r| {
             r.owner == "github" && matches!(r.status.as_str(), "completed" | "publishing")
         }) {
@@ -331,8 +332,17 @@ impl App {
                 );
                 self.agent_update(host, record, "blocked", &format!("Publication stopped: {error}. Retry explicitly after checking the remote state."), record.pr_url.clone())?;
             }
+            publication_finished = true;
         }
-        let busy = jobs.iter().any(|r| {
+        let enabled = self.automation_enabled();
+        // Publication can free the slot and make a plan eligible during this poll.
+        let updated_jobs = if publication_finished && enabled {
+            Some(self.tracked_jobs(host)?)
+        } else {
+            None
+        };
+        let queue_jobs = updated_jobs.as_deref().unwrap_or(&jobs);
+        let busy = queue_jobs.iter().any(|r| {
             matches!(
                 r.status.as_str(),
                 "preparing" | "running" | "completed" | "publishing"
@@ -343,7 +353,7 @@ impl App {
                 && matches!(r.status.as_str(), "published" | "merging")
                 && r.request.metadata["phase"] == "implementation"
         }) {
-            match self.monitor_agent(host, record, !busy && self.automation_enabled()) {
+            match self.monitor_agent(host, record, !busy && enabled) {
                 Ok(true) => return Ok(()),
                 Ok(false) => (),
                 Err(error) => self.agent_update(
@@ -355,7 +365,7 @@ impl App {
                 )?,
             }
         }
-        if !self.automation_enabled() {
+        if !enabled {
             return Ok(());
         }
         if busy {
@@ -396,14 +406,14 @@ impl App {
                     }
                     let number = issue["number"].as_u64().ok_or("Invalid queued issue")?;
                     let key = format!("{}#{number}", repo.slug());
-                    if jobs
+                    if queue_jobs
                         .iter()
                         .any(|r| r.owner == "github" && r.request.key == key)
                     {
                         continue;
                     }
                     let plan_key = format!("{key}:plan");
-                    let plan = jobs
+                    let plan = queue_jobs
                         .iter()
                         .find(|r| r.owner == "github" && r.request.key == plan_key);
                     if label == "ai:ready" && plan.is_some() {
