@@ -10,8 +10,11 @@ To install only the editor and server from the latest stable GitHub release on
 Linux amd64 or arm64, run:
 
 ```sh
-bash scripts/install-release.sh
+bash scripts/install.sh --prebuilt
 ```
+
+The `--prebuilt` flag skips compilation and runs `scripts/install-release.sh`.
+Running `bash scripts/install.sh` builds from source.
 
 The installer requires `curl`, `jq`, `tar`, and `sha256sum`. It verifies the release
 checksum and installs `focus-editor` and `focus-editor-server` into

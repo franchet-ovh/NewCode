@@ -2,7 +2,16 @@
 
 set -euo pipefail
 
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+script_dir="$(dirname -- "${BASH_SOURCE[0]}")"
+if [[ $# -eq 1 && $1 == --prebuilt ]]; then
+    exec bash "$script_dir/install-release.sh"
+fi
+if [[ $# -ne 0 ]]; then
+    printf 'Usage: %s [--prebuilt]\n' "${0##*/}" >&2
+    exit 1
+fi
+
+cd -- "$script_dir/.."
 
 export FOCUS_LOCAL_BUILD_TIMESTAMP
 FOCUS_LOCAL_BUILD_TIMESTAMP="$(python3 -c 'from datetime import datetime, timezone; print(datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"))')"
