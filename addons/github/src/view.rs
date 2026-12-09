@@ -1,5 +1,27 @@
 use crate::{App, Detail, api::string};
-use focus_addon_sdk::{ButtonRole as B, RowLayout as L, TextRole, View, Widget as W};
+use focus_addon_sdk::{
+    Badge, ButtonRole as B, ButtonStyle, RowLayout as L, TextRole, View, Widget as W,
+};
+use serde_json::Value;
+
+fn issue_badges(issue: &Value) -> Vec<Badge> {
+    issue["labels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|label| {
+            let text = label["name"].as_str()?.to_owned();
+            let color = label["color"].as_str().and_then(|hex| {
+                if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return None;
+                }
+                let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+                Some([r, g, b])
+            });
+            Some(Badge { text, color })
+        })
+        .collect()
+}
 
 impl App {
     pub(crate) fn form_key(&self) -> String {
@@ -72,14 +94,24 @@ impl App {
                 let number = item["number"].as_u64().unwrap_or_default();
                 let selected = matches!(&self.detail, Detail::Item { value, pull } if *pull == self.pulls && value["number"].as_u64() == Some(number));
                 let current = self.pulls && item["head"]["ref"].as_str() == Some(&self.branch);
-                sidebar.push(
-                    W::button(format!("item:{number}"), string(item, "title"))
-                        .selected(selected)
-                        .description(format!(
+                sidebar.push(W::Button {
+                    id: format!("item:{number}"),
+                    label: string(item, "title"),
+                    enabled: true,
+                    style: ButtonStyle {
+                        selected,
+                        description: format!(
                             "#{number}{}",
                             if current { " · current branch" } else { "" }
-                        )),
-                );
+                        ),
+                        badges: if self.pulls {
+                            Vec::new()
+                        } else {
+                            issue_badges(item)
+                        },
+                        ..Default::default()
+                    },
+                });
             }
             if self.more {
                 sidebar.push(W::button("more", "Load more"));

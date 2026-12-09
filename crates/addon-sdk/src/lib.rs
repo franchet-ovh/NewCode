@@ -296,6 +296,16 @@ pub struct ButtonStyle {
     pub role: ButtonRole,
     pub selected: bool,
     pub description: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub badges: Vec<Badge>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Badge {
+    pub text: String,
+    /// External label color in sRGB. The host chooses readable text and a themed fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
