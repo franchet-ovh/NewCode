@@ -326,12 +326,11 @@ impl Panel for App {
         } else {
             format!("IA Harness: {selected}")
         });
-        if ui.button("Configure harness…").clicked() {
+        if ui.button("Configure Agents…").clicked() {
             if let Some(host) = &self.host {
                 host.request(Service::ManageAddons);
             }
         }
-        ui.label("Host worktree agents · one at a time");
         ui.checkbox(&mut self.show_finished, "Show finished jobs");
         let mut cancel = None;
         let mut retry = None;

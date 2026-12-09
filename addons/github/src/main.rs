@@ -122,7 +122,8 @@ struct App {
     stored: Stored,
     refreshed: Option<Instant>,
     automation_checked: Option<Instant>,
-    automation_worker_active: bool,
+    automation_workers: usize,
+    max_parallel_tasks: std::num::NonZeroUsize,
     issue_label_checks: issue_workflow::LabelChecks,
     reply_checks: BTreeMap<(String, u64), Instant>,
     finished_issues: BTreeSet<issue_workflow::IssueKey>,
@@ -149,7 +150,8 @@ impl Default for App {
             stored: Stored::default(),
             refreshed: None,
             automation_checked: None,
-            automation_worker_active: false,
+            automation_workers: 0,
+            max_parallel_tasks: std::num::NonZeroUsize::MIN,
             issue_label_checks: BTreeMap::new(),
             reply_checks: BTreeMap::new(),
             finished_issues: BTreeSet::new(),
@@ -382,7 +384,9 @@ impl App {
             "new_pr" => self.prepare_pr(host)?,
             "create_pr" => self.create_pr(host, &action)?,
             "branch" => self.issue_branch(host, &action)?,
-            "issue_assistant" => self.issue_assistant(host, &action)?,
+            "issue_assistant" => {
+                self.issue_assistant(host, &action)?;
+            }
             "assistant_options" => self.assistant_options(&action),
             "automation_toggle" => self.toggle_automation()?,
             "assistant_refresh" => self.load_assistants(host),
@@ -476,7 +480,21 @@ fn run() -> Result<(), String> {
                 let result = app.perform(&mut connection, action);
                 app.report(result);
             }
-            Some("tick") => {
+            Some("tick" | "agents.parallelism") => {
+                if message.method.as_deref() == Some("agents.parallelism") {
+                    let params = message.params.as_ref().unwrap_or(&Value::Null);
+                    if params["generation"].as_u64() != Some(app.context.generation) {
+                        continue;
+                    }
+                    let Ok(limit) = serde_json::from_value(params["limit"].clone()) else {
+                        continue;
+                    };
+                    if app.max_parallel_tasks == limit {
+                        continue;
+                    }
+                    app.max_parallel_tasks = limit;
+                    app.automation_checked = None;
+                }
                 let visible = message
                     .params
                     .as_ref()

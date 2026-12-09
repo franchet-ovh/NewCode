@@ -430,8 +430,8 @@ impl App {
                 "Starting merge/check repair",
                 record.pr_url.clone(),
             )?;
-            self.start_issue_job(host, request)?;
-            return Ok(true);
+            let job = self.start_issue_job(host, request)?;
+            return Ok(matches!(job.status.as_str(), "preparing" | "running"));
         }
         if state["node"]["mergeable"] != "MERGEABLE" {
             self.agent_update(

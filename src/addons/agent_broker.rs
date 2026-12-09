@@ -9,8 +9,13 @@ pub(super) struct Broker {
     next: u64,
     pending: BTreeMap<u64, Pending>,
     pub(super) published: String,
+    github_parallelism: Option<(u64, u64, usize)>,
     pub open: Option<PathBuf>,
-    pub fetch: Option<(u64, u64, Arc<std::sync::atomic::AtomicBool>)>,
+    pub(super) fetches: BTreeMap<(u64, u64), AgentFetch>,
+}
+pub(super) struct AgentFetch {
+    pub job_id: Option<String>,
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 struct Pending {
     task: Task,
@@ -18,12 +23,21 @@ struct Pending {
     started: Instant,
 }
 impl Addons {
+    pub(super) fn max_parallel_agent_tasks(&self) -> Option<std::num::NonZeroUsize> {
+        self.entries
+            .iter()
+            .find(|a| a.manifest.id == "agents")
+            .and_then(|a| a.seed["max_parallel_tasks"].as_str())
+            .and_then(|value| value.parse().ok())
+    }
+
     pub fn take_open_workspace(&mut self) -> Option<PathBuf> {
         self.agent_broker.open.take()
     }
     fn agent_environment(&self) -> Result<AgentEnvironment, String> {
         Ok(AgentEnvironment {
             root: crate::app_paths::agents().map_err(|e| e.to_string())?,
+            max_parallel_tasks: self.max_parallel_agent_tasks(),
             selected: self
                 .entries
                 .iter()
@@ -221,11 +235,28 @@ impl Addons {
         true
     }
     pub(super) fn poll_agents(&mut self) {
-        if let Some((incarnation, _, cancel)) = &self.agent_broker.fetch {
+        let limit = self.max_parallel_agent_tasks().map_or(1, |n| n.get());
+        if let Some(addon) = self.entries.iter().find(|a| a.manifest.id == "github")
+            && let Some(process) = &addon.process
+            && process.ready
+        {
+            let configuration = (addon.incarnation, self.context.generation, limit);
+            if self.agent_broker.github_parallelism != Some(configuration)
+                && process
+                    .send(Message::notification(
+                        "agents.parallelism",
+                        serde_json::json!({"generation": self.context.generation, "limit": limit}),
+                    ))
+                    .is_ok()
+            {
+                self.agent_broker.github_parallelism = Some(configuration);
+            }
+        }
+        for ((incarnation, _), fetch) in &self.agent_broker.fetches {
             if !self.entries.iter().any(|a| {
                 a.manifest.id == "agents" && a.incarnation == *incarnation && a.process.is_some()
             }) {
-                cancel.store(true, Ordering::SeqCst);
+                fetch.cancel.store(true, Ordering::SeqCst);
             }
         }
         let failed: Vec<_> = self
@@ -316,6 +347,7 @@ mod tests {
                     workspace: "/original/workspace".into(),
                     remote: "origin".into(),
                     branch: "job".into(),
+                    job_id: None,
                 },
             },
         };

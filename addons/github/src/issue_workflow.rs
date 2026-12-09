@@ -47,6 +47,12 @@ fn waiting(record: &AgentRecord) -> bool {
                 && record.message.starts_with("Clarification posted")))
 }
 
+pub(crate) fn worker_count(jobs: &[AgentRecord]) -> usize {
+    jobs.iter()
+        .filter(|job| matches!(job.status.as_str(), "preparing" | "running"))
+        .count()
+}
+
 impl App {
     pub(crate) fn tracked_jobs(&self, host: &mut impl Host) -> Result<Vec<AgentRecord>, String> {
         serde_json::from_str(
@@ -71,7 +77,7 @@ impl App {
         if matches!(job.status.as_str(), "preparing" | "running")
             && let Some((repo, number)) = target(&job)
         {
-            self.automation_worker_active = true;
+            self.automation_workers += 1;
             // Dispatch already succeeded. Leave the issue dirty so the next tick retries any
             // failed label update and reconciles the job's latest state.
             self.issue_label_checks.insert(
@@ -117,13 +123,11 @@ impl App {
 
     pub(crate) fn issue_workflow_tick(&mut self, host: &mut impl Host) -> Result<(), String> {
         let mut jobs = self.tracked_jobs(host)?;
-        let worker_active = jobs
-            .iter()
-            .any(|job| matches!(job.status.as_str(), "preparing" | "running"));
-        if self.automation_worker_active && !worker_active {
+        let workers = worker_count(&jobs);
+        if workers < self.automation_workers {
             self.automation_checked = None;
         }
-        self.automation_worker_active = worker_active;
+        self.automation_workers = workers;
         self.update_finished_issues(&jobs);
         let mut error = None;
         let mut desired: BTreeMap<IssueKey, (Repo, WorkflowLabels)> = BTreeMap::new();
@@ -170,12 +174,15 @@ impl App {
             }
         }
 
-        let busy = jobs.iter().any(|job| {
-            matches!(job.status.as_str(), "preparing" | "running" | "completed")
-                || (job.status == "publishing" && !waiting(job))
-        });
+        let busy = jobs
+            .iter()
+            .any(|job| job.status == "completed" || (job.status == "publishing" && !waiting(job)));
         if !busy {
+            let mut slots = self.max_parallel_tasks.get().saturating_sub(workers);
             for job in jobs.iter().filter(|job| waiting(job)) {
+                if slots == 0 {
+                    break;
+                }
                 let Some(reply_id) = job.request.metadata["workflow_reply"]["id"].as_u64() else {
                     continue;
                 };
@@ -189,10 +196,16 @@ impl App {
                 let mut request = job.request.clone();
                 request.retry = true;
                 request.metadata["resume_reply_id"] = json!(reply_id);
-                if let Err(failure) = self.start_issue_job(host, request) {
-                    error.get_or_insert(failure);
+                match self.start_issue_job(host, request) {
+                    Ok(job) if matches!(job.status.as_str(), "preparing" | "running") => {
+                        slots -= 1;
+                    }
+                    Ok(_) => {}
+                    Err(failure) => {
+                        error.get_or_insert(failure);
+                        break;
+                    }
                 }
-                break;
             }
         }
         error.map_or(Ok(()), Err)

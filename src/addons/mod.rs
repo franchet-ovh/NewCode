@@ -75,7 +75,7 @@ impl Task {
             && matches!(
                 self.call.service,
                 Service::AgentFetch { .. }
-                    | Service::CancelAgentFetch
+                    | Service::CancelAgentFetch { .. }
                     | Service::DeleteAgentIssue { .. }
                     | Service::PruneClosedAgentIssue { .. }
             )
@@ -162,8 +162,8 @@ impl Default for Addons {
 }
 impl Drop for Addons {
     fn drop(&mut self) {
-        if let Some((_, _, cancel)) = &self.agent_broker.fetch {
-            cancel.store(true, Ordering::SeqCst);
+        for fetch in self.agent_broker.fetches.values() {
+            fetch.cancel.store(true, Ordering::SeqCst);
         }
         for addon in &mut self.entries {
             if let Some(process) = addon.process.take() {
@@ -340,7 +340,9 @@ impl Addons {
         }
         if matches!(
             &task.call.service,
-            Service::CancelAgentFetch | Service::ManageAddons | Service::OpenWorkspace { .. }
+            Service::CancelAgentFetch { .. }
+                | Service::ManageAddons
+                | Service::OpenWorkspace { .. }
         ) {
             if task.addon != "agents"
                 || !self.entries.iter().any(|a| {
@@ -356,9 +358,11 @@ impl Addons {
                 return;
             }
             match &task.call.service {
-                Service::CancelAgentFetch => {
-                    if let Some((_, _, cancel)) = &self.agent_broker.fetch {
-                        cancel.store(true, Ordering::SeqCst);
+                Service::CancelAgentFetch { job_id } => {
+                    for ((incarnation, _), fetch) in &self.agent_broker.fetches {
+                        if *incarnation == task.process_generation && &fetch.job_id == job_id {
+                            fetch.cancel.store(true, Ordering::SeqCst);
+                        }
                     }
                 }
                 Service::ManageAddons => {
@@ -478,9 +482,15 @@ impl Addons {
             addon.working = true;
         }
         *self.host_tasks.entry(task.addon.clone()).or_default() += 1;
-        let fetch_cancel = if matches!(task.call.service, Service::AgentFetch { .. }) {
+        let fetch_cancel = if let Service::AgentFetch { job_id, .. } = &task.call.service {
             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            self.agent_broker.fetch = Some((task.process_generation, task.request, cancel.clone()));
+            self.agent_broker.fetches.insert(
+                (task.process_generation, task.request),
+                agent_broker::AgentFetch {
+                    job_id: job_id.clone(),
+                    cancel: cancel.clone(),
+                },
+            );
             Some(cancel)
         } else {
             None
@@ -588,17 +598,10 @@ impl Addons {
         }
         let mut changed = false;
         while let Ok(completion) = self.rx.try_recv() {
-            if self
-                .agent_broker
-                .fetch
-                .as_ref()
-                .is_some_and(|(incarnation, request, _)| {
-                    completion.task.addon == "agents"
-                        && completion.task.process_generation == *incarnation
-                        && completion.task.request == *request
-                })
-            {
-                self.agent_broker.fetch = None;
+            if matches!(completion.task.call.service, Service::AgentFetch { .. }) {
+                self.agent_broker
+                    .fetches
+                    .remove(&(completion.task.process_generation, completion.task.request));
             }
             if matches!(completion.task.call.service, Service::AgentGit { .. }) {
                 if let Some(count) = self.host_tasks.get_mut("agents") {

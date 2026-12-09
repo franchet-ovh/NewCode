@@ -25,6 +25,44 @@ fn active(status: &str) -> bool {
     matches!(status, "preparing" | "running")
 }
 
+fn reserve_worker(root: &Path, limit: usize) -> Result<(Lease, Lease), String> {
+    let _admission = Lease::acquire(root, "issue-admission", false)?;
+    // Older Agents instances hold this lease exclusively.
+    let queue = Lease::acquire(root, "issue-queue", true)?;
+    let mut available = None;
+    let mut occupied = 0;
+    let mut index = 0;
+    loop {
+        let slot = format!("issue-worker-{index}");
+        let exists = root
+            .join(".locks")
+            .join(format!("{slot}.lock"))
+            .try_exists()
+            .map_err(|error| error.to_string())?;
+        if !exists {
+            return Ok((
+                queue,
+                match available {
+                    Some(lease) => lease,
+                    None => Lease::acquire(root, &slot, false)?,
+                },
+            ));
+        }
+        match Lease::try_acquire(root, &slot, false)? {
+            Some(lease) => {
+                available.get_or_insert(lease);
+            }
+            None => {
+                occupied += 1;
+                if occupied >= limit {
+                    return Err("Maximum parallel tasks reached; waiting for a worker slot".into());
+                }
+            }
+        }
+        index += 1;
+    }
+}
+
 pub(crate) fn issue_group(record: &AgentRecord) -> String {
     services::job_id(
         &record.owner,
@@ -336,13 +374,6 @@ impl Manager {
                 return Ok(record.clone());
             }
         }
-        if self.records.values().any(|r| active(&r.status)) {
-            return Err(
-                "Another background issue agent is running; waiting for its completion".into(),
-            );
-        }
-        // Serialize planning and implementation across editor instances, not just per issue.
-        let queue_lease = Lease::acquire(&root, "issue-queue", false)?;
         let lease = Lease::acquire(&root, &id, false)?;
         ensure_issue_available(&root, &owner, &request.key)?;
         match fs::read(&job_file) {
@@ -392,6 +423,8 @@ impl Manager {
             }
             Err(error) => return Err(error.to_string()),
         }
+        let limit = self.environment.max_parallel_tasks.map_or(1, |n| n.get());
+        let worker_slot = reserve_worker(&root, limit)?;
         let workspace = workspace.canonicalize().map_err(|e| e.to_string())?;
         let previous_session = self.records.get(&id).and_then(|r| r.session_id.clone());
         let session_history = self
@@ -472,9 +505,9 @@ impl Manager {
             .find(|h| h.manifest.id == job.request.assistant)
             .map(|h| h.state.clone())
             .unwrap_or_default();
-        let thread = thread::spawn(move || {
-            let _lease = lease;
-            let _queue_lease = queue_lease;
+        let job_root = root.clone();
+        let thread = thread::Builder::new().spawn(move || {
+            let root = job_root;
             let update = |record: &AgentRecord| {
                 let _ = save(&root, record);
                 let _ = sender.send(record.clone());
@@ -523,8 +556,23 @@ impl Manager {
                     job.request.key, job.status
                 ),
             }
-            update(&job);
+            let _ = save(&root, &job);
+            drop(lease);
+            drop(worker_slot);
+            let _ = sender.send(job);
+            ctx.request_repaint();
         });
+        let thread = match thread {
+            Ok(thread) => thread,
+            Err(error) => {
+                let mut record = record;
+                record.status = "blocked".into();
+                record.message = format!("Cannot start worker thread: {error}");
+                save(&root, &record)?;
+                self.records.insert(id, record.clone());
+                return Ok(record);
+            }
+        };
         self.running.insert(
             id,
             Running {
@@ -761,28 +809,23 @@ fn run(
     let planning = record.request.session.selection.mode == "plan";
     let branch = &record.request.branch;
     if !planning {
+        // Fetches and worktree setup can update shared Git refs.
+        let _repository = loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("Cancelled".into());
+            }
+            if let Some(lease) = Lease::try_acquire(root, "repository", false)? {
+                break lease;
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
         git(&record.workspace, &["check-ref-format", "--branch", branch])?;
         if let Some(base) = record.request.metadata["base"].as_str() {
-            fetch(
-                host,
-                manifest,
-                &record.workspace,
-                &record.request.remote,
-                base,
-                cancel,
-            )?;
+            fetch(host, manifest, record, base, cancel)?;
         }
-        fetch(
-            host,
-            manifest,
-            &record.workspace,
-            &record.request.remote,
-            branch,
-            cancel,
-        )?;
+        fetch(host, manifest, record, branch, cancel)?;
         if !record.worktree.exists() {
             fs::create_dir_all(record.worktree.parent().unwrap()).map_err(|e| e.to_string())?;
-            let _repository = Lease::acquire(root, "repository", false)?;
             let reference = format!("{}/{}", record.request.remote, branch);
             let path = record
                 .worktree
@@ -807,7 +850,6 @@ fn run(
         if record.request.metadata["repair"].as_bool() == Some(true)
             && record.request.metadata["repair_prepared"].as_bool() != Some(true)
         {
-            let _repository = Lease::acquire(root, "repository", false)?;
             let expected = record.request.metadata["expected_head"]
                 .as_str()
                 .ok_or("Missing repair head")?;
@@ -1620,6 +1662,82 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
         assert_eq!(wait(&mut manager, &running.id).status, "cancelled");
     }
     #[test]
+    fn live_limit_changes_preserve_active_jobs_and_release_their_own_slots() {
+        let (_temp, repo, worker, mut manager, manifest, mut request) = fixture();
+        request.session.selection.mode = "plan".into();
+        fs::write(&worker, "#!/bin/sh\ncat >/dev/null\nsleep 60\n").unwrap();
+        let mut start = |manager: &mut Manager, key: &str| {
+            request.key = key.into();
+            manager.start(
+                "github".into(),
+                repo.clone(),
+                manifest.clone(),
+                worker.clone(),
+                request.clone(),
+                egui::Context::default(),
+            )
+        };
+        let first = start(&mut manager, "first").unwrap();
+        assert!(start(&mut manager, "second").is_err());
+        manager.environment.max_parallel_tasks = std::num::NonZeroUsize::new(2);
+        let second = start(&mut manager, "second").unwrap();
+        assert!(start(&mut manager, "third").is_err());
+
+        manager.environment.max_parallel_tasks = std::num::NonZeroUsize::new(1);
+        assert!(start(&mut manager, "third").is_err());
+        manager.cancel(&second.id);
+        assert_eq!(wait(&mut manager, &second.id).status, "cancelled");
+        assert!(active(&manager.records[&first.id].status));
+        assert!(start(&mut manager, "third").is_err());
+
+        manager.cancel(&first.id);
+        assert_eq!(wait(&mut manager, &first.id).status, "cancelled");
+        let third = start(&mut manager, "third").unwrap();
+        manager.cancel(&third.id);
+        assert_eq!(wait(&mut manager, &third.id).status, "cancelled");
+    }
+
+    #[test]
+    fn worker_slots_are_shared_across_editors_after_decreasing_the_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let first = reserve_worker(root.path(), 2).unwrap();
+        let second = reserve_worker(root.path(), 2).unwrap();
+        drop(first);
+        assert!(reserve_worker(root.path(), 1).is_err());
+        drop(second);
+        assert!(reserve_worker(root.path(), 1).is_ok());
+    }
+
+    #[test]
+    fn failed_worker_launch_returns_its_slot() {
+        let (_temp, repo, worker, mut manager, manifest, mut request) = fixture();
+        request.session.selection.mode = "plan".into();
+        let failed = manager
+            .start(
+                "github".into(),
+                repo.clone(),
+                manifest.clone(),
+                worker.with_extension("missing"),
+                request.clone(),
+                egui::Context::default(),
+            )
+            .unwrap();
+        assert_eq!(wait(&mut manager, &failed.id).status, "blocked");
+        request.key.push_str("-next");
+        let next = manager
+            .start(
+                "github".into(),
+                repo,
+                manifest,
+                worker,
+                request,
+                egui::Context::default(),
+            )
+            .unwrap();
+        assert_eq!(wait(&mut manager, &next.id).status, "completed");
+    }
+
+    #[test]
     fn cleanup_requires_the_publication_claim() {
         let (_temp, repo, worker, mut manager, manifest, request) = fixture();
         let record = manager
@@ -1791,8 +1909,7 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
 fn fetch(
     host: Option<&Host>,
     manifest: &Manifest,
-    workspace: &Path,
-    remote: &str,
+    job: &AgentRecord,
     branch: &str,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
@@ -1802,16 +1919,21 @@ fn fetch(
     if let Some(host) = host {
         let reply = host.request(Service::AgentFetch {
             owner: manifest.id.clone(),
-            workspace: workspace.into(),
-            remote: remote.into(),
+            workspace: job.workspace.clone(),
+            remote: job.request.remote.clone(),
             branch: branch.into(),
+            job_id: Some(job.id.clone()),
         });
+        let mut cancelling = false;
         loop {
-            if cancel.load(Ordering::SeqCst) {
-                host.request(Service::CancelAgentFetch);
-                return Err("Cancelled".into());
+            if !cancelling && cancel.load(Ordering::SeqCst) {
+                host.request(Service::CancelAgentFetch {
+                    job_id: Some(job.id.clone()),
+                });
+                cancelling = true;
             }
             match reply.recv_timeout(Duration::from_millis(25)) {
+                Ok(_) if cancelling => return Err("Cancelled".into()),
                 Ok(reply) => return reply.result().map(|_| ()),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err("Host service closed".into());
@@ -1824,8 +1946,9 @@ fn fetch(
         return Err("Host service unavailable".into());
         #[cfg(test)]
         {
+            let remote = &job.request.remote;
             let mut command = Command::new("git");
-            command.current_dir(workspace).args([
+            command.current_dir(&job.workspace).args([
                 "fetch",
                 "--",
                 remote,

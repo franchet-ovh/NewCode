@@ -509,7 +509,10 @@ pub enum Service {
         group: String,
     },
     /// Cancel the Agents addon’s outstanding preparation fetch.
-    CancelAgentFetch,
+    CancelAgentFetch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job_id: Option<String>,
+    },
     /// Configured background harness; separate from foreground assistant selection.
     AgentHarness,
     /// Restricted to the Agents addon; tokens never leave the host.
@@ -518,6 +521,8 @@ pub enum Service {
         workspace: PathBuf,
         remote: String,
         branch: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job_id: Option<String>,
     },
     OpenWorkspace {
         path: PathBuf,

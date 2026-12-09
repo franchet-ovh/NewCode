@@ -48,6 +48,12 @@ pub fn session_deletion_entrypoint(
 pub struct Lease(File);
 impl Lease {
     pub fn acquire(addons: &Path, id: &str, shared: bool) -> Result<Self, String> {
+        Self::try_acquire(addons, id, shared)?.ok_or_else(|| {
+            "This addon is in use by another operation or editor. Stop it there and retry.".into()
+        })
+    }
+
+    pub fn try_acquire(addons: &Path, id: &str, shared: bool) -> Result<Option<Self>, String> {
         if !focus_addon_sdk::valid_id(id) {
             return Err("Invalid addon ID".into());
         }
@@ -83,12 +89,14 @@ impl Lease {
             )
         } != 0
         {
-            return Err(
-                "This addon is in use by another operation or editor. Stop it there and retry."
-                    .into(),
-            );
+            let error = std::io::Error::last_os_error();
+            return if error.kind() == std::io::ErrorKind::WouldBlock {
+                Ok(None)
+            } else {
+                Err(error.to_string())
+            };
         }
-        Ok(Self(file))
+        Ok(Some(Self(file)))
     }
 }
 impl Drop for Lease {

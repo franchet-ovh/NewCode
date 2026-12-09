@@ -34,6 +34,7 @@ pub(super) struct Manager {
     changing: Option<String>,
     settings: Option<settings::Draft>,
     settings_update: Option<settings::SettingsUpdate>,
+    agent_parallelism: Option<(u64, String)>,
     update_checks: bool,
     update_checked: Option<std::time::Instant>,
     update_pending: Option<mpsc::Receiver<Result<Catalog, String>>>,
@@ -60,6 +61,7 @@ impl Default for Manager {
             changing: None,
             settings: None,
             settings_update: None,
+            agent_parallelism: None,
             update_checks: false,
             update_checked: None,
             update_pending: None,
@@ -1364,12 +1366,40 @@ impl Addons {
             .unwrap_or_default()
             .to_owned();
         let mut selected = current.clone();
+        let saved_limit = self.max_parallel_agent_tasks().map_or(1, |n| n.get());
+        let (generation, task_limit) = self
+            .manager
+            .agent_parallelism
+            .get_or_insert_with(|| (self.context.generation, saved_limit.to_string()));
+        if *generation != self.context.generation {
+            *generation = self.context.generation;
+            *task_limit = saved_limit.to_string();
+        }
+        let mut task_limit = task_limit.clone();
         theme::card(ui, |ui| {
-            ui.strong("Agents · IA Harness");
+            ui.strong("Agents settings");
             if self.context.workspace.is_none() {
-                ui.label("Open a workspace to select its harness. Installation is shared across workspaces.");
+                ui.label("Open a workspace to configure Agents.");
                 return;
             }
+            ui.add_enabled_ui(!self.manager_busy(), |ui| {
+                theme::text_field(
+                    ui,
+                    "agents_max_parallel_tasks",
+                    "Maximum parallel tasks",
+                    &mut task_limit,
+                    false,
+                    "1",
+                    "Applies immediately. Running tasks finish normally when the limit is lowered.",
+                );
+                if ui.button("Save task limit").clicked() {
+                    self.manager.settings_update = Some(settings::SettingsUpdate {
+                        addon: "agents".into(),
+                        values: BTreeMap::from([("max_parallel_tasks".into(), task_limit.clone())]),
+                    });
+                }
+            });
+            ui.strong("IA Harness");
             ui.label("Choose the harness for new background jobs in this workspace. Existing jobs keep their harness when retried.");
             ui.add_enabled_ui(!self.manager_busy(), |ui| {
                 egui::ComboBox::from_id_salt("agents_harness")
@@ -1404,6 +1434,7 @@ impl Addons {
                 }
             });
         });
+        self.manager.agent_parallelism = Some((self.context.generation, task_limit));
         action
     }
 }
