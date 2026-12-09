@@ -123,6 +123,21 @@ class IndexTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 registry.validate_transition(before, after)
 
+    def test_main_can_remove_versions_while_retaining_other_history_checks(self):
+        before = registry.register(fixture(), 'fixture', 'addon_fixture_1.0.0', catalog())
+        before['addons'][0]['versions'].append(dict(
+            fixture()['addons'][0]['versions'][0], version='1.0.1', release='addon_fixture_1.0.1'))
+        after = copy.deepcopy(before)
+        after['addons'][0]['versions'].pop()
+        registry.validate_transition(before, after, allow_removals=True)
+
+        after['addons'][0]['versions'][0]['packages'][0]['sha256'] = 'b' * 64
+        with self.assertRaises(ValueError):
+            registry.validate_transition(before, after, allow_removals=True)
+        after['addons'].clear()
+        with self.assertRaises(ValueError):
+            registry.validate_transition(before, after, allow_removals=True)
+
     def test_concurrent_publication_rereads_and_merges_latest_index(self):
         index = fixture()
         latest = copy.deepcopy(index)
@@ -189,7 +204,8 @@ class IndexTests(unittest.TestCase):
         with patch.object(registry, 'api', return_value={'encoding': 'none', 'sha': 'file-revision'}), patch.object(registry, 'gh', return_value=json.dumps(fixture())) as query:
             index, sha = registry.remote('owner/repo', 'commit')
         self.assertEqual((index, sha), (fixture(), 'file-revision'))
-        self.assertIn('Accept: application/vnd.github.raw+json', query.call_args.args)
+        query.assert_called_once_with('api', 'repos/owner/repo/git/blobs/file-revision',
+                                      '-H', 'Accept: application/vnd.github.raw+json')
 
     def test_superseded_plans_remain_reserved_and_cannot_be_reused(self):
         before = fixture()

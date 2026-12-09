@@ -140,7 +140,22 @@ The included index imports historical published catalogs and reserves draft or i
 python3 scripts/release/import_addon_index.py --repo owner/repo --output imported-addons.json
 ```
 
-The importer is the only addon tool that scans release history. Routine preparation reads the committed index; publishing uses only exact-tag lookups for retry/conflict checks. Existing editor release version discovery remains separate.
+The importer scans release history for migration. Routine addon preparation reads the committed index, and publishing uses exact-tag lookups.
+
+### Remove releases
+
+Use Python 3.11+ and an authenticated GitHub CLI with repository push access so draft releases are visible. `--apply` requires Contents write access, and removing indexed addon versions requires permission to update `addons.json` directly on `main`. On NewCode, use an authorized release App installation token via `GH_TOKEN` for that catalog update. See [release permissions](.github/RELEASE_PERMISSIONS.md).
+
+Pass one or more versions. Each version applies to every selected target. Use `--editor` for `v<version>` tags, repeat `--addon NAME` for exact addon IDs, or use `--all-addons` to include source, catalog, and historical addons with releases or tags. Addons require stable `x.y.z` versions. `--repo owner/repo` selects another repository.
+
+```sh
+python3 scripts/release/remove_release.py 0.8.2 --editor
+python3 scripts/release/remove_release.py 0.6.1 0.6.2 --addon github --addon codex
+python3 scripts/release/remove_release.py 0.6.2 --editor --all-addons
+python3 scripts/release/remove_release.py 0.6.2 --editor --all-addons --apply
+```
+
+The command previews by default. After checking the preview and letting publication jobs for the selected versions finish, rerun with `--apply`. The command removes the selected versions from the catalog on `main` first, then deletes each GitHub release followed by its tag. If the catalog update fails, release and tag deletion stops before it starts. Other failures are reported by tag and the command exits nonzero. After resolving the failure, rerun with `--apply`. If an explicitly selected retired addon was known only by a release or tag that has since been deleted, omit that addon from the retry.
 
 
 ## Build and run
