@@ -90,7 +90,7 @@ jobs:
           MAIN: ${{ needs.route.outputs.main }}
         run: |
           if [ "$MAIN" = true ]; then
-            python3 scripts/release/addon_index.py check --base "$BASE"
+            python3 scripts/release/addon_index.py check --base "$BASE" --allow-removals
           else
             python3 scripts/release/addon_index.py check --base "$BASE" --merge-base
           fi

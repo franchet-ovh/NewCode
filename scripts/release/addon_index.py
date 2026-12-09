@@ -111,8 +111,9 @@ def load(root=ROOT):
 def remote(repo, ref='main'):
     file = api(repo, f'contents/addons.json?ref={ref}')
     if file.get('encoding') == 'none':
-        # GitHub omits inline content for files larger than 1 MB.
-        text = gh('api', f'repos/{repo}/contents/addons.json?ref={ref}',
+        # GitHub omits inline content above 1 MB. Read the same blob even if
+        # the branch moves between these requests.
+        text = gh('api', f"repos/{repo}/git/blobs/{file['sha']}",
                   '-H', 'Accept: application/vnd.github.raw+json')
     else:
         text = base64.b64decode(file['content'])
@@ -202,8 +203,8 @@ def check_metadata(path, manifest):
         raise ValueError('Committed addon manifest, Cargo package, and lockfile versions differ')
 
 
-def validate_transition(before, after):
-    """PRs may append intent; automation may fill the corresponding published record."""
+def validate_transition(before, after, *, allow_removals=False):
+    """Validate release history and allow version removals on protected main pushes."""
     validate(before)
     validate(after)
     old_ids = {addon['id'] for addon in before['addons']}
@@ -215,7 +216,10 @@ def validate_transition(before, after):
             new_addon = entry(after, old_addon['id'])
         except ValueError as error:
             raise ValueError('Addon version history cannot be removed') from error
+        new_versions = {v['version'] for v in new_addon['versions']}
         for old in old_addon['versions']:
+            if allow_removals and old['version'] not in new_versions:
+                continue
             try:
                 new = record(after, old_addon['id'], old['version'])
             except ValueError as error:
@@ -243,7 +247,7 @@ def validate_transition(before, after):
                 raise ValueError('New addon releases must be planned above every indexed version')
 
 
-def validate_history(index, base, merge_base=False, root=ROOT):
+def validate_history(index, base, merge_base=False, root=ROOT, *, allow_removals=False):
     if merge_base:
         # A branch need not contain index registrations made on main since it
         # diverged. Validate its own changes, just like affected-project selection.
@@ -252,7 +256,7 @@ def validate_history(index, base, merge_base=False, root=ROOT):
     exists = subprocess.run(['git', 'cat-file', '-e', f'{base}:addons.json'], cwd=root, capture_output=True)
     if exists.returncode == 0:
         before = json.loads(subprocess.check_output(['git', 'show', f'{base}:addons.json'], cwd=root))
-        validate_transition(before, index)
+        validate_transition(before, index, allow_removals=allow_removals)
 
 
 def register(index, addon_id, tag, catalog):
@@ -330,11 +334,15 @@ def main():
     parser.add_argument('--base', help='Validate history against this Git revision')
     parser.add_argument('--merge-base', action='store_true',
                         help='Compare branch history with its common ancestor with --base')
+    parser.add_argument('--allow-removals', action='store_true',
+                        help='Allow version removals when validating a protected main push')
     parser.add_argument('--addon')
     parser.add_argument('--tag')
     args = parser.parse_args()
     if args.merge_base and not args.base:
         parser.error('--merge-base requires --base')
+    if args.allow_removals and (not args.base or args.merge_base or args.command == 'register'):
+        parser.error('--allow-removals requires a direct history check with --base')
     if args.command == 'register':
         if not args.addon or not args.tag:
             parser.error('register requires --addon and --tag')
@@ -343,7 +351,7 @@ def main():
     index = load()
     selected = validate_source(index=index)
     if args.base:
-        validate_history(index, args.base, args.merge_base)
+        validate_history(index, args.base, args.merge_base, allow_removals=args.allow_removals)
     if args.command == 'select':
         if os.environ.get('GITHUB_OUTPUT'):
             with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
