@@ -87,7 +87,7 @@ impl App {
         &mut self,
         host: &mut impl Host,
         action: &Action,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let chosen = action.text("assistant");
         if !chosen.is_empty() {
             self.assistant = chosen;
@@ -184,7 +184,7 @@ impl App {
                 record.status,
                 record.worktree.display()
             );
-            return Ok(());
+            return Ok(matches!(record.status.as_str(), "preparing" | "running"));
         }
         self.issue_branch(host, action)?;
         host.service(
@@ -199,7 +199,7 @@ impl App {
             format!("Issue branch checked out, but {name} could not start: {error}")
         })?;
         self.notice = format!("Issue branch checked out. A new session is starting in {name}.");
-        Ok(())
+        Ok(false)
     }
     pub(crate) fn issue_assistant_widgets(&self) -> Vec<W> {
         let mut widgets = vec![W::heading("Work with an assistant")];

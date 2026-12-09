@@ -37,7 +37,7 @@ pub(super) fn execute(
         | Service::DeleteAgentIssue { .. }
         | Service::PruneClosedAgentIssue { .. }
         | Service::AgentFetch { .. }
-        | Service::CancelAgentFetch
+        | Service::CancelAgentFetch { .. }
         | Service::ManageAddons
         | Service::OpenWorkspace { .. } => {
             ServiceReply::error("host", "Must be routed by the editor")

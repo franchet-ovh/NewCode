@@ -133,6 +133,8 @@ pub struct AgentEnvironment {
     pub harnesses: Vec<AgentHarness>,
     pub sources: Vec<crate::Manifest>,
     pub selected: String,
+    #[serde(default)]
+    pub max_parallel_tasks: Option<std::num::NonZeroUsize>,
 }
 /// Authenticated service envelope created only by the editor.
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -30,6 +30,12 @@ impl EditorApp {
             .unwrap_or_default();
         for (key, value) in values {
             let value = value.trim();
+            if id == "agents"
+                && key == "max_parallel_tasks"
+                && value.parse::<std::num::NonZeroUsize>().is_err()
+            {
+                return Err("Maximum parallel tasks must be a whole number of at least 1".into());
+            }
             if value.is_empty() {
                 state.remove(&key);
             } else {
@@ -218,6 +224,32 @@ mod tests {
             app.settings.addon_state["opencode"]
                 .get("binary_path")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn agent_addon_parallelism_requires_and_persists_a_positive_integer() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = test_app();
+        app.settings.workspace = Some(root.path().into());
+        app.settings_path = root.path().join("settings.toml");
+        app.settings
+            .addon_state
+            .insert("agents".into(), json!({"harness":"codex"}));
+        let values = |value: &str| [("max_parallel_tasks".into(), value.into())].into();
+        app.save_addon_settings("agents", values(" 3 ")).unwrap();
+        for invalid in ["", "0", "-1", "1.5"] {
+            assert!(app.save_addon_settings("agents", values(invalid)).is_err());
+        }
+        let saved: crate::settings::Settings =
+            toml::from_str(&std::fs::read_to_string(&app.settings_path).unwrap()).unwrap();
+        assert_eq!(
+            saved.addon_state["agents"],
+            json!({"harness":"codex","max_parallel_tasks":"3"})
+        );
+        assert_eq!(
+            app.settings.addon_state["agents"],
+            saved.addon_state["agents"]
         );
     }
 

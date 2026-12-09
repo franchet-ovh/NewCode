@@ -342,19 +342,23 @@ impl App {
             None
         };
         let queue_jobs = updated_jobs.as_deref().unwrap_or(&jobs);
-        let busy = queue_jobs.iter().any(|r| {
-            matches!(
-                r.status.as_str(),
-                "preparing" | "running" | "completed" | "publishing"
-            )
-        });
+        let publication_pending = queue_jobs
+            .iter()
+            .any(|r| matches!(r.status.as_str(), "completed" | "publishing"));
+        self.automation_workers = crate::issue_workflow::worker_count(queue_jobs);
+        let mut slots = self
+            .max_parallel_tasks
+            .get()
+            .saturating_sub(self.automation_workers);
         for record in jobs.iter().filter(|r| {
             r.owner == "github"
                 && matches!(r.status.as_str(), "published" | "merging")
                 && r.request.metadata["phase"] == "implementation"
         }) {
-            match self.monitor_agent(host, record, !busy && enabled) {
-                Ok(true) => return Ok(()),
+            match self.monitor_agent(host, record, !publication_pending && enabled && slots > 0) {
+                Ok(true) => {
+                    slots -= 1;
+                }
                 Ok(false) => (),
                 Err(error) => self.agent_update(
                     host,
@@ -368,7 +372,7 @@ impl App {
         if !enabled {
             return Ok(());
         }
-        if busy {
+        if slots == 0 {
             eprintln!("INFO Agents queue is waiting for an active job");
             return Ok(());
         }
@@ -393,7 +397,7 @@ impl App {
             "INFO Agents scanning the issue queue for {} with {harness}",
             repo.slug()
         );
-        // Validated work has priority. Both stages share the host's exclusive worker lease.
+        // Validated work has priority. Each label queue is ordered oldest first.
         for label in ["ai:validated", "ai:ready"] {
             for page in 1..=20 {
                 let list = self.api.request(host, self.context.generation, "GET", &format!(
@@ -468,9 +472,15 @@ impl App {
                             metadata: json!({"repo":repo,"number":number,"title":string(issue,"title"),"phase":"plan","queued":true,"workflow_launcher":launcher}),
                             retry: false,
                         };
-                        self.start_issue_job(host, request)?;
+                        let job = self.start_issue_job(host, request)?;
                         eprintln!("INFO Agents requested planning for {key} with {harness}");
-                        return Ok(());
+                        if matches!(job.status.as_str(), "preparing" | "running") {
+                            slots -= 1;
+                            if slots == 0 {
+                                return Ok(());
+                            }
+                        }
+                        continue;
                     }
                     let selection = label_selection(issue, &caps)?;
                     let previous_detail = std::mem::replace(
@@ -494,10 +504,14 @@ impl App {
                     self.branch = previous_branch;
                     self.assistant = previous_assistant;
                     self.assistant_selection = previous_selection;
-                    if result.is_ok() {
-                        eprintln!("INFO Agents requested implementation for {key} with {harness}");
+                    let started = result?;
+                    eprintln!("INFO Agents requested implementation for {key} with {harness}");
+                    if started {
+                        slots -= 1;
+                        if slots == 0 {
+                            return Ok(());
+                        }
                     }
-                    return result;
                 }
                 if items.len() < 50 {
                     break;

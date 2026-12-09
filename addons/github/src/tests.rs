@@ -649,6 +649,64 @@ fn queued_issue() -> Value {
 }
 
 #[test]
+fn queue_fills_available_slots_oldest_first() {
+    let mut app = app();
+    assistant_ready(&mut app, "codex");
+    app.max_parallel_tasks = std::num::NonZeroUsize::new(3).unwrap();
+    let running = agent_record("running");
+    let mut completed = planned_record("completed");
+    completed.request.assistant = "unavailable".into();
+    let mut issues = Vec::new();
+    for number in 43..=45 {
+        let mut issue = queued_issue();
+        issue["number"] = json!(number);
+        issues.push(issue);
+    }
+    let mut replies = vec![
+        ok(json!([running, completed])),
+        ok(json!([])),
+        ok(json!(issues)),
+    ];
+    for number in 43..=44 {
+        let mut job = planned_record("preparing");
+        job.request.key = format!("owner/project#{number}:plan");
+        job.request.metadata["number"] = json!(number);
+        replies.extend([
+            ok(json!([])),
+            ok(json!([label_event(1, "ai:ready", 71)])),
+            ok(json!(job)),
+            ok(json!({})),
+            ok(json!({})),
+        ]);
+    }
+    let mut host = Fake::from(replies);
+    app.automation_tick(&mut host).unwrap();
+    let keys: Vec<_> = host
+        .requests
+        .iter()
+        .filter_map(|service| match service {
+            Service::StartAgent { request } => Some(request.key.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys, ["owner/project#43:plan", "owner/project#44:plan"]);
+    assert!(host.replies.is_empty());
+}
+
+#[test]
+fn completion_reopens_the_queue_while_another_worker_is_active() {
+    let mut app = app();
+    app.automation_workers = 2;
+    app.automation_checked = Some(Instant::now());
+    let mut running = agent_record("running");
+    running.owner = "other-source".into();
+    let mut host = Fake::from(vec![ok(json!([running]))]);
+    app.issue_workflow_tick(&mut host).unwrap();
+    assert_eq!(app.automation_workers, 1);
+    assert!(app.automation_checked.is_none());
+}
+
+#[test]
 fn ready_queue_plans_without_creating_a_branch_or_worktree() {
     let mut app = app();
     assistant_ready(&mut app, "codex");
@@ -1371,16 +1429,20 @@ fn conflicts_and_failed_checks_resume_a_bounded_repair_job() {
     ] {
         let mut app = app();
         let record = merge_record();
+        let mut started = record.clone();
+        started.status = "preparing".into();
         let mut host = Fake::from(vec![
             ok(merge_issue()),
             ok(json!([merge_pr(false)])),
             text("merging"),
             checks(mergeable, state),
             text("released"),
-            ok(json!(merge_record())),
+            ok(json!(started)),
+            ok(json!({})),
+            ok(json!({})),
         ]);
         assert!(app.monitor_agent(&mut host, &record, true).unwrap());
-        let Service::StartAgent { request } = host.requests.last().unwrap() else {
+        let Service::StartAgent { request } = start_request(&host) else {
             panic!("No repair")
         };
         assert!(request.retry);
@@ -1503,6 +1565,8 @@ fn merged_pr_with_errors_retains_the_worktree() {
 #[test]
 fn repair_receives_private_check_output_and_logs_without_the_addon_credential() {
     let mut app = app();
+    let mut started = merge_record();
+    started.status = "preparing".into();
     let state = json!({"data":{"node":{"mergeable":"MERGEABLE","commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE","contexts":{"nodes":[{"databaseId":99,"name":"Tests","conclusion":"FAILURE","detailsUrl":"https://github.com/owner/project/actions/runs/123/job/99"}],"pageInfo":{"hasNextPage":false}}}}}]}}}});
     let mut host = Fake::from(vec![
         ok(merge_issue()),
@@ -1513,10 +1577,12 @@ fn repair_receives_private_check_output_and_logs_without_the_addon_credential() 
         ok(json!([{"message":"assertion failed"}])),
         text("error: compiler diagnostic"),
         text("released"),
-        ok(json!(merge_record())),
+        ok(json!(started)),
+        ok(json!({})),
+        ok(json!({})),
     ]);
     assert!(app.monitor_agent(&mut host, &merge_record(), true).unwrap());
-    let Service::StartAgent { request } = host.requests.last().unwrap() else {
+    let Service::StartAgent { request } = start_request(&host) else {
         panic!("No repair")
     };
     assert!(request.session.prompt.contains("Test suite failed"));
@@ -1552,7 +1618,10 @@ fn recovered_plans_wait_for_the_live_catalog_before_publication() {
     let mut app = app();
     let mut host = Fake::from(vec![ok(json!([planned_record("completed")]))]);
     app.automation_tick(&mut host).unwrap();
-    assert_eq!(host.requests.len(), 1);
+    assert!(matches!(
+        host.requests.as_slice(),
+        [Service::Agents, Service::AgentHarness]
+    ));
 }
 
 #[test]
