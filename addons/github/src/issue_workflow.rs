@@ -71,6 +71,7 @@ impl App {
         if matches!(job.status.as_str(), "preparing" | "running")
             && let Some((repo, number)) = target(&job)
         {
+            self.automation_worker_active = true;
             // Dispatch already succeeded. Leave the issue dirty so the next tick retries any
             // failed label update and reconciles the job's latest state.
             self.issue_label_checks.insert(
@@ -116,6 +117,13 @@ impl App {
 
     pub(crate) fn issue_workflow_tick(&mut self, host: &mut impl Host) -> Result<(), String> {
         let mut jobs = self.tracked_jobs(host)?;
+        let worker_active = jobs
+            .iter()
+            .any(|job| matches!(job.status.as_str(), "preparing" | "running"));
+        if self.automation_worker_active && !worker_active {
+            self.automation_checked = None;
+        }
+        self.automation_worker_active = worker_active;
         self.update_finished_issues(&jobs);
         let mut error = None;
         let mut desired: BTreeMap<IssueKey, (Repo, WorkflowLabels)> = BTreeMap::new();

@@ -618,6 +618,7 @@ fn ready_queue_plans_without_creating_a_branch_or_worktree() {
 #[test]
 fn completed_agent_pushes_before_creating_a_non_draft_pr() {
     let mut app = app();
+    app.stored.automation.insert(repo().slug(), false);
     let record = agent_record("completed");
     let mut host = Fake::from(vec![
         ok(json!([record])),
@@ -662,6 +663,7 @@ fn completed_agent_pushes_before_creating_a_non_draft_pr() {
 #[test]
 fn publication_recovery_finds_existing_pr_without_committing_or_pushing_again() {
     let mut app = app();
+    app.stored.automation.insert(repo().slug(), false);
     let record = agent_record("publishing");
     let mut host = Fake::from(vec![
         ok(json!([record])),
@@ -692,10 +694,11 @@ fn removing_ready_label_stops_publication_and_blocked_jobs_are_not_restarted() {
         text("claimed"),
         ok(issue),
         text("blocked"),
+        ok(json!([agent_record("blocked")])),
     ]);
     app.automation_tick(&mut host).unwrap();
     assert!(
-        matches!(host.requests.last().unwrap(),Service::AgentUpdate{status,message,..} if status=="blocked" && message.contains("label was removed"))
+        host.requests.iter().any(|r| matches!(r, Service::AgentUpdate{status,message,..} if status=="blocked" && message.contains("label was removed")))
     );
     app.automation_checked = None;
     assistant_ready(&mut app, "codex");
@@ -791,6 +794,81 @@ fn validated_queue_uses_label_settings_and_the_reviewed_plan() {
         }
     )));
 }
+
+#[test]
+fn completed_worker_refreshes_the_queue_and_starts_validated_work_immediately() {
+    let mut app = app();
+    assistant_ready(&mut app, "codex");
+    let mut finished = agent_record("running");
+    finished.id = "job-43".into();
+    finished.request.key = "owner/project#43".into();
+    finished.request.branch = "ai/issue-43".into();
+    finished.request.metadata["number"] = json!(43);
+    finished.request.metadata["phase"] = json!("implementation");
+    let plan = planned_record("planned");
+    let mut host = Fake::from(vec![
+        ok(json!([finished])),
+        ok(issue_with_labels(&["ai:running"])),
+        ok(json!([finished])),
+    ]);
+    app.issue_workflow_tick(&mut host).unwrap();
+    app.automation_tick(&mut host).unwrap();
+    assert!(app.automation_checked.is_some());
+
+    finished.status = "completed".into();
+    let mut finished_issue = validated_issue();
+    finished_issue["number"] = json!(43);
+    let pr = json!({"html_url":"https://github.com/owner/project/pull/44"});
+    let mut published = finished.clone();
+    published.status = "published".into();
+    let mut host = Fake::from(vec![
+        ok(json!([finished])),
+        ok(finished_issue.clone()),
+        ok(json!([finished, plan])),
+        text("claimed"),
+        ok(finished_issue.clone()),
+        text("https://github.com/owner/project.git"),
+        ok(json!([pr])),
+        text("published"),
+        ok(json!([published, plan])),
+        ok(json!([finished_issue, validated_issue()])),
+        ok(json!([])),
+        ok(json!([label_event(3, "ai:validated", 71)])),
+        text(""),
+        text(""),
+        ok(json!({"name":"ai/issue-42"})),
+        ok(json!(agent_record("preparing"))),
+        ok(json!({})),
+        ok(json!({})),
+    ]);
+    app.issue_workflow_tick(&mut host).unwrap();
+    app.automation_tick(&mut host).unwrap();
+    app.automation_tick(&mut host).unwrap();
+
+    let requests: Vec<_> = host
+        .requests
+        .iter()
+        .filter_map(|service| match service {
+            Service::StartAgent { request } => Some(request),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].key, "owner/project#42");
+    assert_eq!(requests[0].metadata["phase"], "implementation");
+    let queue_queries: Vec<_> = host
+        .requests
+        .iter()
+        .filter_map(|service| match service {
+            Service::Run { args, .. } => args.iter().find(|arg| arg.contains("&labels=")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(queue_queries.len(), 1);
+    assert!(queue_queries[0].contains("&labels=ai%3Avalidated&sort=created&direction=asc"));
+    assert!(host.replies.is_empty());
+}
+
 #[test]
 fn validation_requires_a_published_plan_and_supported_unambiguous_labels() {
     for plan in [false, true] {
@@ -1273,6 +1351,7 @@ fn repairs_wait_for_the_single_worker_and_stop_after_repeated_failure() {
 #[test]
 fn repaired_results_push_the_existing_pr_instead_of_skipping_publication() {
     let mut app = app();
+    app.stored.automation.insert(repo().slug(), false);
     let mut record = merge_record();
     record.status = "completed".into();
     record.request.metadata["repair"] = json!(true);
@@ -1406,6 +1485,7 @@ fn recovered_plans_wait_for_the_live_catalog_before_publication() {
 #[test]
 fn a_noop_repair_stops_before_pushing_and_retains_its_pr_link() {
     let mut app = app();
+    app.stored.automation.insert(repo().slug(), false);
     let mut record = merge_record();
     record.status = "completed".into();
     record.request.metadata["repair"] = json!(true);
