@@ -493,6 +493,11 @@ pub enum Service {
         id: String,
         group: String,
     },
+    /// Restricted to Agents: delete a local issue group after confirming it is closed on GitHub.
+    PruneClosedAgentIssue {
+        id: String,
+        group: String,
+    },
     /// Cancel the Agents addon’s outstanding preparation fetch.
     CancelAgentFetch,
     /// Configured background harness; separate from foreground assistant selection.

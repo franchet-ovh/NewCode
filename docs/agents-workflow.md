@@ -30,12 +30,14 @@ Validated issues take priority, with the oldest eligible issue first within each
 
 ## Find where an issue stopped
 
+When Agents starts with the GitHub addon enabled, it checks saved GitHub issues across workspaces. For each issue GitHub confirms is closed, Agents removes both local job phases, their saved harness sessions, and any worktree that no editor is using. Startup cleanup discards local changes and untracked files in those worktrees automatically. If the issue state is unavailable or cleanup is blocked, Agents keeps the entry. Once cleanup is safe, use **Delete issue…** or **Retry deletion…**, or restart Agents to check again.
+
 | Symptom | Where to look |
 | --- | --- |
 | No job appears after a queue check | Confirm the selected repository, queue status, harness and label. An active job, a retained job for the same issue, or an existing PR for `ai/issue-<number>` can prevent a new dispatch. |
 | GitHub has a plan comment but coding hasn’t started | Check that the plan job says `planned` and that the issue has `ai:validated` plus exactly one supported model and thinking label. A comment can appear before the label or job-state update succeeds. |
 | The job is blocked or interrupted | Read the job message and **Result and validation**. Use **Retry / resume** after resolving the blocker. A ready result can retry publication. If the worktree changed after validation, use **Re-run coding and checks**. |
-| The PR exists but its job disappeared from the panel | Turn on **Show finished jobs**. It reveals retained jobs in `published` and `merged` states. |
+| The PR exists but its job disappeared from the panel | Turn on **Show finished jobs** to see retained jobs in `published` and `merged` states. Jobs removed by startup cleanup no longer appear. |
 
 Open **Logs → Addons** and look for entries from both **GitHub** and **Agents**. On a default Linux installation, the host log is `~/.local/share/focus-editor/logs/launch.log`. Search for `Agents scanning the issue queue`, `Agents requested planning`, `worker started`, or `Agents queue check failed`. A queue scan with no eligible issues means the GitHub addon reached the scan. A worker-start entry means Agents launched the job.
 

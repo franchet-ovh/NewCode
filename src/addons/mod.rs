@@ -77,6 +77,7 @@ impl Task {
                 Service::AgentFetch { .. }
                     | Service::CancelAgentFetch
                     | Service::DeleteAgentIssue { .. }
+                    | Service::PruneClosedAgentIssue { .. }
             )
     }
 }
@@ -391,7 +392,9 @@ impl Addons {
         }
         if matches!(
             task.call.service,
-            Service::RemoveAgentJob { .. } | Service::DeleteAgentIssue { .. }
+            Service::RemoveAgentJob { .. }
+                | Service::DeleteAgentIssue { .. }
+                | Service::PruneClosedAgentIssue { .. }
         ) && task.addon != "agents"
         {
             self.respond(
@@ -404,7 +407,26 @@ impl Addons {
         let mut workspace = self.context.workspace.clone();
         let mut runtime = self.runtime.clone();
         let execution_service = task.call.service.clone();
-        let deletion_harnesses = if matches!(execution_service, Service::DeleteAgentIssue { .. }) {
+        let github = if matches!(execution_service, Service::PruneClosedAgentIssue { .. }) {
+            let Some(source) = self
+                .entries
+                .iter()
+                .find(|a| a.enabled && a.manifest.id == "github")
+            else {
+                self.respond(
+                    task,
+                    ServiceReply::error("scope", "GitHub addon is unavailable"),
+                );
+                return;
+            };
+            Some(source.manifest.clone())
+        } else {
+            None
+        };
+        let deletion_harnesses = if matches!(
+            execution_service,
+            Service::DeleteAgentIssue { .. } | Service::PruneClosedAgentIssue { .. }
+        ) {
             self.entries
                 .iter()
                 .filter(|addon| {
@@ -475,7 +497,9 @@ impl Addons {
                 && !task.background()
             {
                 ServiceReply::error("context", "Workspace changed")
-            } else if let Service::DeleteAgentIssue { id, group } = &execution_service {
+            } else if let Service::DeleteAgentIssue { id, group }
+            | Service::PruneClosedAgentIssue { id, group } = &execution_service
+            {
                 crate::app_paths::agents()
                     .map_err(|error| error.to_string())
                     .and_then(|root| {
@@ -485,9 +509,16 @@ impl Addons {
                             group,
                             workspace.as_deref(),
                             &deletion_harnesses,
+                            github.as_ref(),
                         )
                     })
-                    .map(|_| ServiceReply::success("Issue deleted"))
+                    .map(|deleted| {
+                        ServiceReply::success(if deleted {
+                            "Issue deleted"
+                        } else {
+                            "Issue open"
+                        })
+                    })
                     .unwrap_or_else(|error| ServiceReply::error("agent", error))
             } else if let Service::RemoveAgentJob { id } = &execution_service {
                 crate::app_paths::agents()

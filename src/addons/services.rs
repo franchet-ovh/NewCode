@@ -35,6 +35,7 @@ pub(super) fn execute(
     let reply = match service {
         Service::RemoveAgentJob { .. }
         | Service::DeleteAgentIssue { .. }
+        | Service::PruneClosedAgentIssue { .. }
         | Service::AgentFetch { .. }
         | Service::CancelAgentFetch
         | Service::ManageAddons
@@ -101,6 +102,76 @@ pub(super) fn execute(
         started.elapsed().as_millis()
     );
     reply
+}
+
+pub(super) fn github_issue_closed(manifest: &Manifest, key: &str) -> Result<bool, String> {
+    let (repo, number) = key.rsplit_once('#').ok_or("Invalid GitHub issue key")?;
+    let (owner, name) = repo.split_once('/').ok_or("Invalid GitHub repository")?;
+    let number: u64 = number
+        .parse()
+        .ok()
+        .filter(|number| *number > 0)
+        .ok_or("Invalid GitHub issue number")?;
+    if owner.is_empty()
+        || !owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || matches!(name, "" | "." | "..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
+        return Err("Invalid GitHub repository".into());
+    }
+
+    let endpoint = format!("repos/{owner}/{name}/issues/{number}");
+    let mut reply = execute(
+        manifest,
+        None,
+        None,
+        Service::Run {
+            program: "gh".into(),
+            args: [
+                "api",
+                "--hostname",
+                "github.com",
+                "--method",
+                "GET",
+                &endpoint,
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            input: None,
+            credential: true,
+        },
+    );
+    if reply.code == "missing_tool" {
+        reply = http(
+            manifest,
+            "GET",
+            &format!("https://api.github.com/{endpoint}"),
+            None,
+            true,
+        );
+    }
+    if !reply.ok {
+        return Err(format!("GitHub issue lookup failed ({})", reply.code));
+    }
+    github_issue_response(&reply.output, number)
+}
+
+fn github_issue_response(output: &str, number: u64) -> Result<bool, String> {
+    let issue: serde_json::Value =
+        serde_json::from_str(output).map_err(|_| "Invalid GitHub issue response")?;
+    if issue["number"].as_u64() == Some(number) && issue.get("pull_request").is_none() {
+        match issue["state"].as_str() {
+            Some("closed") => return Ok(true),
+            Some("open") => return Ok(false),
+            _ => {}
+        }
+    }
+    Err("Invalid GitHub issue response".into())
 }
 
 fn http(
@@ -207,6 +278,26 @@ pub(super) use focus_addon_support::agent::{run, run_cancelled, scrub};
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn github_issue_closure_requires_the_expected_issue_and_known_state() {
+        assert_eq!(
+            github_issue_response(r#"{"number":42,"state":"closed"}"#, 42),
+            Ok(true)
+        );
+        assert_eq!(
+            github_issue_response(r#"{"number":42,"state":"open"}"#, 42),
+            Ok(false)
+        );
+        for output in [
+            "invalid JSON",
+            r#"{"number":41,"state":"closed"}"#,
+            r#"{"number":42,"state":"unknown"}"#,
+            r#"{"number":42,"state":"closed","pull_request":{}}"#,
+        ] {
+            assert!(github_issue_response(output, 42).is_err());
+        }
+    }
+
     #[test]
     fn redacts_raw_and_encoded_tokens() {
         let secret = "test-private-value";
