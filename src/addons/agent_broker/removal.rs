@@ -27,7 +27,7 @@ pub(in crate::addons) fn remove_published(
     if issue_deletion(root, &record.owner, &record.request.key).exists() {
         return Err("Issue deletion is pending in Agents".into());
     }
-    Worktree::prepare(root, &record, workspace)?.remove()?;
+    Worktree::prepare(root, &record, workspace)?.remove(false)?;
     fs::remove_dir_all(directory).map_err(|error| error.to_string())
 }
 
@@ -37,8 +37,16 @@ pub(in crate::addons) fn delete_issue(
     group: &str,
     workspace: Option<&Path>,
     harnesses: &Harnesses,
-) -> Result<(), String> {
-    delete_issue_with(root, id, group, workspace, |record, sessions| {
+    github: Option<&Manifest>,
+) -> Result<bool, String> {
+    let should_delete = |record: &AgentRecord| match github {
+        Some(manifest) if record.owner == "github" => {
+            services::github_issue_closed(manifest, issue_key(&record.owner, &record.request.key))
+        }
+        Some(_) => Err("Only GitHub issues can be checked for closure".into()),
+        None => Ok(true),
+    };
+    let delete_sessions = |record: &AgentRecord, sessions| {
         let harness = &record.request.assistant;
         let (directory, manifest) = harnesses.get(harness).ok_or_else(|| {
             format!("Install or update the {harness} addon to delete its saved sessions")
@@ -73,7 +81,16 @@ pub(in crate::addons) fn delete_issue(
             return Err(format!("{harness} did not confirm session deletion"));
         }
         Ok(())
-    })
+    };
+    delete_issue_with(
+        root,
+        id,
+        group,
+        workspace,
+        github.is_some(),
+        should_delete,
+        delete_sessions,
+    )
 }
 
 fn delete_issue_with(
@@ -81,8 +98,10 @@ fn delete_issue_with(
     id: &str,
     group: &str,
     workspace: Option<&Path>,
+    force_worktree: bool,
+    should_delete: impl FnOnce(&AgentRecord) -> Result<bool, String>,
     mut delete_sessions: impl FnMut(&AgentRecord, Vec<String>) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if !valid_job_id(id) || !valid_job_id(group) {
         return Err("Invalid agent job ID".into());
     }
@@ -136,12 +155,8 @@ fn delete_issue_with(
                 records.push(record);
             }
         }
-        if !records.iter().any(|record| record.id == id) {
-            return Err("The selected job was already removed".into());
-        }
         records
     };
-    let mut worktree = None;
     for record in &records {
         if record.owner != *owner || ids.get(&record.id) != Some(&record.request.key) {
             return Err("Agent job belongs to another issue".into());
@@ -155,12 +170,27 @@ fn delete_issue_with(
                     .into(),
             );
         }
+    }
+    // Both phases are locked and validated before the remote check. Keep the
+    // leases through deletion so the result cannot apply to a newer job.
+    let selected = records
+        .iter()
+        .find(|record| record.id == id)
+        .ok_or("The selected job was already removed")?;
+    if !should_delete(selected)? {
+        return Ok(false);
+    }
+
+    let mut worktree = None;
+    for record in &records {
         if !record.worktree.as_os_str().is_empty() {
             if worktree.is_some() || (owner == "github" && record.id != group) {
                 return Err("Unexpected worktree for the issue".into());
             }
             let candidate = Worktree::prepare(root, record, workspace)?;
-            candidate.check_clean()?;
+            if !force_worktree {
+                candidate.check_clean()?;
+            }
             worktree = Some(candidate);
         }
     }
@@ -186,8 +216,10 @@ fn delete_issue_with(
         }
     }
     if let Some(worktree) = worktree {
-        worktree.check_clean()?;
-        worktree.remove()?;
+        if !force_worktree {
+            worktree.check_clean()?;
+        }
+        worktree.remove(force_worktree)?;
     }
     for record in records {
         let directory = jobs.join(record.id);
@@ -198,7 +230,8 @@ fn delete_issue_with(
             Err(error) => return Err(error.to_string()),
         }
     }
-    fs::remove_file(journal).map_err(|error| error.to_string())
+    fs::remove_file(journal).map_err(|error| error.to_string())?;
+    Ok(true)
 }
 
 fn write_journal(path: &Path, records: &[AgentRecord]) -> Result<(), String> {
@@ -351,12 +384,16 @@ impl Worktree {
         }
         Ok(())
     }
-    fn remove(self) -> Result<(), String> {
+    fn remove(self, force: bool) -> Result<(), String> {
         Self::check_closed(&self.path)?;
         if self.registered {
-            // Let Git protect any changes or locks that appeared after preflight.
             let name = self.path.to_str().ok_or("Unsupported worktree path")?;
-            git(&self.repository, &["worktree", "remove", "--", name])?;
+            let mut args = vec!["worktree", "remove"];
+            if force {
+                args.push("--force");
+            }
+            args.extend(["--", name]);
+            git(&self.repository, &args)?;
         }
         crate::workspaces::forget(&self.path).map_err(|error| error.to_string())
     }
@@ -499,11 +536,40 @@ mod tests {
         let workspace = crate::workspaces::remember(&implementation.worktree).unwrap();
         let blocked =
             |_: &AgentRecord, _: Vec<String>| panic!("preflight must precede session deletion");
+        let marker = issue_deletion(&root, &plan.owner, &plan.request.key);
+        assert!(
+            !delete_issue_with(&root, &plan.id, group, None, true, |_| Ok(false), blocked).unwrap()
+        );
+        assert_eq!(
+            delete_issue_with(
+                &root,
+                &plan.id,
+                group,
+                None,
+                true,
+                |_| Err("GitHub unavailable".into()),
+                blocked
+            )
+            .unwrap_err(),
+            "GitHub unavailable"
+        );
+        assert!(!marker.exists());
+        assert!(implementation.worktree.exists());
+        assert!(root.join("jobs").join(&plan.id).exists());
+        assert!(root.join("jobs").join(&implementation.id).exists());
+
+        let closed = |record: &AgentRecord| {
+            assert_eq!(
+                issue_key(&record.owner, &record.request.key),
+                "owner/repo#1"
+            );
+            Ok(true)
+        };
         let lease = Lease::acquire(&root, &implementation.id, false).unwrap();
-        assert!(delete_issue_with(&root, &plan.id, group, None, blocked).is_err());
+        assert!(delete_issue_with(&root, &plan.id, group, None, false, closed, blocked).is_err());
         drop(lease);
         fs::write(implementation.worktree.join("file"), "unsaved work").unwrap();
-        assert!(delete_issue_with(&root, &plan.id, group, None, blocked).is_err());
+        assert!(delete_issue_with(&root, &plan.id, group, None, false, closed, blocked).is_err());
         fs::write(implementation.worktree.join("file"), "base").unwrap();
         assert!(
             delete_issue_with(
@@ -511,24 +577,33 @@ mod tests {
                 &plan.id,
                 group,
                 Some(&implementation.worktree),
+                true,
+                closed,
                 blocked
             )
             .is_err()
         );
-        let marker = issue_deletion(&root, &plan.owner, &plan.request.key);
         assert!(!marker.exists());
 
         let mut deleted = BTreeSet::new();
         let mut pending = Vec::new();
-        let error = delete_issue_with(&root, &plan.id, group, None, |_, sessions| {
-            if deleted.is_empty() {
-                deleted.extend(sessions);
-                Ok(())
-            } else {
-                pending = sessions;
-                Err("fixture provider unavailable".into())
-            }
-        })
+        let error = delete_issue_with(
+            &root,
+            &plan.id,
+            group,
+            None,
+            false,
+            closed,
+            |_, sessions| {
+                if deleted.is_empty() {
+                    deleted.extend(sessions);
+                    Ok(())
+                } else {
+                    pending = sessions;
+                    Err("fixture provider unavailable".into())
+                }
+            },
+        )
         .unwrap_err();
         assert_eq!(error, "fixture provider unavailable");
         assert!(marker.exists());
@@ -536,12 +611,24 @@ mod tests {
         assert!(root.join("jobs").join(&plan.id).exists());
         assert!(root.join("jobs").join(&implementation.id).exists());
 
-        delete_issue_with(&root, &implementation.id, group, None, |_, sessions| {
-            assert_eq!(sessions, pending);
-            deleted.extend(sessions);
-            Ok(())
-        })
-        .unwrap();
+        fs::write(implementation.worktree.join("file"), "local edits").unwrap();
+        fs::write(implementation.worktree.join("scratch"), "untracked").unwrap();
+        assert!(
+            delete_issue_with(
+                &root,
+                &implementation.id,
+                group,
+                None,
+                true,
+                closed,
+                |_, sessions| {
+                    assert_eq!(sessions, pending);
+                    deleted.extend(sessions);
+                    Ok(())
+                }
+            )
+            .unwrap()
+        );
         assert_eq!(
             deleted,
             [
@@ -571,9 +658,15 @@ mod tests {
         plan.status = "cancelled".into();
         save(root, &plan).unwrap();
         let group = job_id(&plan.owner, issue_key(&plan.owner, &plan.request.key));
-        delete_issue_with(root, &plan.id, &group, None, |_, _| {
-            panic!("there is no recorded session")
-        })
+        delete_issue_with(
+            root,
+            &plan.id,
+            &group,
+            None,
+            false,
+            |_| Ok(true),
+            |_, _| panic!("there is no recorded session"),
+        )
         .unwrap();
         assert!(!root.join("jobs").join(&plan.id).exists());
     }

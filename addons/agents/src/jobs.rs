@@ -2,7 +2,7 @@
 use egui;
 use focus_addon_sdk::{
     AgentCheckpoint, AgentRecord, AgentRequest, AgentWorkerEvent, AgentWorkerInput, GitOperation,
-    Manifest, Service,
+    Manifest, Service, ServiceReply,
 };
 use focus_addon_support::agent::{self as services, Lease, Worker, worktree_fingerprint};
 use focus_addon_support::host::Host;
@@ -81,7 +81,9 @@ pub(crate) struct Manager {
     publishing: BTreeMap<String, Lease>,
     refreshed: Option<Instant>,
     pub error: Option<String>,
-    removing: BTreeMap<String, mpsc::Receiver<focus_addon_sdk::ServiceReply>>,
+    removing: BTreeMap<String, mpsc::Receiver<ServiceReply>>,
+    startup_issues: BTreeMap<String, String>,
+    pruning: Option<(String, mpsc::Receiver<ServiceReply>)>,
 }
 impl Manager {
     pub fn owns(&self, id: &str) -> bool {
@@ -136,6 +138,12 @@ impl Manager {
             self.records.insert(record.id.clone(), record);
         }
         self.load_deletions(&root);
+        self.startup_issues = self
+            .records
+            .values()
+            .filter(|record| record.owner == "github")
+            .map(|record| (issue_group(record), record.id.clone()))
+            .collect();
         let (sender, events) = mpsc::channel();
         self.sender = Some(sender);
         self.events = Some(events);
@@ -236,6 +244,65 @@ impl Manager {
                 true
             }
         });
+        self.poll_startup_prune();
+    }
+    fn poll_startup_prune(&mut self) {
+        if let Some((key, receiver)) = &self.pruning {
+            let failure = match receiver.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                Ok(reply) if reply.ok => {
+                    if reply.output == "Issue deleted" {
+                        self.refreshed = None;
+                    }
+                    None
+                }
+                Ok(reply) if reply.code == "invalid_request" => {
+                    // This editor predates the guarded startup service.
+                    self.startup_issues.clear();
+                    None
+                }
+                Ok(reply) => {
+                    self.refreshed = None;
+                    Some(services::scrub(&reply.output, None))
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some("Host service closed unexpectedly".into())
+                }
+            };
+            if let Some(reason) = failure {
+                let error = format!("Could not clean up {key} at startup. {reason}");
+                eprintln!("WARN {error}");
+                self.error = Some(error);
+            }
+            self.pruning = None;
+        }
+        if self.startup_issues.is_empty() {
+            return;
+        }
+        let Some(host) = &self.host else {
+            return;
+        };
+        if !self
+            .environment
+            .sources
+            .iter()
+            .any(|source| source.id == "github")
+        {
+            self.startup_issues.clear();
+            return;
+        }
+        while let Some((group, id)) = self.startup_issues.pop_first() {
+            if let Some(record) = self.records.get(&id)
+                && self.can_delete(record)
+            {
+                let key = services::issue_key(&record.owner, &record.request.key).to_owned();
+                self.pruning = Some((
+                    key,
+                    host.request(Service::PruneClosedAgentIssue { id, group }),
+                ));
+                break;
+            }
+        }
     }
     pub fn start(
         &mut self,
@@ -1099,6 +1166,61 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
         assert!(!manager.is_removing(&id));
         assert!(manager.error.is_none());
     }
+
+    #[test]
+    fn startup_prune_snapshots_github_groups_and_refreshes_deleted_jobs() {
+        let (_temp, repo, _worker, manager, _manifest, request) = fixture();
+        let root = manager.root.clone().unwrap();
+        let implementation = AgentRecord {
+            id: services::job_id("github", &request.key),
+            owner: "github".into(),
+            workspace: repo,
+            worktree: PathBuf::new(),
+            request,
+            status: "merged".into(),
+            message: String::new(),
+            session_id: None,
+            session_history: vec![],
+            diagnostic: None,
+            result: None,
+            pr_url: None,
+            tree_fingerprint: None,
+        };
+        let mut plan = implementation.clone();
+        plan.request.key.push_str(":plan");
+        plan.id = services::job_id(&plan.owner, &plan.request.key);
+        plan.status = "planned".into();
+        let mut other = implementation.clone();
+        other.owner = "other".into();
+        other.id = services::job_id(&other.owner, &other.request.key);
+        for record in [&implementation, &plan, &other] {
+            save(&root, record).unwrap();
+        }
+
+        let mut restored = Manager::default();
+        restored.load_from(root.clone()).unwrap();
+        let (group, id) = restored.startup_issues.pop_first().unwrap();
+        assert_eq!(group, implementation.id);
+        assert!(id == implementation.id || id == plan.id);
+        assert!(restored.startup_issues.is_empty());
+        restored.poll();
+
+        // A host reply can arrive after another editor has already requeued the issue.
+        fs::remove_dir_all(root.join("jobs").join(&plan.id)).unwrap();
+        let mut requeued = implementation.clone();
+        requeued.status = "blocked".into();
+        save(&root, &requeued).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        restored.pruning = Some((implementation.request.key, receiver));
+        sender.send(ServiceReply::success("Issue deleted")).unwrap();
+        restored.poll();
+        restored.poll();
+        assert!(!restored.records.contains_key(&plan.id));
+        assert_eq!(restored.records[&implementation.id].status, "blocked");
+        assert!(restored.records.contains_key(&other.id));
+        assert!(restored.startup_issues.is_empty());
+    }
+
     #[test]
     fn refresh_removes_jobs_deleted_by_another_editor() {
         let (_temp, repo, worker, mut manager, manifest, request) = fixture();
