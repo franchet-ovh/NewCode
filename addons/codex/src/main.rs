@@ -48,6 +48,22 @@ impl Panel for App {
         self.current
             .start_issue(session, self.context.workspace.as_deref())
     }
+    fn agent_session(
+        &mut self,
+        job: String,
+        command: focus_addon_sdk::AgentSessionCommand,
+        ctx: &egui::Context,
+    ) -> Result<focus_addon_sdk::AgentSessionUpdate, String> {
+        self.tick(ctx);
+        self.current.agent_session(
+            job,
+            command,
+            &self.context.storage,
+            self.context.workspace.as_deref(),
+            ctx,
+        )
+    }
+
     fn context(&mut self, context: Context, ctx: &egui::Context) {
         self.current.cancel_issue_start();
         self.tick(ctx);

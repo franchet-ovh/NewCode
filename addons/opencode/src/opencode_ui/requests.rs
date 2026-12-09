@@ -49,6 +49,13 @@ impl OpenCodeUi {
 
     pub(super) fn select_session(&mut self, id: Option<String>) {
         log::info!("OpenCode session selection existing={}", id.is_some());
+        if id
+            .as_ref()
+            .is_some_and(|id| self.agent_sessions.contains(id))
+        {
+            self.status = "This OpenCode session is running in Agents".into();
+            return;
+        }
         if (self.busy && !self.has_permissions()) || !self.questions.is_empty() {
             return;
         }

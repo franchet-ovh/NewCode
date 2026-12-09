@@ -17,14 +17,17 @@ pub(super) fn listen(
     cwd: PathBuf,
     events: Events,
     cancel: Arc<AtomicBool>,
+    timeout: Option<Duration>,
 ) {
     let mut delay = 1;
     while !cancel.load(Ordering::Relaxed) {
         let result = (|| -> Result<(), String> {
             let url = worker::endpoint(&base, "/event", &cwd)?;
-            let response = worker::authorize(client.get(url))
-                .send()
-                .map_err(|e| e.to_string())?;
+            let mut request = worker::authorize(client.get(url));
+            if let Some(timeout) = timeout {
+                request = request.timeout(timeout);
+            }
+            let response = request.send().map_err(|e| e.to_string())?;
             if !response.status().is_success() {
                 return Err(format!("OpenCode event stream: {}", response.status()));
             }
@@ -41,7 +44,9 @@ pub(super) fn listen(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        log::warn!("OpenCode event stream interrupted; reconnecting");
+        if timeout.is_none() {
+            log::warn!("OpenCode event stream interrupted; reconnecting");
+        }
         events.send(Event::Disconnected(
             result
                 .err()

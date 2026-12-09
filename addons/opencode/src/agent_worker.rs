@@ -10,15 +10,20 @@ fn request(
     method: &str,
     path: String,
     body: Option<Value>,
+    session: Option<&str>,
 ) -> Result<Value, String> {
     let id = server.request(method, path, body)?;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        for event in server.drain() {
+        while let Some(event) = server.next_event() {
             match event {
                 Event::Reply(reply, value) if reply == id => return value,
                 Event::Closed(error) => return Err(error),
-                Event::Data(value) => check_input(&value)?,
+                Event::Data(value)
+                    if session.is_some_and(|session| belongs_to(&value, session)) =>
+                {
+                    check_input(&value)?
+                }
                 _ => {}
             }
         }
@@ -30,6 +35,17 @@ fn request(
         std::thread::sleep(Duration::from_millis(25));
     }
 }
+fn belongs_to(event: &Value, id: &str) -> bool {
+    let properties = event
+        .get("properties")
+        .or_else(|| event.get("data"))
+        .unwrap_or(event);
+    properties["sessionID"]
+        .as_str()
+        .or_else(|| properties["sessionId"].as_str())
+        == Some(id)
+}
+
 fn error_message(value: &Value) -> Option<&str> {
     value["data"]["message"]
         .as_str()
@@ -39,10 +55,14 @@ fn error_message(value: &Value) -> Option<&str> {
 }
 
 fn check_input(event: &Value) -> Result<(), String> {
+    let properties = event
+        .get("properties")
+        .or_else(|| event.get("data"))
+        .unwrap_or(&Value::Null);
     match event["type"].as_str().unwrap_or_default() {
         "permission.asked" | "permission.v2.asked" => Err("OpenCode requires permission; unattended work stopped without changing global permissions".into()),
         "question.asked" | "question.v2.asked" => {
-            let questions = event["properties"]["questions"]
+            let questions = properties["questions"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -57,7 +77,7 @@ fn check_input(event: &Value) -> Result<(), String> {
             };
             Err(format!("needs_input: {detail}"))
         }
-        "session.error" => Err(error_message(&event["properties"]["error"]).unwrap_or("OpenCode session failed; inspect the retained session").into()),
+        "session.error" => Err(error_message(&properties["error"]).unwrap_or("OpenCode session failed; inspect the retained session").into()),
         _ => Ok(()),
     }
 }
@@ -183,7 +203,7 @@ pub fn delete_sessions(input: AgentSessionDeletion) -> Result<(), String> {
     let mut server = start_server(&cwd, &input.settings)?;
     for session in input.sessions {
         let path = format!("/session/{session}");
-        match request(&mut server, "DELETE", path, None) {
+        match request(&mut server, "DELETE", path, None, None) {
             Ok(Value::Bool(true) | Value::Null) => (),
             Err(error) => {
                 return Err(format!(
@@ -203,18 +223,30 @@ pub fn delete_sessions(input: AgentSessionDeletion) -> Result<(), String> {
 fn run_inner() -> Result<(), String> {
     let input: AgentWorkerInput =
         serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
-    let body = prompt_body(&input)?;
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let mut server = start_server(&cwd, &input.settings)?;
+    run_session(&mut server, &cwd, &input, &Default::default(), emit)
+}
+
+fn run_session(
+    server: &mut Server,
+    cwd: &std::path::Path,
+    input: &AgentWorkerInput,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut emit: impl FnMut(AgentWorkerEvent) -> Result<(), String>,
+) -> Result<(), String> {
+    check_cancel(cancel)?;
+    let body = prompt_body(input)?;
     let session = if let Some(id) = &input.resume {
-        request(&mut server, "GET", format!("/session/{id}"), None)?;
+        request(server, "GET", format!("/session/{id}"), None, None)?;
         id.clone()
     } else {
         let session = request(
-            &mut server,
+            server,
             "POST",
             "/session".into(),
-            Some(session_options(&input, &cwd)),
+            Some(session_options(input, cwd)),
+            None,
         )?;
         session["id"]
             .as_str()
@@ -226,12 +258,41 @@ fn run_inner() -> Result<(), String> {
         message: Some("OpenCode is implementing and validating the issue".into()),
         ..Default::default()
     })?;
+    let result = run_turn(server, &session, body, cancel, &mut emit);
+    if result.is_err() {
+        let _ = request(
+            server,
+            "POST",
+            format!("/session/{session}/abort"),
+            None,
+            None,
+        );
+    }
+    result
+}
+
+fn check_cancel(cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("OpenCode session cancelled".into());
+    }
+    Ok(())
+}
+
+fn run_turn(
+    server: &mut Server,
+    session: &str,
+    body: Value,
+    cancel: &std::sync::atomic::AtomicBool,
+    emit: &mut impl FnMut(AgentWorkerEvent) -> Result<(), String>,
+) -> Result<(), String> {
+    check_cancel(cancel)?;
     // Record existing messages so a resumed session cannot reuse an earlier ready result.
     let previous = request(
-        &mut server,
+        server,
         "GET",
         format!("/session/{session}/message"),
         None,
+        Some(session),
     )?;
     let previous: std::collections::BTreeSet<String> = previous
         .as_array()
@@ -239,18 +300,41 @@ fn run_inner() -> Result<(), String> {
         .flatten()
         .filter_map(|m| m["info"]["id"].as_str().map(str::to_owned))
         .collect();
+    check_cancel(cancel)?;
     request(
-        &mut server,
+        server,
         "POST",
         format!("/session/{session}/prompt_async"),
         Some(body),
+        Some(session),
     )?;
     loop {
+        check_cancel(cancel)?;
+        for (path, kind) in [
+            ("/permission", "permission.asked"),
+            ("/question", "question.asked"),
+        ] {
+            match request(server, "GET", path.into(), None, Some(session)) {
+                Ok(list) => {
+                    if let Some(pending) = list
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|item| belongs_to(item, session))
+                    {
+                        check_input(&json!({"type":kind, "properties":pending}))?;
+                    }
+                }
+                Err(error) if error.contains("404") => (),
+                Err(error) => return Err(error),
+            }
+        }
         let messages = request(
-            &mut server,
+            server,
             "GET",
             format!("/session/{session}/message"),
             None,
+            Some(session),
         )?;
         let fresh = Value::Array(
             messages
@@ -285,9 +369,103 @@ fn run_inner() -> Result<(), String> {
             })?;
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(500));
     }
 }
+pub(crate) struct SharedJob {
+    events: std::sync::mpsc::Receiver<focus_addon_sdk::AgentSessionUpdate>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    session: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl SharedJob {
+    pub(crate) fn start(
+        mut server: Server,
+        cwd: std::path::PathBuf,
+        input: AgentWorkerInput,
+    ) -> Self {
+        let (send, events) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let session = std::sync::Arc::new(std::sync::Mutex::new(input.resume.clone()));
+        let current_session = session.clone();
+        std::thread::spawn(move || {
+            use focus_addon_sdk::AgentSessionUpdate;
+            let emit = |event: AgentWorkerEvent| {
+                if let Some(id) = &event.session_id {
+                    *current_session.lock().unwrap() = Some(id.clone());
+                }
+                send.send(AgentSessionUpdate {
+                    events: vec![event],
+                    finished: None,
+                })
+                .map_err(|error| error.to_string())
+            };
+            let result = run_session(&mut server, &cwd, &input, &worker_cancel, emit);
+            let result = match result {
+                Err(error) if error.starts_with("needs_input: ") => emit(AgentWorkerEvent {
+                    result: Some(AgentResult {
+                        status: "needs_input".into(),
+                        selection: None,
+                        summary: error[13..].into(),
+                        tests: vec![],
+                        title: String::new(),
+                        body: String::new(),
+                    }),
+                    ..Default::default()
+                }),
+                other => other,
+            };
+            let _ = send.send(AgentSessionUpdate {
+                events: vec![],
+                finished: Some(result),
+            });
+        });
+        Self {
+            events,
+            cancel,
+            session,
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn session(&self) -> Option<String> {
+        self.session.lock().unwrap().clone()
+    }
+
+    pub(crate) fn poll(&self) -> focus_addon_sdk::AgentSessionUpdate {
+        let mut update = focus_addon_sdk::AgentSessionUpdate::default();
+        loop {
+            match self.events.try_recv() {
+                Ok(event) => {
+                    update.events.extend(event.events);
+                    if event.finished.is_some() {
+                        update.finished = event.finished;
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    update.finished = Some(Err("OpenCode session closed".into()));
+                    break;
+                }
+            }
+        }
+        update
+    }
+}
+
+impl Drop for SharedJob {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,6 +483,37 @@ mod tests {
             result(&messages).unwrap_err(),
             "Provider rejected the credentials"
         );
+    }
+
+    #[test]
+    fn background_requests_ignore_questions_from_other_sessions() {
+        let (mut server, requests, events) = Server::capture();
+        let server_thread = std::thread::spawn(move || {
+            let request = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+            events.send(Event::Data(json!({
+                "type":"question.asked","properties":{"sessionID":"foreground","questions":[{"question":"Foreground?"}]}
+            }))).unwrap();
+            events
+                .send(Event::Reply(request.id, Ok(json!([]))))
+                .unwrap();
+            let request = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+            events.send(Event::Data(json!({
+                "type":"question.v2.asked","properties":{"sessionID":"background","questions":[{"question":"Background?"}]}
+            }))).unwrap();
+            events
+                .send(Event::Reply(request.id, Ok(json!([]))))
+                .unwrap();
+        });
+        let path = "/session/background/message".to_owned();
+        assert_eq!(
+            request(&mut server, "GET", path.clone(), None, Some("background")).unwrap(),
+            json!([])
+        );
+        assert_eq!(
+            request(&mut server, "GET", path, None, Some("background")).unwrap_err(),
+            "needs_input: - Background?"
+        );
+        server_thread.join().unwrap();
     }
 
     #[test]
