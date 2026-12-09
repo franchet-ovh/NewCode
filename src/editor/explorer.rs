@@ -204,6 +204,28 @@ impl EditorApp {
                 egui::StrokeKind::Inside,
             );
         }
+        let decoration = if expanded.is_none() {
+            self.git_ui.explorer_decoration(path)
+        } else {
+            None
+        };
+        let right_padding = if let Some(decoration) = decoration {
+            painter.text(
+                rect.right_center() - egui::vec2(12.0, 0.0),
+                egui::Align2::CENTER_CENTER,
+                decoration.letter,
+                egui::FontId::monospace(11.0),
+                decoration.color(colors),
+            );
+            26.0
+        } else {
+            8.0
+        };
+        let text_right = (rect.right() - right_padding).max(rect.left());
+        let painter = painter.with_clip_rect(egui::Rect::from_min_max(
+            rect.min,
+            egui::pos2(text_right, rect.bottom()),
+        ));
         let icon_x = rect.left() + 19.0 + depth as f32 * metrics.tree_indent;
         if let Some(open) = expanded {
             let center = egui::pos2(icon_x + 6.0, rect.center().y);
@@ -247,7 +269,7 @@ impl EditorApp {
                 },
             ),
         );
-        job.wrap.max_width = (rect.right() - text_x - 8.0).max(0.0);
+        job.wrap.max_width = (text_right - text_x).max(0.0);
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = true;
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
@@ -256,10 +278,21 @@ impl EditorApp {
             galley,
             colors.text,
         );
+        let status = decoration
+            .map(|decoration| format!("{}{}", decoration.description, decoration.scope()));
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name)
+            let label = match &status {
+                Some(status) => format!("{name}, {status}"),
+                None => name.to_owned(),
+            };
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
         });
-        response.on_hover_text(path.display().to_string())
+        let tooltip = if let Some(status) = status {
+            format!("{}\n{status}", path.display())
+        } else {
+            path.display().to_string()
+        };
+        response.on_hover_text(tooltip)
     }
 
     pub(super) fn file_menu(&mut self, ui: &mut egui::Ui, path: &Path) {

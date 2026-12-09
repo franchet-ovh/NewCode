@@ -76,6 +76,13 @@ fn versions(
             std::iter::once(snapshot.root.join(&c.path))
                 .chain(c.old.as_ref().map(|p| snapshot.root.join(p)))
         }))
+        .chain(
+            snapshot
+                .explorer
+                .keys()
+                .filter(|path| path.to_str().is_none())
+                .cloned(),
+        )
         .chain(review_path.map(|p| snapshot.root.join(p)))
         .map(|p| {
             let v = DiskVersion::read(&p);
@@ -106,7 +113,8 @@ impl GitUi {
                 return;
             }
         }
-        let Some(snapshot) = self.snapshot.clone() else {
+        let (Some(snapshot), Some(workspace)) = (self.snapshot.clone(), self.workspace.clone())
+        else {
             return;
         };
         let runtime = self.runtime.clone();
@@ -167,7 +175,13 @@ impl GitUi {
                         .into(),
                 })
             });
-            let updated = snapshot_at(snapshot.root.clone(), runtime.as_ref(), Some(&paths));
+            // String pathspecs cannot cover non-UTF-8 names shown in Explorer.
+            let scope = snapshot
+                .explorer
+                .keys()
+                .all(|path| path.to_str().is_some())
+                .then_some(paths.as_slice());
+            let updated = snapshot_at(snapshot.root.clone(), &workspace, runtime.as_ref(), scope);
             let metadata = if let Ok(updated) = &updated {
                 metadata_paths(updated, runtime.as_ref())?
             } else {

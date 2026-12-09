@@ -24,6 +24,7 @@ impl EditorApp {
 
     pub(super) fn sidebar_content(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.y = 0.0;
+        let mut reload_explorer = false;
         if matches!(
             self.sidebar_mode,
             SidebarMode::Explorer | SidebarMode::Search
@@ -74,6 +75,7 @@ impl EditorApp {
                         .clicked()
                         {
                             self.explorer_cache.clear();
+                            reload_explorer = true;
                         }
                         if theme::action_button(
                             ui,
@@ -126,6 +128,10 @@ impl EditorApp {
                         }
                     }
                     SidebarMode::Explorer => {
+                        self.git_ui.explorer_visible(ui.ctx(), reload_explorer);
+                        if self.git_ui.take_explorer_changed() {
+                            self.explorer_cache.clear();
+                        }
                         self.explorer_panel(ui);
                     }
                     SidebarMode::Search => {

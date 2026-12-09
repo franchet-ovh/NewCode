@@ -455,11 +455,11 @@ For component filters, use `RUST_LOG`, for example `RUST_LOG=warn,focus_editor::
 
 ## Filesystem refresh and external edits
 
-Explorer caches directory listings. Use **Reload Explorer** in its header to discover external additions or removals; collapsing and expanding a folder also reloads it. File operations inside the editor refresh the listing automatically.
+Explorer caches directory listings. **Reload Explorer** refreshes the listings and Git status. Collapsing and expanding a folder also reloads its listing. Editor file operations and newly discovered Git change paths refresh the listings automatically.
 
 Open files are checked through metadata about once per second, with a new 800–1,200 ms interval each cycle. When a local file changes on disk, **Overwrite** saves the editor contents over the disk version, **Reload** discards unsaved edits and reads the disk version, and **Cancel** keeps editing unchanged. Saving after Cancel asks again if the disk version still differs. Merge conflicting edits manually.
 
-Git's periodic checks cover known modified/staged paths and repository metadata. Newly changed paths are discovered when Source Control opens, through **Refresh repository status**, or after editor saves and file operations. Unchanged checks do not run Git or read file contents; they do not rescan the whole workspace.
+Explorer shows a Git status letter on changed file rows, such as **M** for modified and **N** for untracked. Hover over the row for the status description. Explorer discovers changes when opened and every three seconds while visible. Source Control also discovers changes on open, through **Refresh repository status**, and after editor saves and file operations. The lightweight background checks cover known changed paths and repository metadata.
 
 ## Layout and appearance
 

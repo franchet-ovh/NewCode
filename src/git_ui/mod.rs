@@ -5,6 +5,7 @@ use crate::{
 };
 use actions::{Pending, RefreshReply, Reply, ReviewReply, Ticket};
 use eframe::egui;
+pub(crate) use model::ExplorerDecoration;
 use model::Selection;
 use presentation::{Notice, configure_input_style};
 use repository::Snapshot;
@@ -42,6 +43,10 @@ pub(crate) struct GitUi {
     review_request: Option<Pending<ReviewReply>>,
     refresh_requested: bool,
     refreshed: Option<Instant>,
+    last_discovery: Option<Instant>,
+    explorer_frame: Option<u64>,
+    explorer_changed: bool,
+    explorer_discovery_failed: bool,
     notice: Option<Notice>,
     refresh_error: Option<String>,
     commit: String,
@@ -87,7 +92,11 @@ impl GitUi {
             label.push_str(" · Working…");
         } else if self.refresh_error.is_some() {
             label.push_str(" · Stale");
-        } else if self.refresh.is_some() {
+        } else if self
+            .refresh
+            .as_ref()
+            .is_some_and(|request| request.foreground)
+        {
             label.push_str(" · Refreshing…");
         }
         let mut details = format!(
@@ -122,6 +131,17 @@ impl GitUi {
 
     pub(crate) fn take_open_review_request(&mut self) -> bool {
         std::mem::take(&mut self.open_review_requested)
+    }
+
+    pub(crate) fn explorer_decoration(&self, path: &Path) -> Option<ExplorerDecoration> {
+        if self.explorer_discovery_failed {
+            return None;
+        }
+        self.snapshot.as_ref()?.explorer.get(path).copied()
+    }
+
+    pub(crate) fn take_explorer_changed(&mut self) -> bool {
+        std::mem::take(&mut self.explorer_changed)
     }
 
     pub(crate) fn background_tick(
