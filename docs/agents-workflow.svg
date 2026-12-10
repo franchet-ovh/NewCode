@@ -1,0 +1,177 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1860" height="1642" viewBox="0 0 1860 1642" role="img" aria-labelledby="title desc"><title id="title">Agents Addon workflow from ai:ready to main</title><desc id="desc">Five actor lanes trace planning, approval, implementation, publication, manual or automatic merge, and recovery states.</desc><defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8Z" fill="#43516a"/></marker></defs>
+<rect x="0" y="0" width="1860" height="1642" rx="0" fill="#f5f7fb" stroke="none"/>
+<text x="48" y="59" font-family="Inter, DejaVu Sans, sans-serif" font-size="40" font-weight="750" fill="#172844">Agents Addon workflow</text>
+<text x="49" y="92" font-family="Inter, DejaVu Sans, sans-serif" font-size="21" font-weight="400" fill="#43516a">From an issue tagged ai:ready to a pull request merged into main</text>
+<rect x="48" y="117" width="330" height="66" rx="12" fill="#e9effb" stroke="none"/>
+<text x="63" y="145" font-family="Inter, DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172844">Maintainer</text>
+<text x="63" y="168" font-family="Inter, DejaVu Sans, sans-serif" font-size="12" font-weight="700" fill="#43516a">HUMAN</text>
+<rect x="405" y="117" width="330" height="66" rx="12" fill="#e6f4f3" stroke="none"/>
+<text x="420" y="145" font-family="Inter, DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172844">GitHub addon</text>
+<text x="420" y="168" font-family="Inter, DejaVu Sans, sans-serif" font-size="12" font-weight="700" fill="#43516a">QUEUE AND PUBLICATION CODE</text>
+<rect x="762" y="117" width="330" height="66" rx="12" fill="#eaf1fa" stroke="none"/>
+<text x="777" y="145" font-family="Inter, DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172844">Agents addon</text>
+<text x="777" y="168" font-family="Inter, DejaVu Sans, sans-serif" font-size="12" font-weight="700" fill="#43516a">WORKER AND WORKTREE CODE</text>
+<rect x="1119" y="117" width="330" height="66" rx="12" fill="#f0eafa" stroke="none"/>
+<text x="1134" y="145" font-family="Inter, DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172844">Codex or OpenCode</text>
+<text x="1134" y="168" font-family="Inter, DejaVu Sans, sans-serif" font-size="12" font-weight="700" fill="#43516a">AI AGENT + BUNDLED SKILL</text>
+<rect x="1476" y="117" width="330" height="66" rx="12" fill="#fff1db" stroke="none"/>
+<text x="1491" y="145" font-family="Inter, DejaVu Sans, sans-serif" font-size="21" font-weight="700" fill="#172844">GitHub</text>
+<text x="1491" y="168" font-family="Inter, DejaVu Sans, sans-serif" font-size="12" font-weight="700" fill="#43516a">ISSUES, CI AND MERGE</text>
+<rect x="36" y="199" width="1788" height="31" rx="7" fill="#263853" stroke="none"/>
+<text x="49" y="221" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="700" fill="#ffffff">01   Intake and read-only planning</text>
+<polyline points="378,274 405,274" fill="none" stroke="#43516a" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<polyline points="735,274 762,274" fill="none" stroke="#43516a" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<polyline points="1092,274 1119,274" fill="none" stroke="#43516a" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<polyline points="1284,345 1284,375 735,375" fill="none" stroke="#43516a" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<polyline points="735,408 1476,408" fill="none" stroke="#43516a" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<polyline points="1641,435 1641,446 213,446 213,467" fill="none" stroke="#43516a" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="48" y="246" width="330" height="79" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<rect x="49" y="247" width="328" height="5" rx="2" fill="#e9effb" stroke="none"/>
+<text x="63" y="271" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Queue the issue</text>
+<text x="63" y="294" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Apply ai:ready to an open issue.</text>
+<rect x="405" y="246" width="330" height="99" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<rect x="406" y="247" width="328" height="5" rx="2" fill="#e6f4f3" stroke="none"/>
+<text x="420" y="271" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Poll and check eligibility</text>
+<text x="420" y="294" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Checks about every five minutes.</text>
+<text x="420" y="315" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Skip duplicate jobs and existing PRs.</text>
+<rect x="762" y="246" width="330" height="99" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<rect x="763" y="247" width="328" height="5" rx="2" fill="#eaf1fa" stroke="none"/>
+<text x="777" y="271" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Start a planning job</text>
+<text x="777" y="294" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">preparing → running</text>
+<text x="777" y="315" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">No issue branch or worktree.</text>
+<rect x="1119" y="246" width="330" height="99" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<rect x="1120" y="247" width="328" height="5" rx="2" fill="#f0eafa" stroke="none"/>
+<text x="1134" y="271" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Analyze in Plan mode</text>
+<text x="1134" y="294" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Skill file  plan-issue/SKILL.md</text>
+<text x="1134" y="315" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Return plan, tests, model and effort.</text>
+<rect x="405" y="357" width="330" height="78" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<rect x="406" y="358" width="328" height="5" rx="2" fill="#e6f4f3" stroke="none"/>
+<text x="420" y="382" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Publish the ready plan</text>
+<text x="420" y="405" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">completed → publishing → planned</text>
+<rect x="1476" y="357" width="330" height="78" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<rect x="1477" y="358" width="328" height="5" rx="2" fill="#fff1db" stroke="none"/>
+<text x="1491" y="382" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Plan comment and labels</text>
+<text x="1491" y="405" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">ai:model:&lt;id&gt; and ai:level:&lt;id&gt;</text>
+<rect x="48" y="467" width="330" height="82" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<rect x="49" y="468" width="328" height="5" rx="2" fill="#e9effb" stroke="none"/>
+<text x="63" y="492" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Review and approve</text>
+<text x="63" y="515" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Apply ai:validated after reviewing.</text>
+<text x="63" y="536" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Keep one supported model and effort.</text>
+<rect x="36" y="562" width="1788" height="31" rx="7" fill="#263853" stroke="none"/>
+<text x="49" y="584" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="700" fill="#ffffff">02   Implementation and pull request publication</text>
+<polyline points="213,549 213,602 570,602 570,616" fill="none" stroke="#43516a" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<polyline points="735,648 762,648" fill="none" stroke="#43516a" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<polyline points="1092,648 1119,648" fill="none" stroke="#43516a" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<polyline points="1284,724 1284,745 735,745" fill="none" stroke="#43516a" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<polyline points="735,792 1476,792" fill="none" stroke="#43516a" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="405" y="616" width="330" height="108" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<rect x="406" y="617" width="328" height="5" rx="2" fill="#e6f4f3" stroke="none"/>
+<text x="420" y="641" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Dispatch validated work</text>
+<text x="420" y="664" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Require a planned job and open issue.</text>
+<text x="420" y="685" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Validate settings and worker capacity.</text>
+<text x="420" y="706" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Validated issues have queue priority.</text>
+<rect x="762" y="616" width="330" height="108" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<rect x="763" y="617" width="328" height="5" rx="2" fill="#eaf1fa" stroke="none"/>
+<text x="777" y="641" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Prepare isolated worktree</text>
+<text x="777" y="664" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">preparing → running</text>
+<text x="777" y="685" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Branch  ai/issue-&lt;number&gt;</text>
+<text x="777" y="706" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">ai:running during execution.</text>
+<rect x="1119" y="616" width="330" height="108" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<rect x="1120" y="617" width="328" height="5" rx="2" fill="#f0eafa" stroke="none"/>
+<text x="1134" y="641" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Implement and validate</text>
+<text x="1134" y="664" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Skill file  solve-issue/SKILL.md</text>
+<text x="1134" y="685" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Context  issue description + saved plan.</text>
+<text x="1134" y="706" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Return ready with checks and PR text.</text>
+<rect x="405" y="736" width="330" height="100" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<rect x="406" y="737" width="328" height="5" rx="2" fill="#e6f4f3" stroke="none"/>
+<text x="420" y="761" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Publish the verified change</text>
+<text x="420" y="784" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">completed → publishing → published</text>
+<text x="420" y="805" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Recheck eligibility, commit and push.</text>
+<rect x="1476" y="736" width="330" height="100" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<rect x="1477" y="737" width="328" height="5" rx="2" fill="#fff1db" stroke="none"/>
+<text x="1491" y="761" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Open a non-draft PR</text>
+<text x="1491" y="784" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">PR includes validation and Closes #issue.</text>
+<text x="1491" y="805" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">GitHub runs checks on the PR head.</text>
+<rect x="36" y="850" width="1788" height="31" rx="7" fill="#263853" stroke="none"/>
+<text x="49" y="872" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="700" fill="#ffffff">03   Review, merge, and cleanup</text>
+<polyline points="1641,836 1641,892 213,892 213,908" fill="none" stroke="#43516a" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<polyline points="378,944 405,944" fill="none" stroke="#43516a" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)" stroke-dasharray="6 5"/>
+<polyline points="735,944 1476,944" fill="none" stroke="#43516a" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<polyline points="213,1009 213,1030 1459,1030 1459,980 1476,980" fill="none" stroke="#43516a" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<polyline points="1641,1009 1641,1040 570,1040 570,1049" fill="none" stroke="#43516a" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<polyline points="735,1091 762,1091" fill="none" stroke="#43516a" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="48" y="908" width="330" height="101" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<rect x="49" y="909" width="328" height="5" rx="2" fill="#e9effb" stroke="none"/>
+<text x="63" y="933" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Choose how to merge</text>
+<text x="63" y="956" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Review and merge manually, or</text>
+<text x="63" y="977" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">apply ai:automerge for addon handling.</text>
+<rect x="405" y="908" width="330" height="101" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<rect x="406" y="909" width="328" height="5" rx="2" fill="#e6f4f3" stroke="none"/>
+<text x="420" y="933" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Monitor opted-in PR</text>
+<text x="420" y="956" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">published → merging</text>
+<text x="420" y="977" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Wait for CI, then request squash merge.</text>
+<text x="420" y="998" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Other eligible jobs can still start.</text>
+<rect x="1476" y="908" width="330" height="101" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<rect x="1477" y="909" width="328" height="5" rx="2" fill="#fff1db" stroke="none"/>
+<text x="1491" y="933" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">GitHub merges into main</text>
+<text x="1491" y="956" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Enforce required checks, protections</text>
+<text x="1491" y="977" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">and any merge queue. A merged PR</text>
+<text x="1491" y="998" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">closes its linked issue.</text>
+<rect x="405" y="1049" width="330" height="85" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<rect x="406" y="1050" width="328" height="5" rx="2" fill="#e6f4f3" stroke="none"/>
+<text x="420" y="1074" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">GitHub addon confirms merge</text>
+<text x="420" y="1097" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Checks the merged head and CI result.</text>
+<text x="420" y="1118" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">merging → merged after safe cleanup.</text>
+<rect x="762" y="1049" width="330" height="85" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<rect x="763" y="1050" width="328" height="5" rx="2" fill="#eaf1fa" stroke="none"/>
+<text x="777" y="1074" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Agents checks the worktree</text>
+<text x="777" y="1097" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Remove only if clean and head matches.</text>
+<text x="777" y="1118" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Keep changed worktrees for inspection.</text>
+<rect x="36" y="1152" width="1788" height="31" rx="7" fill="#263853" stroke="none"/>
+<text x="49" y="1174" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="700" fill="#ffffff">04   Wait states, recovery, and retry paths</text>
+<rect x="48" y="1203" width="330" height="183" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<text x="62" y="1229" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Queue waits</text>
+<text x="62" y="1253" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Paused queue, unavailable harness,</text>
+<text x="62" y="1274" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">missing plan or invalid labels → wait</text>
+<text x="62" y="1295" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">for prerequisites. No free slot → retry</text>
+<text x="62" y="1316" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">on a later poll. Duplicate job or PR →</text>
+<text x="62" y="1337" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">skip new dispatch.</text>
+<rect x="405" y="1203" width="330" height="183" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<text x="419" y="1229" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Clarification loop</text>
+<text x="419" y="1253" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">needs_input → job waits for a reply.</text>
+<text x="419" y="1274" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">GitHub addon posts question and sets</text>
+<text x="419" y="1295" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">ai:asking. Original launcher replies.</text>
+<text x="419" y="1316" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Addon clears label and resumes saved</text>
+<text x="419" y="1337" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">session once a worker is available.</text>
+<text x="419" y="1358" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Manual retry can supply the answer.</text>
+<rect x="762" y="1203" width="330" height="183" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<text x="776" y="1229" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Worker recovery</text>
+<text x="776" y="1253" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Agent result blocked or worker error</text>
+<text x="776" y="1274" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">→ blocked. User stop → cancelled.</text>
+<text x="776" y="1295" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Stale job after shutdown → interrupted.</text>
+<text x="776" y="1316" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Inspect job, then Retry / resume.</text>
+<text x="776" y="1337" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Changed worktree after validation →</text>
+<text x="776" y="1358" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">re-run coding and checks.</text>
+<rect x="1119" y="1203" width="330" height="183" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<text x="1133" y="1229" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Merge repair loop</text>
+<text x="1133" y="1253" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Conflict, behind base, or failed CI</text>
+<text x="1133" y="1274" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">→ wait for worker slot → preparing</text>
+<text x="1133" y="1295" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">→ running → completed → publishing.</text>
+<text x="1133" y="1316" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Agent repairs in retained worktree.</text>
+<text x="1133" y="1337" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">GitHub addon updates the same PR</text>
+<text x="1133" y="1358" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">and resumes monitoring.</text>
+<rect x="1476" y="1203" width="330" height="183" rx="12" fill="#ffffff" stroke="#b3bfd1"/>
+<text x="1490" y="1229" font-family="Inter, DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#172844">Merge exits</text>
+<text x="1490" y="1253" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Pending CI or mergeability → poll.</text>
+<text x="1490" y="1274" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Remove ai:automerge → published</text>
+<text x="1490" y="1295" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">for an unmerged PR. Cancel submitted</text>
+<text x="1490" y="1316" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">merge requests separately on GitHub.</text>
+<text x="1490" y="1337" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Closed PR, API error, or repair limit</text>
+<text x="1490" y="1358" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">→ blocked. Inspect and retry.</text>
+<rect x="48" y="1413" width="1758" height="166" rx="12" fill="#e9eef6" stroke="none"/>
+<text x="65" y="1444" font-family="Inter, DejaVu Sans, sans-serif" font-size="19" font-weight="700" fill="#172844">Reading the states</text>
+<text x="65" y="1472" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Job states appear in the Agents panel. Worker results are ready, needs_input, and blocked. Labels such as ai:ready, ai:validated, and ai:automerge are GitHub signals.</text>
+<text x="65" y="1493" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Planning and implementation have separate job records. A ready worker result becomes completed before GitHub publication. Publication can stop in blocked and be retried.</text>
+<text x="65" y="1514" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Merge monitor retries repairs up to three times. If merged checks fail, or safe worktree cleanup fails, the addon retains the worktree and reports blocked.</text>
+<text x="65" y="1535" font-family="Inter, DejaVu Sans, sans-serif" font-size="15" font-weight="400" fill="#172844">Skills supply instructions to the AI agent. The GitHub addon owns GitHub writes and publication. Passive merge monitoring uses no worker slot.</text>
+</svg>
