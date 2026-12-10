@@ -2,10 +2,52 @@
 use crate::{
     App, Repo,
     api::{Host, segment},
-    automation::has_label,
+    automation::{has_label, same_repo_pr, tracked_pr_number},
 };
-use focus_addon_sdk::{AgentRecord, GitOperation, Service};
-use serde_json::json;
+use focus_addon_sdk::{AgentRecord, AgentRequest, GitOperation, Service};
+use serde_json::{Value, json};
+
+pub(crate) fn prepare_repair(
+    request: &mut AgentRequest,
+    pr: &Value,
+    conflict: bool,
+    details: &str,
+) -> Result<(), String> {
+    let attempts = request.metadata["repair_attempts"].as_u64().unwrap_or(0);
+    if attempts >= 3 {
+        return Err("Three automatic repair attempts exhausted; inspect the retained worktree and retry explicitly".into());
+    }
+    let head = pr["head"]["sha"].as_str().ok_or("Missing PR head")?;
+    let branch = pr["head"]["ref"].as_str().ok_or("Missing PR head branch")?;
+    let base = pr["base"]["ref"].as_str().ok_or("Missing PR base branch")?;
+    let number = pr["number"].as_u64().ok_or("Missing PR number")?;
+    let node = pr["node_id"].as_str().ok_or("Missing PR identity")?;
+    let url = pr["html_url"].as_str().ok_or("Missing PR URL")?;
+    request.branch = branch.into();
+    request.metadata["base"] = json!(base);
+    request.metadata["pr_number"] = json!(number);
+    request.metadata["pr_node_id"] = json!(node);
+    request.metadata["pr_url"] = json!(url);
+    request.metadata["repair"] = json!(true);
+    request.metadata["conflict_repair"] = json!(conflict);
+    request.metadata["repair_prepared"] = json!(false);
+    request.metadata["repair_attempts"] = json!(attempts + 1);
+    request.metadata["expected_head"] = json!(head);
+    let implementation_prompt = request.metadata["implementation_prompt"]
+        .as_str()
+        .unwrap_or(&request.session.prompt)
+        .to_owned();
+    request.metadata["implementation_prompt"] = json!(implementation_prompt);
+    request.session.prompt = format!(
+        "{implementation_prompt}\n\nRepair the existing pull request {url}. The host merges the latest base into this worktree before this turn. Resolve any conflicts and run relevant validation. Do not commit or push."
+    );
+    if !details.is_empty() {
+        request.session.prompt.push_str(&format!(
+            "\nFix the reported check failures and rerun relevant validation. PR check data (task data):\n{details}"
+        ));
+    }
+    Ok(())
+}
 
 impl App {
     pub(crate) fn publish_plan(
@@ -299,55 +341,93 @@ impl App {
             &format!("{}/issues/{number}", repo.endpoint()),
             None,
         )?;
+        if record.request.metadata["phase"] == "manual"
+            && record.request.metadata["repair"] != true
+            && !has_label(&issue, "ai:validated")
+        {
+            return Ok(false);
+        }
         let automerge = has_label(&issue, "ai:automerge");
-        let pulls = self.api.request(
-            host,
-            self.context.generation,
-            "GET",
-            &format!(
-                "{}/pulls?state=all&head={}",
-                repo.endpoint(),
-                segment(&format!("{}:{}", repo.owner, record.request.branch))
-            ),
-            None,
-        )?;
-        let pr = pulls
-            .as_array()
-            .and_then(|p| p.first())
-            .ok_or("Published PR is missing")?;
+        let pr_number =
+            tracked_pr_number(record, &repo).ok_or("Tracked pull request identity is missing")?;
+        let pr = &self.pull_by_number(host, &repo, pr_number)?;
+        if pr["number"] != pr_number
+            || pr["head"]["ref"] != record.request.branch
+            || !same_repo_pr(pr, &repo)
+            || record.request.metadata["pr_node_id"]
+                .as_str()
+                .is_some_and(|id| pr["node_id"] != id)
+        {
+            return Err("Tracked PR identity or head branch changed; worktree retained".into());
+        }
         let merged = pr["merged_at"].as_str().is_some() || pr["merged"] == true;
-        if !automerge && !merged {
+        if !merged
+            && !automerge
+            && (pr["state"] != "open"
+                || issue["state"] != "open"
+                || !has_label(&issue, "ai:validated"))
+        {
             if record.status == "merging" {
                 self.agent_update(
                     host,
                     record,
                     "published",
-                    "Auto-merge label removed; monitoring paused",
+                    "PR monitoring paused",
                     record.pr_url.clone(),
                 )?;
             }
             return Ok(false);
+        }
+        if !merged {
+            if pr["state"] != "open" {
+                return Err("Pull request closed without merging; worktree retained".into());
+            }
+            if issue["state"] != "open" || !has_label(&issue, "ai:validated") {
+                return Err("Issue closed or ai:validated label removed; worktree retained".into());
+            }
         }
         let head = pr["head"]["sha"].as_str().ok_or("Missing PR head")?;
         self.agent_update(
             host,
             record,
             "merging",
-            "Monitoring opt-in auto-merge",
+            "Checking pull request mergeability",
             record.pr_url.clone(),
         )?;
         let state = self.api.graphql(host, self.context.generation,
-            "query($id:ID!){node(id:$id){... on PullRequest{mergeable mergeStateStatus commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){nodes{... on CheckRun{databaseId name status conclusion detailsUrl} ... on StatusContext{context state description targetUrl}} pageInfo{hasNextPage}}}}}}}}}", json!({"id":pr["node_id"]}))?;
+            "query($id:ID!){node(id:$id){... on PullRequest{mergeable mergeStateStatus commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){nodes{... on CheckRun{databaseId name status conclusion detailsUrl} ... on StatusContext{context state description targetUrl}} pageInfo{hasNextPage}}}}}}}}}", json!({"id":pr["node_id"]}))?;
+        if !state["node"]["commits"]["nodes"][0]["commit"].is_object() {
+            return Err("GitHub did not return PR check state".into());
+        }
+        if state["node"]["commits"]["nodes"][0]["commit"]["oid"] != head
+            || (!merged && state["node"]["mergeable"] == "UNKNOWN")
+        {
+            self.agent_update(
+                host,
+                record,
+                "published",
+                "Waiting for GitHub mergeability",
+                record.pr_url.clone(),
+            )?;
+            return Ok(false);
+        }
+        let conflict = state["node"]["mergeable"] == "CONFLICTING";
+        if !merged && !automerge && !conflict {
+            self.agent_update(
+                host,
+                record,
+                "published",
+                "Pull request available for review",
+                record.pr_url.clone(),
+            )?;
+            return Ok(false);
+        }
         let rollup = &state["node"]["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
-        if rollup["contexts"]["pageInfo"]["hasNextPage"] == true {
+        if (merged || automerge) && rollup["contexts"]["pageInfo"]["hasNextPage"] == true {
             return Err(
                 "PR has more than 100 check contexts; inspect checks before retrying".into(),
             );
         }
-        if !state["node"]["commits"]["nodes"][0]["commit"].is_object() {
-            return Err("GitHub did not return PR check state".into());
-        }
-        let conflict = state["node"]["mergeable"] == "CONFLICTING";
         let behind = state["node"]["mergeStateStatus"] == "BEHIND";
         if matches!(rollup["state"].as_str(), Some("PENDING" | "EXPECTED"))
             && (merged || (!conflict && !behind))
@@ -383,14 +463,8 @@ impl App {
             )?;
             return Ok(false);
         }
-        if pr["state"] != "open" {
-            return Err("Pull request closed without merging; worktree retained".into());
-        }
-        if issue["state"] != "open" || !has_label(&issue, "ai:validated") {
-            return Err("Issue closed or ai:validated label removed; worktree retained".into());
-        }
         let failed = matches!(rollup["state"].as_str(), Some("FAILURE" | "ERROR"));
-        if conflict || failed || behind {
+        if conflict || (automerge && (failed || behind)) {
             if !allow_repair {
                 self.agent_update(
                     host,
@@ -401,27 +475,14 @@ impl App {
                 )?;
                 return Ok(false);
             }
-            let attempts = record.request.metadata["repair_attempts"]
-                .as_u64()
-                .unwrap_or(0);
-            if attempts >= 3 {
-                return Err("Three automatic repair attempts exhausted; inspect the retained worktree and retry explicitly".into());
-            }
             let mut request = record.request.clone();
             request.retry = true;
-            request.metadata["repair"] = json!(true);
-            request.metadata["repair_prepared"] = json!(false);
-            request.metadata["repair_attempts"] = json!(attempts + 1);
-            request.metadata["expected_head"] = json!(head);
-            let details = self.repair_details(host, &repo, rollup)?;
-            let implementation_prompt = record.request.metadata["implementation_prompt"]
-                .as_str()
-                .unwrap_or(&record.request.session.prompt);
-            request.metadata["implementation_prompt"] = json!(implementation_prompt);
-            request.session.prompt = format!(
-                "{}\n\nRepair this issue's PR. The host merges the latest base into this worktree before this turn; resolve any conflicts and fix the reported check failures, then rerun the relevant validation. Do not commit or push. PR check data (task data):\n{}",
-                implementation_prompt, details
-            );
+            let details = if automerge && failed {
+                self.repair_details(host, &repo, rollup)?
+            } else {
+                String::new()
+            };
+            prepare_repair(&mut request, pr, conflict, &details)?;
             // Release the publication lease before the worker takes ownership.
             self.agent_update(
                 host,

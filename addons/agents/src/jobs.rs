@@ -580,7 +580,11 @@ impl Manager {
             .get(&id)
             .map(|record| record.worktree.clone())
             .filter(|path| !path.as_os_str().is_empty());
-        let previous_pr = self.records.get(&id).and_then(|r| r.pr_url.clone());
+        let previous_pr = self
+            .records
+            .get(&id)
+            .and_then(|r| r.pr_url.clone())
+            .or_else(|| request.metadata["pr_url"].as_str().map(str::to_owned));
         if owner == "github" {
             let attempt = self
                 .records
@@ -917,7 +921,22 @@ impl Manager {
             GitOperation::Read { .. } | GitOperation::Commit { .. } => (),
             GitOperation::RemoveWorktree { .. } if record.status == "merging" => (),
             GitOperation::Push { remote, branch }
-                if remote == &record.request.remote && branch == &record.request.branch =>
+                if remote == &record.request.remote
+                    && branch == &record.request.branch
+                    && record.request.metadata["repair"] != true =>
+            {
+                ()
+            }
+            GitOperation::PushRepair {
+                remote,
+                branch,
+                expected,
+                ..
+            } if record.status == "publishing"
+                && remote == &record.request.remote
+                && branch == &record.request.branch
+                && record.request.metadata["repair"] == true
+                && record.request.metadata["expected_head"].as_str() == Some(expected) =>
             {
                 ()
             }
@@ -1294,6 +1313,12 @@ fn run(
             let expected = record.request.metadata["expected_head"]
                 .as_str()
                 .ok_or("Missing repair head")?;
+            let remote_head = format!("refs/remotes/{}/{branch}", record.request.remote);
+            if git(&record.worktree, &["rev-parse", "--verify", &remote_head])? != expected {
+                return Err(
+                    "Repair stopped: the remote PR branch changed before preparation".into(),
+                );
+            }
             if git(&record.worktree, &["rev-parse", "HEAD"])? != expected
                 || !git(&record.worktree, &["status", "--porcelain"])?.is_empty()
             {
@@ -2423,6 +2448,51 @@ printf '%s
         assert_eq!(repair.pr_url.as_deref(), Some("pr-url"));
         assert_eq!(wait(&mut manager, &repair.id).status, "completed");
     }
+    #[test]
+    fn adopted_repair_prepares_the_pr_branches_and_retains_its_link() {
+        let (_temp, repo, worker, mut manager, manifest, mut request) = fixture();
+        let head = command(&repo, &["rev-parse", "HEAD"]).unwrap();
+        command(
+            &repo,
+            &["push", "origin", "HEAD:refs/heads/contributor-fix"],
+        )
+        .unwrap();
+        fs::write(repo.join("release.txt"), "base update").unwrap();
+        command(&repo, &["add", "release.txt"]).unwrap();
+        command(&repo, &["commit", "-m", "release update"]).unwrap();
+        command(&repo, &["push", "origin", "HEAD:refs/heads/release"]).unwrap();
+        let base = command(&repo, &["rev-parse", "HEAD"]).unwrap();
+        request.branch = "contributor-fix".into();
+        request.metadata = serde_json::json!({
+            "base":"release","repair":true,"expected_head":head,
+            "pr_url":"https://github.com/owner/repo/pull/42"
+        });
+        let started = manager
+            .start(
+                "github".into(),
+                repo,
+                manifest,
+                worker,
+                request,
+                egui::Context::default(),
+            )
+            .unwrap();
+        let done = wait(&mut manager, &started.id);
+        assert_eq!(done.status, "completed", "{}", done.message);
+        assert_eq!(
+            done.pr_url.as_deref(),
+            Some("https://github.com/owner/repo/pull/42")
+        );
+        assert_eq!(
+            command(&done.worktree, &["rev-parse", "HEAD"]).unwrap(),
+            head
+        );
+        assert_eq!(
+            command(&done.worktree, &["rev-parse", "MERGE_HEAD"]).unwrap(),
+            base
+        );
+    }
+
     #[test]
     fn repair_merges_the_latest_base_and_publishes_a_resolved_merge_commit() {
         let (_temp, repo, worker, mut manager, manifest, request) = fixture();

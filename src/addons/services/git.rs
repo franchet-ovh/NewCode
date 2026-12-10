@@ -273,6 +273,53 @@ pub(in crate::addons) fn execute_for_branch(
         }
         let pushing = matches!(&operation, GitOperation::Push { .. });
         match operation {
+            GitOperation::PushRepair {
+                remote,
+                branch,
+                expected,
+                url,
+            } => {
+                if expected_branch != Some(branch.as_str()) || fingerprint.is_none() {
+                    return Err("Repair publication requires a validated agent worktree".into());
+                }
+                valid_branch(workspace, runtime, &branch)?;
+                if push_url(workspace, runtime, &remote)? != url {
+                    return Err("Repair push destination changed; worktree retained".into());
+                }
+                let head = git(workspace, runtime, &["rev-parse", "HEAD"])?;
+                let head = head.trim();
+                if head == expected
+                    || !matches!(expected.len(), 40 | 64)
+                    || !expected.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    || git(
+                        workspace,
+                        runtime,
+                        &[
+                            "--no-replace-objects",
+                            "merge-base",
+                            "--is-ancestor",
+                            &expected,
+                            head,
+                        ],
+                    )
+                    .is_err()
+                {
+                    return Err("Repair must advance the original PR head by fast-forward".into());
+                }
+                // Compare the old ref atomically. The pinned source above is a strict
+                // descendant, so the lease cannot authorize a non-fast-forward update.
+                let reference = format!("refs/heads/{branch}");
+                let args = vec![
+                    "push".into(),
+                    format!("--force-with-lease={reference}:{expected}"),
+                    "--no-follow-tags".into(),
+                    "--recurse-submodules=no".into(),
+                    "--".into(),
+                    url.clone(),
+                    format!("{head}:{reference}"),
+                ];
+                authenticated_git(manifest, workspace, runtime, &args, &url)
+            }
             GitOperation::PublishRebased {
                 remote,
                 branch,
@@ -562,6 +609,59 @@ mod publication_tests {
         );
         assert!(!reply.ok);
         assert!(reply.output.contains("changed after validation"));
+    }
+
+    #[test]
+    fn repair_push_requires_the_exact_remote_head_and_a_fast_forward() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let remote = temp.path().join("remote.git");
+        std::fs::create_dir(&repo).unwrap();
+        let command = |args: &[&str]| git(&repo, None, args).unwrap().trim().to_owned();
+        command(&["init", "-b", "job"]);
+        command(&["config", "user.name", "Agent test"]);
+        command(&["config", "user.email", "agent@example.test"]);
+        command(&["commit", "--allow-empty", "-m", "root"]);
+        let root = command(&["rev-parse", "HEAD"]);
+        command(&["commit", "--allow-empty", "-m", "PR"]);
+        let original = command(&["rev-parse", "HEAD"]);
+        let remote_path = remote.to_str().unwrap();
+        command(&["clone", "--bare", ".", remote_path]);
+        command(&["remote", "add", "origin", remote_path]);
+        command(&["commit", "--allow-empty", "-m", "repair"]);
+        let repaired = command(&["rev-parse", "HEAD"]);
+        let fingerprint = focus_addon_support::agent::worktree_fingerprint(&repo).unwrap();
+        let push = |expected: &str| {
+            execute_for_branch(
+                &Manifest::default(),
+                &repo,
+                None,
+                GitOperation::PushRepair {
+                    remote: "origin".into(),
+                    branch: "job".into(),
+                    expected: expected.into(),
+                    url: remote_path.into(),
+                },
+                Some("job"),
+                Some(&fingerprint),
+            )
+        };
+        let remote_ref = "refs/heads/job";
+        let remote_head = || git(&remote, None, &["rev-parse", remote_ref]).unwrap();
+        git(&remote, None, &["update-ref", remote_ref, &root]).unwrap();
+        assert!(!push(&original).ok);
+        assert_eq!(remote_head().trim(), root);
+        git(&remote, None, &["update-ref", "-d", remote_ref]).unwrap();
+        assert!(!push(&original).ok);
+        assert!(git(&remote, None, &["rev-parse", "--verify", remote_ref]).is_err());
+        git(&remote, None, &["update-ref", remote_ref, &original]).unwrap();
+        let reply = push(&original);
+        assert!(reply.ok, "{}", reply.output);
+        assert_eq!(remote_head().trim(), repaired);
+        command(&["reset", "--hard", &original]);
+        let reply = push(&repaired);
+        assert!(!reply.ok && reply.output.contains("fast-forward"));
+        assert_eq!(remote_head().trim(), repaired);
     }
 
     #[test]

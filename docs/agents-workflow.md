@@ -19,14 +19,15 @@ Agents asks the GitHub addon for eligible issues in the selected repository, que
 | Add `ai:validated` once you approve the plan. Keep exactly one supported model label and one supported thinking label. `ai:level:default` selects the backend default. | A separate implementation job creates an isolated worktree on branch `ai/issue-<number>` and runs the implementation and checks in a session on the Codex or OpenCode addon server. In a Dev Container, the server and worktree run inside the container. |
 | Review the pull request. | When implementation returns a ready result, the GitHub addon verifies eligibility, commits and pushes the work, and opens a non-draft PR with validation details and `Closes #<number>`. Keep the issue open and retain `ai:validated` through publication. |
 
-Validated issues take priority, with the oldest eligible issue first within each stage. The queue checks retained job records and existing PRs for the issue branch to avoid duplicates. Adding `ai:validated` before the planning job reaches `planned` leaves the issue waiting. For manual dispatch, open the GitHub issue details and choose **Run unattended in an isolated worktree (Agents)** with an implementation mode.
+Validated issues take priority, with the oldest eligible issue first within each stage. The queue checks retained job records, the conventional issue branch, and GitHub-linked PRs to avoid duplicates. A fresh implementation waits for its planning job to reach `planned`. For manual dispatch, open the GitHub issue details and choose **Run unattended in an isolated worktree (Agents)** with an implementation mode.
 
 ## Clarifications and merge
 
 - **Workflow labels.** The GitHub addon applies `ai:running` during job execution and removes it when execution stops. After successful implementation and publication, the issue drops out of the addon’s issue list. The open GitHub issue can still be viewed on GitHub, and the Agents panel retains the job under **Show finished jobs**.
 - **Clarification.** The GitHub addon posts the question and applies `ai:asking`. Reply on the issue using the account that queued the phase through `ai:ready` or `ai:validated`, or the GitHub account connected when you started a manual isolated job. The addon checks every five minutes and uses the first subsequent comment from that account. It clears `ai:asking` and resumes the saved session when the worker is available. If the launcher’s account was unavailable, enter the reply in **Additional instructions for retry (optional)** and click **Retry / resume**.
 
-- **Merge.** Review and merge the PR yourself, or add `ai:automerge` to opt into automatic squash merge once GitHub checks and protections permit it. Automatic repair can reuse the retained worktree and update the same PR. After three unsuccessful automatic repair attempts, recover the job explicitly.
+- **Conflict repair.** Keep the issue open with `ai:validated`. Agents can repair a conflict on the tracked PR or adopt a single open same-repository PR and use its head and base branches. Resolve ambiguous PR links and fork heads manually. The host checks the PR and issue again before pushing a verified fast-forward repair. Stale heads and permission failures retain the worktree for recovery. Three automatic repair attempts are allowed.
+- **Merge.** Review and merge the PR yourself, or add `ai:automerge` to opt into automatic squash merge once GitHub checks and protections permit it. This label also enables repairs for failed checks and branches that are behind.
 
 ## Find where an issue stopped
 
