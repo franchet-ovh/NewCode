@@ -1,7 +1,8 @@
 mod jobs;
 use egui;
 use focus_addon_sdk::{
-    AgentCall, AgentEnvironment, AgentGitContext, AgentRecord, Service, ServiceReply,
+    AgentCall, AgentEnvironment, AgentGitContext, AgentRecord, AgentTaskSummary, Service,
+    ServiceReply,
 };
 use focus_addon_support::{
     agent::Lease,
@@ -254,6 +255,12 @@ impl Panel for App {
                 Service::Agents => {
                     serde_json::to_string(&self.jobs.records.values().collect::<Vec<_>>())
                         .map_err(|e| e.to_string())
+                }
+                Service::AgentTaskSummary => {
+                    let workspace = call.workspace.as_deref().ok_or("Open a workspace first")?;
+                    let summary =
+                        AgentTaskSummary::for_workspace(self.jobs.records.values(), workspace);
+                    serde_json::to_string(&summary).map_err(|e| e.to_string())
                 }
                 Service::StartAgent { request } => {
                     let workspace = if request.retry {
@@ -678,5 +685,52 @@ mod tests {
         );
         assert!(reply.ok);
         assert_eq!(reply.output, "[]");
+    }
+
+    #[test]
+    fn task_summary_counts_only_records_from_the_requested_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let environment = AgentEnvironment {
+            root: root.path().join("agents"),
+            ..Default::default()
+        };
+        let mut app = App::default();
+        app.environment(environment.clone()).unwrap();
+        for (id, status, workspace) in [
+            ("a", "running", "/one"),
+            ("b", "preparing", "/one"),
+            ("c", "completed", "/one"),
+            ("d", "completed", "/one"),
+            ("e", "unrecognized private status", "/one"),
+            ("f", "running", "/two"),
+        ] {
+            let mut record = job(id, status, "private task description");
+            record.workspace = workspace.into();
+            jobs::save(&environment.root, &record).unwrap();
+            app.jobs.records.insert(record.id.clone(), record);
+        }
+        let mut summary = |workspace: &str| {
+            let reply = app.service(
+                AgentCall {
+                    owner: "focus-editor".into(),
+                    workspace: Some(workspace.into()),
+                    service: Service::AgentTaskSummary,
+                    environment: environment.clone(),
+                },
+                &egui::Context::default(),
+            );
+            assert!(reply.ok);
+            serde_json::from_str::<serde_json::Value>(&reply.output).unwrap()
+        };
+        assert_eq!(
+            summary("/one"),
+            serde_json::json!({"total": 5, "running": 1, "by_status": {
+                "running": 1, "preparing": 1, "completed": 2, "other": 1
+            }})
+        );
+        assert_eq!(
+            summary("/empty"),
+            serde_json::json!({"total": 0, "running": 0, "by_status": {}})
+        );
     }
 }

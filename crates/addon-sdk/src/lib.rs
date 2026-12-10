@@ -537,6 +537,7 @@ pub enum Service {
 
     /// Addon-owned isolated issue jobs; credentials stay in host services.
     Agents,
+    AgentTaskSummary,
     StartAgent {
         request: AgentRequest,
     },

@@ -285,6 +285,18 @@ fn separate_server_launches_and_reattaches_persistent_editors() {
     .unwrap();
     let mut server = Gateway::start(root);
     assert_eq!(server.get("/api/workspaces").as_array().unwrap().len(), 2);
+    wait(|| {
+        server
+            .get("/api/workspaces")
+            .as_array()?
+            .iter()
+            .find(|workspace| workspace["id"] == a_workspace_id)
+            .filter(|workspace| {
+                workspace["task_summaries"][&a_id]
+                    == json!({"total": 0, "running": 0, "by_status": {}})
+            })
+            .map(|_| ())
+    });
     assert_eq!(
         server
             .client

@@ -173,15 +173,22 @@ impl Host {
     }
     fn tick(&mut self) {
         self.runtime.tick();
-        self.registration.update(
-            self.runtime.renderer.title(),
-            self.runtime.renderer.workspace(),
-        );
+        self.refresh_registration();
         if self.last_save.elapsed() > Duration::from_secs(10) {
             self.runtime.renderer.save();
             self.last_save = Instant::now();
         }
     }
+
+    fn refresh_registration(&mut self) {
+        let renderer = &self.runtime.renderer;
+        self.registration.update(
+            renderer.title(),
+            renderer.workspace(),
+            renderer.task_summary(),
+        );
+    }
+
     fn handle(&mut self, mut request: Request) {
         if header(&request, "Host") != Some(self.host.as_str()) {
             respond(request, 403, "text/plain", "Invalid host", false);
@@ -367,10 +374,7 @@ impl Host {
             }
             _ => respond(request, 404, "text/plain", "Not found", false),
         }
-        self.registration.update(
-            self.runtime.renderer.title(),
-            self.runtime.renderer.workspace(),
-        );
+        self.refresh_registration();
     }
 }
 impl Drop for Host {

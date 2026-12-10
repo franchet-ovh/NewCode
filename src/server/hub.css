@@ -18,6 +18,13 @@ main { flex:1; min-width:0; height:100%; } iframe { width:100%; height:100%; bor
 .workspace small { font-size:11px; color:var(--muted); margin:4px 0; }
 .workspace-state { font-size:11px; color:var(--muted); margin-right:8px; }
 .workspace button { font-size:12px; }
+.workspace-session { margin-top:8px; }
+.workspace-open { display:flex; align-items:center; gap:10px; }
+.workspace-running,.workspace-task-statuses { color:var(--muted); font-size:11px; }
+.workspace-running { flex:1; min-width:0; }
+.workspace-task-statuses:not(:empty) { display:grid; gap:2px; margin-top:4px; }
+.task-gauge { display:grid; grid-template-columns:1fr auto minmax(30px, 30%); align-items:center; gap:6px; }
+.task-gauge meter { width:100%; height:12px; }
 .workspace-error,#action-error,#add-error,#stop-error { color:var(--error); font-size:12px; overflow-wrap:anywhere; }
 dialog h2 { margin-top:0; } dialog label { display:block; margin-bottom:8px; }
 dialog input { width:100%; }
