@@ -233,17 +233,12 @@ impl Drop for Stage {
     }
 }
 
-pub(super) fn prepare(
+fn stage_executable(
     manifest: &Manifest,
-    context: &Context,
-    cancel: &Arc<AtomicBool>,
+    runtime: &Runtime,
+    cancel: &AtomicBool,
     progress: impl Fn(String),
-) -> Result<(Command, Context, Handle), String> {
-    let runtime: Runtime = context
-        .runtime
-        .clone()
-        .ok_or("Missing container runtime")?
-        .into();
+) -> Result<(String, String, PathBuf), String> {
     progress("Detecting container platform…".into());
     let info = checked(
         runtime.command("sh").args([
@@ -394,6 +389,38 @@ printf '%s\n' "${XDG_CACHE_HOME:-$home/.cache}"
         )?;
         guard.path = None;
     }
+    Ok((executable, cache.to_owned(), directory))
+}
+
+pub(super) fn session_deletion_command(
+    manifest: &Manifest,
+    runtime: &Runtime,
+    cwd: &Path,
+) -> Result<Command, String> {
+    let cwd = runtime.container_path(cwd)?;
+    let cwd = cwd.to_str().ok_or("Unsupported container worktree path")?;
+    let (executable, _, _) = stage_executable(manifest, runtime, &AtomicBool::new(false), |_| {})?;
+    let mut command = runtime.command("sh");
+    command.args([
+        "-c",
+        r#"set -eu; home=$(getent passwd "$(id -u)" | cut -d: -f6); [ -n "$home" ] || home=$HOME; HOME=$home; export HOME; cd -- "$1"; shift; exec "$@""#,
+        "addon-session-cleanup", cwd, &executable, "--agent-delete-sessions",
+    ]);
+    Ok(command)
+}
+
+pub(super) fn prepare(
+    manifest: &Manifest,
+    context: &Context,
+    cancel: &Arc<AtomicBool>,
+    progress: impl Fn(String),
+) -> Result<(Command, Context, Handle), String> {
+    let runtime: Runtime = context
+        .runtime
+        .clone()
+        .ok_or("Missing container runtime")?
+        .into();
+    let (executable, cache, directory) = stage_executable(manifest, &runtime, cancel, progress)?;
     let launch = checked(
         runtime.command("sh").args([
             "-c",

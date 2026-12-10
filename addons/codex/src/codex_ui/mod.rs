@@ -4,6 +4,7 @@ use egui;
 use messages::{Message, PendingRequest};
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::Path, time::Instant};
+mod agents;
 mod catalog;
 mod composer;
 mod conversation;
@@ -22,6 +23,7 @@ mod tests;
 
 pub(crate) struct CodexUi {
     server: Option<AppServer>,
+    agent_jobs: HashMap<String, agents::Job>,
     pub(crate) launch_security: LaunchSecurity,
     session_full_access: bool,
     input: String,
@@ -57,6 +59,7 @@ impl Default for CodexUi {
     fn default() -> Self {
         Self {
             server: None,
+            agent_jobs: HashMap::new(),
             launch_security: LaunchSecurity::default(),
             session_full_access: false,
             input: String::new(),
@@ -186,6 +189,7 @@ impl CodexUi {
     }
     pub(crate) fn tick(&mut self, cwd: Option<&Path>, ctx: &egui::Context) {
         self.process_events(cwd);
+        self.progress_agent_jobs();
         self.schedule_usage(ctx);
     }
 

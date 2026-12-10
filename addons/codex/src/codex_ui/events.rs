@@ -16,7 +16,9 @@ impl CodexUi {
             .map(AppServer::drain)
             .unwrap_or_default();
         for event in events {
-            self.handle_event(event, cwd);
+            if !self.handle_agent_event(&event) {
+                self.handle_event(event, cwd);
+            }
         }
     }
     pub(super) fn handle_event(&mut self, event: Value, cwd: Option<&Path>) {

@@ -1,11 +1,11 @@
 //! Addon-owned background jobs. Providers implement the worker protocol in their addon.
 use egui;
 use focus_addon_sdk::{
-    AgentCheckpoint, AgentRecord, AgentRequest, AgentWorkerEvent, AgentWorkerInput, GitOperation,
-    Manifest, Service, ServiceReply,
+    AgentCheckpoint, AgentRecord, AgentRequest, AgentSessionCommand, AgentSessionUpdate,
+    AgentWorkerEvent, AgentWorkerInput, GitOperation, Manifest, Service, ServiceReply,
 };
 use focus_addon_support::agent::{self as services, Lease, Worker, worktree_fingerprint};
-use focus_addon_support::host::Host;
+use focus_addon_support::{host::Host, runtime::Runtime};
 use std::{
     collections::BTreeMap,
     fs,
@@ -454,6 +454,11 @@ impl Manager {
             .get(&id)
             .map(|r| r.session_history.clone())
             .unwrap_or_default();
+        let previous_worktree = self
+            .records
+            .get(&id)
+            .map(|record| record.worktree.clone())
+            .filter(|path| !path.as_os_str().is_empty());
         let previous_pr = self.records.get(&id).and_then(|r| r.pr_url.clone());
         if owner == "github" {
             let attempt = self
@@ -486,7 +491,7 @@ impl Manager {
             worktree: if planning {
                 PathBuf::new()
             } else {
-                root.join("worktrees").join(&id)
+                previous_worktree.unwrap_or_else(|| root.join("worktrees").join(&id))
             },
             request,
             status: "preparing".into(),
@@ -808,6 +813,194 @@ fn scrub_result(mut result: focus_addon_sdk::AgentResult) -> focus_addon_sdk::Ag
     result
 }
 
+struct SharedSession<'a> {
+    host: &'a Host,
+    assistant: String,
+    workspace: PathBuf,
+    job: String,
+    finished: bool,
+}
+
+impl SharedSession<'_> {
+    fn service(&self, command: AgentSessionCommand) -> Service {
+        Service::AgentSession {
+            assistant: self.assistant.clone(),
+            workspace: self.workspace.clone(),
+            job: self.job.clone(),
+            command,
+        }
+    }
+
+    fn call(
+        &self,
+        command: AgentSessionCommand,
+        cancel: &AtomicBool,
+        started: Instant,
+    ) -> Result<String, String> {
+        let reply = self.host.request(self.service(command));
+        loop {
+            check_session_deadline(cancel, started)?;
+            match reply.recv_timeout(Duration::from_millis(100)) {
+                Ok(reply) if reply.ok => return Ok(reply.output),
+                Ok(reply) => return Err(reply.output),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("Shared harness connection closed".into());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+            }
+        }
+    }
+}
+
+impl Drop for SharedSession<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.host
+                .request(self.service(AgentSessionCommand::Release));
+        }
+    }
+}
+
+fn cancel_shared(
+    session: &mut SharedSession<'_>,
+    record: &mut AgentRecord,
+    update: &impl Fn(&AgentRecord),
+) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut command = AgentSessionCommand::Cancel;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let reply = session
+            .host
+            .request(session.service(command))
+            .recv_timeout(remaining);
+        let Ok(reply) = reply else { break };
+        let Ok(reply) = serde_json::from_str::<AgentSessionUpdate>(&reply.output) else {
+            break;
+        };
+        for event in reply.events {
+            if let Some(thread) = event.session_id {
+                record.remember_session(thread);
+                update(record);
+            }
+        }
+        if reply.finished.is_some() {
+            session.finished = true;
+            break;
+        }
+        command = AgentSessionCommand::Poll;
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn check_session_deadline(cancel: &AtomicBool, started: Instant) -> Result<(), String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Cancelled; worktree retained".into());
+    }
+    if started.elapsed() > Duration::from_secs(3600) {
+        return Err("Agent exceeded its one-hour limit; worktree retained".into());
+    }
+    Ok(())
+}
+
+fn apply_worker_event(record: &mut AgentRecord, event: AgentWorkerEvent) -> Result<(), String> {
+    if let Some(detail) = event.diagnostic.as_deref().and_then(services::diagnostic) {
+        record.diagnostic = Some(detail);
+    }
+    if let Some(message) = event.message {
+        record.message = services::scrub(&message, None).chars().take(8192).collect();
+    }
+    if let Some(session) = event.session_id {
+        record.remember_session(session);
+    }
+    if let Some(result) = event.result {
+        record.result = Some(scrub_result(services::validate(result)?));
+    }
+    Ok(())
+}
+
+fn finish_job(record: &mut AgentRecord, planning: bool) -> Result<(), String> {
+    let result = record
+        .result
+        .as_ref()
+        .ok_or("Assistant did not return a structured result")?;
+    record.status = match result.status.as_str() {
+        "ready" => "completed",
+        "needs_input" => "needs_input",
+        _ => "blocked",
+    }
+    .into();
+    record.message = services::scrub(&result.summary, None);
+    if record.status == "completed" && !planning {
+        record.tree_fingerprint = Some(worktree_fingerprint(&record.worktree)?);
+    }
+    Ok(())
+}
+
+fn container_worktree(
+    runtime: &Runtime,
+    record: &AgentRecord,
+    host_common: &Path,
+) -> Result<PathBuf, String> {
+    let container_common = runtime.container_path(host_common)?;
+    let parent = host_common.join("focus-agent-worktrees");
+    if parent.is_symlink() {
+        return Err("Agent worktree parent cannot be a symbolic link".into());
+    }
+    let path = parent.join(&record.id);
+    if path.is_symlink() {
+        return Err("Agent worktree cannot be a symbolic link".into());
+    }
+    let translated = container_common
+        .join("focus-agent-worktrees")
+        .join(&record.id);
+    let common = runtime
+        .command("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !common.status.success()
+        || Path::new(String::from_utf8_lossy(&common.stdout).trim()) != container_common
+    {
+        return Err("The Dev Container must mount the repository and its Git metadata at the workspace path".into());
+    }
+    let probe = tempfile::NamedTempFile::new_in(host_common)
+        .map_err(|error| format!("Cannot verify the shared Git metadata mount: {error}"))?;
+    let probe_path = runtime.container_path(probe.path())?;
+    let visible = runtime
+        .command("test")
+        .arg("-f")
+        .arg(&probe_path)
+        .status()
+        .map_err(|error| error.to_string())?;
+    let writable = runtime
+        .command("test")
+        .arg("-w")
+        .arg(&container_common)
+        .status()
+        .map_err(|error| error.to_string())?;
+    if !visible.success() || !writable.success() {
+        return Err("The Dev Container needs a writable mount of the host Git metadata".into());
+    }
+    if !path.exists() {
+        for mut command in [Command::new("git"), runtime.command("git")] {
+            let help = command
+                .current_dir(&record.workspace)
+                .args(["worktree", "add", "-h"])
+                .output()
+                .map_err(|error| error.to_string())?;
+            if !String::from_utf8_lossy(&help.stdout).contains("--relative-paths")
+                && !String::from_utf8_lossy(&help.stderr).contains("--relative-paths")
+            {
+                return Err("Container worktrees require Git with relative worktree support on the host and in the Dev Container".into());
+            }
+        }
+    }
+    if runtime.host_path(&translated)? != path {
+        return Err("The container worktree cannot be mapped back to the host repository".into());
+    }
+    Ok(path)
+}
+
 fn run(
     root: &Path,
     record: &mut AgentRecord,
@@ -828,8 +1021,44 @@ fn run(
             .result()
             .map(|s| s.trim().into())
     };
+    let started = Instant::now();
+    let mut shared = if matches!(record.request.assistant.as_str(), "codex" | "opencode") {
+        Some(SharedSession {
+            host: host.ok_or("Shared harness sessions require an updated editor host")?,
+            assistant: record.request.assistant.clone(),
+            workspace: record.workspace.clone(),
+            job: record.id.clone(),
+            finished: false,
+        })
+    } else {
+        None
+    };
+    let runtime: Option<Runtime> = match &shared {
+        Some(session) => {
+            serde_json::from_str(&session.call(AgentSessionCommand::Reserve, cancel, started)?)
+                .map_err(|error| error.to_string())?
+        }
+        None => None,
+    };
     let planning = record.request.session.selection.mode == "plan";
-    let branch = &record.request.branch;
+    let resume = (!planning || record.request.metadata["workflow_resumed_from"].is_u64())
+        .then(|| record.session_id.clone())
+        .flatten();
+    let runtime_file = root
+        .join("jobs")
+        .join(&record.id)
+        .join("session-runtime.json");
+    if shared.is_some() && record.session_ids().next().is_some() {
+        let saved: Option<Runtime> = match fs::read(&runtime_file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string())?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.to_string()),
+        };
+        if saved != runtime {
+            return Err("Reconnect the original host workspace or Dev Container to resume the retained session".into());
+        }
+    }
+    let branch = record.request.branch.clone();
     if !planning {
         // Fetches and worktree setup can update shared Git refs.
         let _repository = loop {
@@ -841,32 +1070,70 @@ fn run(
             }
             thread::sleep(Duration::from_millis(25));
         };
-        git(&record.workspace, &["check-ref-format", "--branch", branch])?;
+        git(
+            &record.workspace,
+            &["check-ref-format", "--branch", &branch],
+        )?;
+        if let Some(runtime) = &runtime {
+            let common = git(
+                &record.workspace,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?;
+            let target = container_worktree(runtime, record, Path::new(&common))?;
+            if record.worktree != target {
+                if record.worktree.exists() {
+                    return Err("The retained worktree is outside this Dev Container; reopen its original runtime before retrying".into());
+                }
+                if target.exists() {
+                    return Err("An untracked container worktree already exists for this issue; inspect it before retrying".into());
+                }
+                record.worktree = target;
+                save(root, record)?;
+                update(record);
+            }
+        }
         if let Some(base) = record.request.metadata["base"].as_str() {
             fetch(host, manifest, record, base, cancel)?;
         }
-        fetch(host, manifest, record, branch, cancel)?;
+        fetch(host, manifest, record, &branch, cancel)?;
         if !record.worktree.exists() {
-            fs::create_dir_all(record.worktree.parent().unwrap()).map_err(|e| e.to_string())?;
             let reference = format!("{}/{}", record.request.remote, branch);
-            let path = record
-                .worktree
-                .to_str()
-                .ok_or("Unsupported worktree path")?;
-            if git(
+            let branch_exists = git(
                 &record.workspace,
                 &["show-ref", "--verify", &format!("refs/heads/{branch}")],
             )
-            .is_ok()
-            {
-                git(&record.workspace, &["worktree", "add", path, branch])?;
+            .is_ok();
+            let mut args = vec!["worktree", "add"];
+            let container_path;
+            let path = if let Some(runtime) = &runtime {
+                let relative = record
+                    .worktree
+                    .strip_prefix(&runtime.host_workspace)
+                    .map_err(|_| "Worktree is outside the Dev Container workspace")?;
+                container_path = runtime.workspace_folder.join(relative);
+                args.push("--relative-paths");
+                &container_path
             } else {
-                git(
-                    &record.workspace,
-                    &["worktree", "add", "--track", "-b", branch, path, &reference],
-                )?;
+                fs::create_dir_all(record.worktree.parent().unwrap())
+                    .map_err(|error| error.to_string())?;
+                &record.worktree
+            };
+            let path = path.to_str().ok_or("Unsupported worktree path")?;
+            if branch_exists {
+                args.extend([path, &branch]);
+            } else {
+                args.extend(["--track", "-b", &branch, path, &reference]);
             }
-        } else if git(&record.worktree, &["branch", "--show-current"])? != *branch {
+            if let Some(runtime) = &runtime {
+                let mut command = runtime.command("git");
+                command.args(args);
+                services::run_cancelled(command, None, None, Some(cancel)).result()?;
+                runtime.container_path(&record.worktree)?;
+                git(&record.worktree, &["rev-parse", "--show-toplevel"])?;
+            } else {
+                git(&record.workspace, &args)?;
+            }
+        } else if git(&record.worktree, &["branch", "--show-current"])? != branch {
             return Err("Existing worktree has a different branch".into());
         }
         if record.request.metadata["repair"].as_bool() == Some(true)
@@ -935,12 +1202,7 @@ fn run(
             roots.push(mac_cache);
         }
     }
-    let resume = if !planning || record.request.metadata["workflow_resumed_from"].is_u64() {
-        record.session_id.clone()
-    } else {
-        None
-    };
-    let input = AgentWorkerInput {
+    let mut input = AgentWorkerInput {
         settings,
         session_name: if resume.is_none() {
             issue_session_name(record)
@@ -953,6 +1215,72 @@ fn run(
         skill,
         session: record.request.session.clone(),
     };
+    if let Some(session) = shared.as_mut() {
+        let (cwd, skill_text) = if let Some(runtime) = &runtime {
+            input.writable_roots = input
+                .writable_roots
+                .iter()
+                .filter_map(|path| runtime.container_path(path).ok())
+                .collect();
+            (
+                runtime.container_path(working_directory)?,
+                Some(record.request.skill.clone()),
+            )
+        } else {
+            (working_directory.clone(), None)
+        };
+        let mut runtime_state = tempfile::NamedTempFile::new_in(runtime_file.parent().unwrap())
+            .map_err(|error| error.to_string())?;
+        serde_json::to_writer(&mut runtime_state, &runtime).map_err(|error| error.to_string())?;
+        runtime_state
+            .persist(&runtime_file)
+            .map_err(|error| error.to_string())?;
+        if let Err(error) = session.call(
+            AgentSessionCommand::Start {
+                cwd,
+                input: Box::new(input),
+                skill_text,
+            },
+            cancel,
+            started,
+        ) {
+            cancel_shared(session, record, update);
+            return Err(error);
+        }
+        record.status = "running".into();
+        eprintln!("INFO Job {} session started", record.request.key);
+        record.message = if planning {
+            "Planning issue in read-only mode"
+        } else {
+            "Coding and testing in isolated worktree"
+        }
+        .into();
+        update(record);
+        let result = (|| {
+            loop {
+                let reply: AgentSessionUpdate = serde_json::from_str(&session.call(
+                    AgentSessionCommand::Poll,
+                    cancel,
+                    started,
+                )?)
+                .map_err(|error| error.to_string())?;
+                for event in reply.events {
+                    apply_worker_event(record, event)?;
+                    update(record);
+                }
+                if let Some(result) = reply.finished {
+                    session.finished = true;
+                    result?;
+                    return finish_job(record, planning);
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        })();
+        if result.is_err() && !session.finished {
+            cancel_shared(session, record, update);
+        }
+        return result;
+    }
     let mut command = Command::new(executable);
     command
         .arg("--agent-worker")
@@ -991,18 +1319,7 @@ fn run(
     let started = Instant::now();
     loop {
         for event in events.try_iter() {
-            if let Some(detail) = event.diagnostic.as_deref().and_then(services::diagnostic) {
-                record.diagnostic = Some(detail);
-            }
-            if let Some(message) = event.message {
-                record.message = services::scrub(&message, None).chars().take(8192).collect();
-            }
-            if let Some(session) = event.session_id {
-                record.remember_session(session);
-            }
-            if let Some(result) = event.result {
-                record.result = Some(scrub_result(services::validate(result)?));
-            }
+            apply_worker_event(record, event)?;
             update(record);
         }
         if cancel.load(Ordering::SeqCst) || started.elapsed() > Duration::from_secs(3600) {
@@ -1026,15 +1343,7 @@ fn run(
             }
             // stdout closes after the worker exits. Drain the final result before deciding success.
             while let Ok(event) = events.recv_timeout(Duration::from_secs(1)) {
-                if let Some(detail) = event.diagnostic.as_deref().and_then(services::diagnostic) {
-                    record.diagnostic = Some(detail);
-                }
-                if let Some(session) = event.session_id {
-                    record.remember_session(session);
-                }
-                if let Some(result) = event.result {
-                    record.result = Some(scrub_result(services::validate(result)?));
-                }
+                apply_worker_event(record, event)?;
             }
             if !status.success() {
                 if let Some(result) = &record.result {
@@ -1044,21 +1353,7 @@ fn run(
                     "Assistant worker exited with {status}; inspect the retained worktree and session"
                 ));
             }
-            let result = record
-                .result
-                .as_ref()
-                .ok_or("Assistant did not return a structured result")?;
-            record.status = match result.status.as_str() {
-                "ready" => "completed",
-                "needs_input" => "needs_input",
-                _ => "blocked",
-            }
-            .into();
-            record.message = services::scrub(&result.summary, None);
-            if record.status == "completed" && !planning {
-                record.tree_fingerprint = Some(worktree_fingerprint(&record.worktree)?);
-            }
-            return Ok(());
+            return finish_job(record, planning);
         }
         thread::sleep(Duration::from_millis(100));
     }

@@ -335,6 +335,26 @@ pub fn plan_schema() -> serde_json::Value {
         .push(serde_json::json!("selection"));
     value
 }
+/// Materialize a host-owned job's skill in the container addon storage.
+pub fn materialize_remote_skill(
+    storage: &std::path::Path,
+    job: &str,
+    input: &mut AgentWorkerInput,
+    text: Option<String>,
+) -> Result<(), String> {
+    let Some(text) = text else { return Ok(()) };
+    if job.is_empty() || !job.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Invalid shared agent job ID".into());
+    }
+    let directory = storage.join("agent-jobs").join(job);
+    let skill = directory.join("skills/solve-issue/SKILL.md");
+    std::fs::create_dir_all(skill.parent().unwrap()).map_err(|error| error.to_string())?;
+    std::fs::write(&skill, text).map_err(|error| error.to_string())?;
+    input.directory = directory;
+    input.skill = skill;
+    Ok(())
+}
+
 pub fn prompt(input: &AgentWorkerInput) -> String {
     if input.session.selection.mode == "plan" {
         return format!(

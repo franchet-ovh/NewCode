@@ -58,8 +58,16 @@ fn capture_stderr(mut stream: impl Read) -> String {
     String::from_utf8_lossy(&tail).into_owned()
 }
 
+pub(crate) fn request_session_name(
+    server: &mut AppServer,
+    thread_id: &str,
+    name: &str,
+) -> Result<u64, String> {
+    server.request("thread/name/set", json!({"threadId":thread_id,"name":name}))
+}
+
 fn set_session_name(server: &mut AppServer, thread_id: &str, name: &str) -> Result<(), String> {
-    let request = server.request("thread/name/set", json!({"threadId":thread_id,"name":name}))?;
+    let request = request_session_name(server, thread_id, name)?;
     server.wait_for_response(request, Duration::from_secs(5))
 }
 
@@ -79,14 +87,14 @@ fn name_implementation_session(thread_id: &str, name: &str) -> Result<(), String
     set_session_name(&mut server, thread_id, name)
 }
 
-fn naming_diagnostic() -> AgentWorkerEvent {
+pub(crate) fn naming_diagnostic() -> AgentWorkerEvent {
     AgentWorkerEvent {
         diagnostic: Some("Codex could not set the issue session name".into()),
         ..Default::default()
     }
 }
 
-fn plan_turn(input: &AgentWorkerInput, thread: &str) -> Value {
+pub(crate) fn plan_turn(input: &AgentWorkerInput, thread: &str) -> Value {
     json!({"threadId":thread,"approvalPolicy":"never","sandboxPolicy":{"type":"readOnly"},
         "collaborationMode":{"mode":"plan","settings":{"model":input.session.selection.model,
             "reasoning_effort":input.session.selection.reasoning,"developer_instructions":null}},

@@ -14,6 +14,15 @@ pub trait Panel {
         ServiceReply::error("unsupported", "This addon does not provide agent services")
     }
 
+    fn agent_session(
+        &mut self,
+        _job: String,
+        _command: focus_addon_sdk::AgentSessionCommand,
+        _ctx: &egui::Context,
+    ) -> Result<focus_addon_sdk::AgentSessionUpdate, String> {
+        Err("Update the selected harness to use shared agent sessions".into())
+    }
+
     fn persistent_state(&self) -> Option<serde_json::Value> {
         None
     }
@@ -90,6 +99,15 @@ pub fn run(mut panel: impl Panel) -> Result<(), String> {
                 bridge.generation(generation);
                 panel.context(context, &ctx);
             }
+            Some("context.reactivated") => {
+                if let Some(next) = message.params.as_ref().and_then(serde_json::Value::as_u64) {
+                    generation = next;
+                    bridge.generation(generation);
+                    last_state.clear();
+                    last_capabilities = None;
+                    last_data = None;
+                }
+            }
             Some("context.changed") => {
                 last_state.clear();
                 last_capabilities = None;
@@ -117,6 +135,34 @@ pub fn run(mut panel: impl Panel) -> Result<(), String> {
                     };
                     write_message(&mut output, &Message::response(id, reply))
                         .map_err(|e| e.to_string())?;
+                }
+            }
+            Some("assistant.agent.cancel") => {
+                if let Ok(job) = serde_json::from_value(message.params.unwrap_or_default()) {
+                    let _ = panel.agent_session(
+                        job,
+                        focus_addon_sdk::AgentSessionCommand::Release,
+                        &ctx,
+                    );
+                }
+            }
+            Some("assistant.agent") => {
+                if let Some(id) = message.id {
+                    let result = serde_json::from_value::<(
+                        String,
+                        focus_addon_sdk::AgentSessionCommand,
+                    )>(message.params.unwrap_or_default())
+                    .map_err(|error| error.to_string())
+                    .and_then(|(job, command)| panel.agent_session(job, command, &ctx))
+                    .and_then(|update| {
+                        serde_json::to_string(&update).map_err(|error| error.to_string())
+                    });
+                    let reply = match result {
+                        Ok(json) => ServiceReply::success(json),
+                        Err(error) => ServiceReply::error("agent", error),
+                    };
+                    write_message(&mut output, &Message::response(id, reply))
+                        .map_err(|error| error.to_string())?;
                 }
             }
             Some("agents.call") => {

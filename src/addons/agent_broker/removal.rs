@@ -1,5 +1,5 @@
 //! Guarded cleanup across addon and editor ownership boundaries.
-use crate::addons::{packages, process, services};
+use crate::addons::{container, packages, process, services};
 use focus_addon_sdk::{AgentRecord, AgentSessionDeletion, Manifest};
 use focus_addon_support::agent::{Lease, issue_deletion, issue_key, job_id};
 use serde_json::Value;
@@ -65,9 +65,27 @@ pub(in crate::addons) fn delete_issue(
         } else {
             root
         };
-        let mut command = Command::new(directory.join(&manifest.executable));
-        command.arg("--agent-delete-sessions").current_dir(cwd);
-        process::restrict_credentials(&mut command, manifest);
+        let runtime_file = root
+            .join("jobs")
+            .join(&record.id)
+            .join("session-runtime.json");
+        let runtime: Option<crate::dev_container::Runtime> = match fs::read(&runtime_file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string())?,
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error.to_string()),
+        };
+        let command = if let Some(runtime) = &runtime {
+            container::session_deletion_command(manifest, runtime, cwd).map_err(|error| {
+                format!(
+                    "Reconnect the original Dev Container to delete its saved sessions: {error}"
+                )
+            })?
+        } else {
+            let mut command = Command::new(directory.join(&manifest.executable));
+            command.arg("--agent-delete-sessions").current_dir(cwd);
+            process::restrict_credentials(&mut command, manifest);
+            command
+        };
         let source = record
             .workspace
             .is_dir()
@@ -288,20 +306,35 @@ impl Worktree {
         workspace: Option<&Path>,
     ) -> Result<Self, String> {
         let id = &record.id;
-        let worktrees = root.join("worktrees");
+        let default_parent = root.join("worktrees");
+        let parent = if record.worktree == default_parent.join(id) {
+            default_parent
+        } else {
+            let common = git(
+                &record.workspace,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?;
+            let common = PathBuf::from(common.trim());
+            if !common.starts_with(&record.workspace) || reject_symlink(&common).is_err() {
+                return Err("Invalid agent worktree path".into());
+            }
+            common.join("focus-agent-worktrees")
+        };
         if !valid_job_id(id)
-            || record.worktree != worktrees.join(id)
+            || record.worktree != parent.join(id)
             || reject_symlink(&record.worktree).is_err()
-            || reject_symlink(&worktrees).is_err()
+            || reject_symlink(&parent).is_err()
         {
             return Err("Invalid agent worktree path".into());
         }
-        // Git and the editor registry use canonical paths. The worktree itself may be gone.
-        let path = root
-            .canonicalize()
-            .map_err(|error| error.to_string())?
-            .join("worktrees")
-            .join(id);
+        let path = if parent.exists() {
+            parent
+                .canonicalize()
+                .map_err(|error| error.to_string())?
+                .join(id)
+        } else {
+            record.worktree.clone()
+        };
         if workspace.is_some_and(|workspace| workspace.starts_with(&path)) {
             return Err("Close editors using this worktree before removing the job; save any unsaved changes first".into());
         }
