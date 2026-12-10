@@ -157,3 +157,34 @@ fn status_bar_reserves_its_full_height_and_keeps_text_visible() {
         }
     }
 }
+
+#[test]
+fn glacier_appearance_keeps_activity_icons_visible_in_each_state() {
+    let ctx = egui::Context::default();
+    theme::apply(&ctx, theme::Appearance::Glacier);
+    let colors = theme::palette(&ctx);
+    let mut button = egui::Rect::NOTHING;
+    for (selected, hovered, expected_foreground) in [
+        (false, false, colors.activity_text),
+        (true, false, colors.text),
+        (false, true, colors.text),
+    ] {
+        let input = egui::RawInput {
+            events: hovered
+                .then(|| egui::Event::PointerMoved(button.center()))
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let output = crate::test_frame(&ctx, input, |root| {
+            egui::CentralPanel::default().show(root, |ui| {
+                button = theme::nav_button(ui, theme::Icon::Folder, selected, "Explorer").rect;
+            });
+        });
+        let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+        assert!(primitives.iter().any(|primitive| {
+            matches!(&primitive.primitive, egui::epaint::Primitive::Mesh(mesh)
+                if mesh.vertices.iter().any(|vertex| vertex.color == expected_foreground))
+        }));
+    }
+}

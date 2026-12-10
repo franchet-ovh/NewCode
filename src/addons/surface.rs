@@ -324,6 +324,53 @@ mod tests {
         assert_eq!(host.panel_entries()[0].0, "second-tool");
     }
     #[test]
+    fn appearance_switch_updates_an_open_addon_surface() {
+        use egui::Color32;
+        use theme::Appearance;
+        let editor = egui::Context::default();
+        let addon = egui::Context::default();
+        let mut surface = Surface::default();
+        for (sequence, (appearance, panel)) in [
+            (Appearance::Light, Color32::from_rgb(0xf3, 0xf6, 0xf8)),
+            (Appearance::Glacier, Color32::from_rgb(0xf8, 0xfa, 0xfc)),
+            (Appearance::Linen, Color32::from_rgb(0xf8, 0xf6, 0xf1)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            theme::apply(&editor, appearance);
+            assert_eq!(editor.global_style().visuals.panel_fill, panel);
+            let input = Input {
+                generation: 1,
+                sequence: sequence as u64,
+                input: egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                pixels_per_point: 1.0,
+                theme: Some(theme::current(&editor)),
+            };
+            let input = serde_json::from_slice(&serde_json::to_vec(&input).unwrap()).unwrap();
+            let frame = focus_addon_support::surface::render(&addon, input, "ready".into(), |ui| {
+                assert_eq!(theme::colors(ui).panel, panel);
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.label("Open addon");
+                });
+            });
+            assert!(
+                frame
+                    .meshes
+                    .iter()
+                    .any(|(_, mesh)| { mesh.vertices.iter().any(|vertex| vertex.color == panel) })
+            );
+            surface.accept(&editor, frame).unwrap();
+        }
+    }
+
+    #[test]
     fn workspace_changes_retain_textures_but_clear_old_content() {
         let ctx = egui::Context::default();
         let mut host = Surface::default();
