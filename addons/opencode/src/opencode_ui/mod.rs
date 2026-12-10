@@ -65,6 +65,7 @@ struct Answers {
 
 pub(crate) struct OpenCodeUi {
     server: Option<Server>,
+    agent_sessions: std::collections::BTreeSet<String>,
     workspace: PathBuf,
     input: String,
     composer_input_height: f32,
@@ -102,6 +103,7 @@ impl Default for OpenCodeUi {
     fn default() -> Self {
         Self {
             server: None,
+            agent_sessions: Default::default(),
             workspace: PathBuf::new(),
             input: String::new(),
             composer_input_height: 80.0,
@@ -158,6 +160,14 @@ impl OpenCodeUi {
             self.agent = agent.into();
         }
     }
+    pub(crate) fn set_agent_sessions(&mut self, sessions: std::collections::BTreeSet<String>) {
+        self.agent_sessions = sessions;
+    }
+
+    pub(crate) fn agent_connection(&self, cwd: &Path) -> Option<Server> {
+        self.server.as_ref()?.connect(cwd)
+    }
+
     pub(crate) fn start(&mut self, cwd: Option<&Path>, ctx: egui::Context) {
         log::info!("start requested");
         if self.server.is_some() {

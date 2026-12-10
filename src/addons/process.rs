@@ -73,6 +73,8 @@ impl Drop for Launch {
 }
 
 pub(super) struct Process {
+    pub(super) context: Context,
+    snapshot_generation: Arc<std::sync::atomic::AtomicU64>,
     active: Option<Launch>,
     preparing: Option<Receiver<Result<Launch, String>>>,
     cancelled: Arc<AtomicBool>,
@@ -107,6 +109,9 @@ impl Process {
         context.persistent_state = super::persistence::load(&context);
         let snapshot = super::persistence::path(&context);
         let generation = context.generation;
+        let snapshot_generation = Arc::new(std::sync::atomic::AtomicU64::new(generation));
+        let reader_generation = snapshot_generation.clone();
+        let process_context = context.clone();
         let worker_cancel = cancelled.clone();
         let worker_retiring = retiring.clone();
         let worker_ctx = ctx.clone();
@@ -178,9 +183,11 @@ impl Process {
                     };
                     let finished = event.is_err();
                     if let Ok(message) = &event {
-                        if let Err(error) =
-                            super::persistence::accept(&snapshot, generation, message)
-                        {
+                        if let Err(error) = super::persistence::accept(
+                            &snapshot,
+                            reader_generation.load(Ordering::Relaxed),
+                            message,
+                        ) {
                             log::warn!("Cannot save addon snapshot: {error}");
                         }
                         if message.method.as_deref() == Some("state.changed") {
@@ -248,6 +255,8 @@ impl Process {
             (Some(launch()?), None, Some(Instant::now()))
         };
         Ok(Self {
+            context: process_context,
+            snapshot_generation,
             active,
             preparing,
             cancelled,
@@ -261,6 +270,16 @@ impl Process {
             last_tick: Instant::now(),
         })
     }
+    pub(super) fn reactivate(&mut self, generation: u64) -> Result<(), String> {
+        let previous = self.snapshot_generation.swap(generation, Ordering::Relaxed);
+        if let Err(error) = self.send(Message::notification("context.reactivated", generation)) {
+            self.snapshot_generation.store(previous, Ordering::Relaxed);
+            return Err(error);
+        }
+        self.context.generation = generation;
+        Ok(())
+    }
+
     pub fn send(&self, message: Message) -> Result<(), String> {
         self.sender
             .try_send(message)

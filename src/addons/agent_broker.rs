@@ -7,6 +7,10 @@ use std::time::Instant;
 #[derive(Default)]
 pub(super) struct Broker {
     next: u64,
+    session_next: u64,
+    sessions: BTreeMap<(u64, String), (String, u64)>,
+    session_pending: BTreeMap<u64, SessionCall>,
+    parked: BTreeMap<u64, (String, Process)>,
     pending: BTreeMap<u64, Pending>,
     pub(super) published: String,
     github_parallelism: Option<(u64, u64, usize)>,
@@ -22,7 +26,319 @@ struct Pending {
     incarnation: u64,
     started: Instant,
 }
+struct SessionCall {
+    pending: Pending,
+    reservation: Option<String>,
+}
+impl Broker {
+    pub(super) fn has_sessions(&self, incarnation: u64) -> bool {
+        self.sessions
+            .values()
+            .any(|(_, target)| *target == incarnation)
+    }
+    pub(super) fn park(&mut self, id: String, incarnation: u64, process: Process) {
+        self.parked.insert(incarnation, (id, process));
+    }
+
+    pub(super) fn reattach(&mut self, id: &str, context: &Context) -> Option<(u64, Process)> {
+        let (&incarnation, (_, process)) =
+            self.parked.iter_mut().find(|(_, (addon, process))| {
+                addon == id
+                    && process.context.workspace == context.workspace
+                    && process.context.runtime == context.runtime
+                    && process.context.storage == context.storage
+                    && process.context.state == context.state
+            })?;
+        process.reactivate(context.generation).ok()?;
+        self.parked
+            .remove(&incarnation)
+            .map(|(_, process)| (incarnation, process))
+    }
+}
 impl Addons {
+    pub(super) fn route_agent_session(&mut self, task: Task, ctx: &egui::Context) {
+        use focus_addon_sdk::AgentSessionCommand::{Release, Reserve};
+        let result = (|| {
+            if task.addon != "agents"
+                || !self.entries.iter().any(|entry| {
+                    entry.manifest.id == "agents"
+                        && entry.incarnation == task.process_generation
+                        && entry.enabled
+                        && entry.process.is_some()
+                })
+            {
+                return Err("Shared harness sessions are restricted to Agents".to_owned());
+            }
+            let Service::AgentSession {
+                assistant,
+                workspace,
+                job,
+                command,
+            } = &task.call.service
+            else {
+                unreachable!()
+            };
+            let key = (task.process_generation, job.clone());
+            let mut reservation = None;
+            let (incarnation, process) = if matches!(command, Reserve) {
+                if self
+                    .context
+                    .workspace
+                    .as_deref()
+                    .and_then(|path| path.canonicalize().ok())
+                    .as_ref()
+                    != Some(workspace)
+                {
+                    return Err("Open the job's original workspace and reconnect its harness before retrying".into());
+                }
+                if self.agent_broker.sessions.contains_key(&key) {
+                    return Err("The job already owns a harness session".into());
+                }
+                if !self.entries.iter().any(|entry| {
+                    entry.manifest.id == *assistant
+                        && entry.enabled
+                        && entry.manifest.background_agents
+                }) || self.installation_pending(assistant)
+                {
+                    return Err("Enable the selected harness in Addons first".into());
+                }
+                self.activate(assistant.clone(), ctx);
+                let entry = self
+                    .entries
+                    .iter()
+                    .find(|entry| entry.manifest.id == *assistant)
+                    .unwrap();
+                reservation = Some(
+                    serde_json::to_string(&self.context.runtime)
+                        .map_err(|error| error.to_string())?,
+                );
+                (entry.incarnation, entry.process.as_ref())
+            } else {
+                let (target, incarnation) = self
+                    .agent_broker
+                    .sessions
+                    .get(&key)
+                    .ok_or("The job's harness session has closed")?;
+                if target != assistant {
+                    return Err("The job's selected harness changed".into());
+                }
+                let process = self
+                    .entries
+                    .iter()
+                    .find(|entry| {
+                        entry.manifest.id == *target
+                            && entry.enabled
+                            && entry.incarnation == *incarnation
+                    })
+                    .and_then(|entry| entry.process.as_ref())
+                    .or_else(|| {
+                        self.agent_broker
+                            .parked
+                            .get(incarnation)
+                            .map(|(_, process)| process)
+                    });
+                (*incarnation, process)
+            };
+            if matches!(command, Release) {
+                self.agent_broker.sessions.remove(&key);
+                if let Some(process) = process {
+                    process.send(Message::notification("assistant.agent.cancel", job))?;
+                }
+                return Ok(None);
+            }
+            let process =
+                process.ok_or("The job's harness stopped; reconnect it before retrying")?;
+            self.agent_broker.session_next = self.agent_broker.session_next.wrapping_add(1);
+            let id = (1 << 63) | self.agent_broker.session_next;
+            process.send(Message::request(id, "assistant.agent", (job, command)))?;
+            if reservation.is_some() {
+                self.agent_broker
+                    .sessions
+                    .insert(key, (assistant.clone(), incarnation));
+            }
+            Ok(Some((id, incarnation, reservation)))
+        })();
+        match result {
+            Ok(Some((id, incarnation, reservation))) => {
+                self.agent_broker.session_pending.insert(
+                    id,
+                    SessionCall {
+                        pending: Pending {
+                            task,
+                            incarnation,
+                            started: Instant::now(),
+                        },
+                        reservation,
+                    },
+                );
+            }
+            Ok(None) => self.respond(task, ServiceReply::success("Released")),
+            Err(error) => self.respond(task, ServiceReply::error("agent", error)),
+        }
+    }
+
+    fn session_reply(&mut self, incarnation: u64, message: &Message) -> bool {
+        let Some(id) = message.id else { return false };
+        if !self
+            .agent_broker
+            .session_pending
+            .get(&id)
+            .is_some_and(|call| call.pending.incarnation == incarnation)
+        {
+            return false;
+        }
+        let call = self.agent_broker.session_pending.remove(&id).unwrap();
+        let mut reply = message
+            .result
+            .clone()
+            .and_then(|value| serde_json::from_value::<ServiceReply>(value).ok())
+            .unwrap_or_else(|| ServiceReply::error("agent", "Invalid harness response"));
+        if let Service::AgentSession { job, .. } = &call.pending.task.call.service {
+            if reply.ok {
+                if let Some(runtime) = call.reservation {
+                    reply = ServiceReply::success(runtime);
+                } else if serde_json::from_str::<focus_addon_sdk::AgentSessionUpdate>(&reply.output)
+                    .is_ok_and(|update| update.finished.is_some())
+                {
+                    self.agent_broker
+                        .sessions
+                        .remove(&(call.pending.task.process_generation, job.clone()));
+                }
+            } else if call.reservation.is_some() {
+                self.agent_broker
+                    .sessions
+                    .remove(&(call.pending.task.process_generation, job.clone()));
+            }
+        }
+        self.respond(call.pending.task, reply);
+        true
+    }
+
+    fn poll_agent_sessions(&mut self) {
+        let owner = self
+            .entries
+            .iter()
+            .find(|entry| entry.manifest.id == "agents" && entry.enabled && entry.process.is_some())
+            .map(|entry| entry.incarnation);
+        self.agent_broker
+            .sessions
+            .retain(|(source, job), (target, incarnation)| {
+                if Some(*source) == owner {
+                    return true;
+                }
+                let process = self
+                    .entries
+                    .iter()
+                    .find(|entry| entry.manifest.id == *target && entry.incarnation == *incarnation)
+                    .and_then(|entry| entry.process.as_ref())
+                    .or_else(|| {
+                        self.agent_broker
+                            .parked
+                            .get(incarnation)
+                            .map(|(_, process)| process)
+                    });
+                if let Some(process) = process {
+                    let _ = process.send(Message::notification("assistant.agent.cancel", job));
+                }
+                false
+            });
+        let mut messages = Vec::new();
+        let mut stopped = Vec::new();
+        for (incarnation, (_, process)) in &mut self.agent_broker.parked {
+            if process.expired() || process.launch_error.is_some() {
+                stopped.push(*incarnation);
+                continue;
+            }
+            for _ in 0..64 {
+                match process.receiver.try_recv() {
+                    Ok(Ok(message)) => {
+                        if message.id == Some(0) && message.method.is_none() {
+                            process.ready = message.result.as_ref().is_some_and(|result| {
+                                result["protocol"].as_u64()
+                                    == Some(focus_addon_sdk::PROTOCOL_VERSION as u64)
+                            });
+                        } else {
+                            messages.push((*incarnation, message));
+                        }
+                    }
+                    Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        stopped.push(*incarnation);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                }
+            }
+        }
+        for (incarnation, message) in messages {
+            self.session_reply(incarnation, &message);
+        }
+        stopped.extend(
+            self.agent_broker
+                .parked
+                .keys()
+                .copied()
+                .filter(|incarnation| {
+                    !self.agent_broker.has_sessions(*incarnation)
+                        && !self
+                            .agent_broker
+                            .session_pending
+                            .values()
+                            .any(|call| call.pending.incarnation == *incarnation)
+                }),
+        );
+        for incarnation in stopped {
+            if let Some((_, process)) = self.agent_broker.parked.remove(&incarnation) {
+                process.retire();
+            }
+        }
+        let failed: Vec<_> = self
+            .agent_broker
+            .session_pending
+            .iter()
+            .filter(|(_, call)| {
+                let pending = &call.pending;
+                let process = self
+                    .agent_broker
+                    .parked
+                    .get(&pending.incarnation)
+                    .map(|(_, process)| process)
+                    .or_else(|| {
+                        self.entries
+                            .iter()
+                            .find(|entry| entry.incarnation == pending.incarnation)
+                            .and_then(|entry| entry.process.as_ref())
+                    });
+                process.is_none_or(|process| {
+                    let seconds = if call.reservation.is_some() && !process.ready {
+                        310
+                    } else {
+                        30
+                    };
+                    pending.started.elapsed() > Duration::from_secs(seconds)
+                })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in failed {
+            let call = self.agent_broker.session_pending.remove(&id).unwrap();
+            let pending = call.pending;
+            if call.reservation.is_some()
+                && let Service::AgentSession { job, .. } = &pending.task.call.service
+            {
+                self.agent_broker
+                    .sessions
+                    .remove(&(pending.task.process_generation, job.clone()));
+            }
+            self.respond(
+                pending.task,
+                ServiceReply::error(
+                    "agent",
+                    "Harness stopped or did not respond; reconnect or update it in Addons",
+                ),
+            );
+        }
+    }
+
     pub(super) fn max_parallel_agent_tasks(&self) -> Option<std::num::NonZeroUsize> {
         self.entries
             .iter()
@@ -152,6 +468,9 @@ impl Addons {
         message: &Message,
         ctx: &egui::Context,
     ) -> bool {
+        if self.session_reply(incarnation, message) {
+            return true;
+        }
         if addon != "agents" {
             return false;
         }
@@ -235,6 +554,7 @@ impl Addons {
         true
     }
     pub(super) fn poll_agents(&mut self) {
+        self.poll_agent_sessions();
         let limit = self.max_parallel_agent_tasks().map_or(1, |n| n.get());
         if let Some(addon) = self.entries.iter().find(|a| a.manifest.id == "github")
             && let Some(process) = &addon.process
@@ -360,6 +680,108 @@ mod tests {
         };
         assert!(!task.background());
     }
+    #[test]
+    fn background_session_keeps_its_harness_across_workspace_switches() {
+        use focus_addon_sdk::{AgentSessionCommand, Execution};
+        use std::{fs, os::unix::fs::PermissionsExt, thread};
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let ctx = egui::Context::default();
+        let mut host = Addons::default();
+        host.sync(Some(&workspace), None);
+        for id in ["agents", "opencode"] {
+            let category = if id == "agents" {
+                "IA Tools"
+            } else {
+                "IA Harness"
+            };
+            let mut entry = addon(id, category, true);
+            entry.directory = workspace.join("addons").join(id);
+            entry.storage = entry.directory.join("data");
+            entry.manifest.execution = if id == "agents" {
+                Execution::Host
+            } else {
+                Execution::Workspace
+            };
+            entry.manifest.panel = focus_addon_sdk::Panel::Left;
+            entry.incarnation = 0;
+            fs::create_dir_all(&entry.directory).unwrap();
+            let script = entry.directory.join("worker");
+            fs::write(&script, r#"#!/usr/bin/env python3
+import json, pathlib, sys
+for line in sys.stdin:
+    value = json.loads(line)
+    method = value.get('method')
+    if method == 'initialize':
+        print(json.dumps(dict(jsonrpc='2.0', id=0, result=dict(protocol=1))), flush=True)
+    elif method == 'assistant.agent':
+        print(json.dumps(dict(jsonrpc='2.0', id=value['id'], result=dict(ok=True, code='', output='{"events":[],"finished":null}'))), flush=True)
+    elif method == 'shutdown':
+        break
+    elif method is None:
+        with pathlib.Path('replies').open('a') as file:
+            print(json.dumps(value), file=file)
+"#).unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            host.entries.push(entry);
+            host.activate(id.into(), &ctx);
+        }
+
+        let source = host.entries[0].incarnation;
+        let target = host.entries[1].incarnation;
+        let generation = host.context.generation;
+        let request = |command, request| Task {
+            addon: "agents".into(),
+            process_generation: source,
+            request,
+            call: ServiceCall {
+                generation,
+                service: Service::AgentSession {
+                    assistant: "opencode".into(),
+                    workspace: workspace.clone(),
+                    job: "shared-job".into(),
+                    command,
+                },
+            },
+        };
+        let wait_for_reply = |host: &mut Addons, expected| {
+            let replies = workspace.join("addons/agents/replies");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                host.tick(&ctx, false, false);
+                let file = fs::read_to_string(&replies).unwrap_or_default();
+                if let Some(reply) = file
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .find(|reply| reply["id"].as_u64() == Some(expected))
+                {
+                    assert_eq!(reply["result"]["ok"], true, "{reply}");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "Missing reply {expected}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        host.spawn(request(AgentSessionCommand::Reserve, 20), &ctx);
+        wait_for_reply(&mut host, 20);
+
+        host.sync(Some(&workspace.join("other-workspace")), None);
+        assert!(host.entries[1].process.is_none());
+        assert!(host.agent_broker.parked.contains_key(&target));
+        host.spawn(request(AgentSessionCommand::Poll, 21), &ctx);
+        wait_for_reply(&mut host, 21);
+
+        host.sync(Some(&workspace), None);
+        host.activate("opencode".into(), &ctx);
+        assert_eq!(host.entries[1].incarnation, target);
+        assert!(!host.agent_broker.parked.contains_key(&target));
+        host.spawn(request(AgentSessionCommand::Release, 22), &ctx);
+        wait_for_reply(&mut host, 22);
+        assert!(!host.agent_broker.has_sessions(target));
+        assert!(host.entries[1].process.is_some());
+    }
+
     #[test]
     fn discovery_uses_category_and_preserves_disabled_harnesses_and_selection() {
         let mut host = Addons::default();

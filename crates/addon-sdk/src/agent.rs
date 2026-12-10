@@ -117,6 +117,28 @@ pub struct AgentWorkerEvent {
     pub result: Option<AgentResult>,
 }
 
+/// Commands for a background session on an addon's regular assistant server.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum AgentSessionCommand {
+    Reserve,
+    Start {
+        cwd: PathBuf,
+        input: Box<AgentWorkerInput>,
+        skill_text: Option<String>,
+    },
+    Poll,
+    Cancel,
+    Release,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AgentSessionUpdate {
+    pub events: Vec<AgentWorkerEvent>,
+    /// A terminal result; an error string indicates the session failed.
+    pub finished: Option<Result<(), String>>,
+}
+
 /// Installed host harness, resolved by the editor (never from repository code).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentHarness {

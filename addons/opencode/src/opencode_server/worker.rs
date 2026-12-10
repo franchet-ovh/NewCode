@@ -22,9 +22,18 @@ pub(super) fn run(
     events: Events,
     cancel: Arc<AtomicBool>,
     owned: Arc<Mutex<Option<Child>>>,
+    endpoint: Arc<Mutex<Option<String>>>,
 ) {
     log::debug!("OpenCode worker starting");
-    let result = serve(&cwd, &binary_path, commands, &events, &cancel, &owned);
+    let result = serve(
+        &cwd,
+        &binary_path,
+        commands,
+        &events,
+        &cancel,
+        &owned,
+        &endpoint,
+    );
     if let Some(mut child) = owned.lock().unwrap().take() {
         super::kill(&mut child);
         let _ = child.wait();
@@ -35,6 +44,7 @@ pub(super) fn run(
             result.err().unwrap_or_else(|| "OpenCode stopped".into()),
         ));
     }
+    cancel.store(true, Ordering::Relaxed);
 }
 fn serve(
     cwd: &std::path::Path,
@@ -43,6 +53,7 @@ fn serve(
     events: &Events,
     cancel: &Arc<AtomicBool>,
     owned: &Arc<Mutex<Option<Child>>>,
+    endpoint: &Mutex<Option<String>>,
 ) -> Result<(), String> {
     let (url_tx, url_rx) = mpsc::channel();
     {
@@ -109,13 +120,80 @@ fn serve(
     {
         return Err("OpenCode returned an unexpected server address".into());
     }
-    let client = Client::builder()
+    let client = client()?;
+    let health = execute(&client, &url, cwd, "GET", "/global/health", None)?;
+    *endpoint.lock().unwrap() = Some(url.clone());
+    serve_requests(
+        client,
+        &url,
+        cwd,
+        commands,
+        events,
+        cancel,
+        health,
+        None,
+        || {
+            if let Some(status) = owned
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|child| child.try_wait().ok().flatten())
+            {
+                return Err(format!("OpenCode server exited ({status})"));
+            }
+            Ok(())
+        },
+    )
+}
+
+pub(super) fn connect(
+    url: &str,
+    cwd: &std::path::Path,
+    commands: Receiver<Request>,
+    events: &Events,
+    cancel: &Arc<AtomicBool>,
+    server_cancel: &AtomicBool,
+) -> Result<(), String> {
+    let client = client()?;
+    let health = execute(&client, url, cwd, "GET", "/global/health", None)?;
+    serve_requests(
+        client,
+        url,
+        cwd,
+        commands,
+        events,
+        cancel,
+        health,
+        Some(Duration::from_secs(5)),
+        || {
+            if server_cancel.load(Ordering::Relaxed) {
+                return Err("OpenCode server stopped".into());
+            }
+            Ok(())
+        },
+    )
+}
+
+fn client() -> Result<Client, String> {
+    Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
         .build()
-        .map_err(|e| e.to_string())?;
-    let health = execute(&client, &url, &cwd, "GET", "/global/health", None)?;
+        .map_err(|e| e.to_string())
+}
+
+fn serve_requests(
+    client: Client,
+    url: &str,
+    cwd: &std::path::Path,
+    commands: Receiver<Request>,
+    events: &Events,
+    cancel: &Arc<AtomicBool>,
+    health: Value,
+    stream_timeout: Option<Duration>,
+    check_server: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
     log::debug!("OpenCode HTTP connection established");
     events.send(Event::Ready(
         health["version"].as_str().unwrap_or("unknown").into(),
@@ -123,7 +201,7 @@ fn serve(
     let stream_client = client.clone();
     let stream_events = events.clone();
     let stream_cancel = cancel.clone();
-    let stream_url = url.clone();
+    let stream_url = url.to_owned();
     let stream_cwd = cwd.to_path_buf();
     std::thread::spawn(move || {
         stream::listen(
@@ -132,23 +210,17 @@ fn serve(
             stream_cwd,
             stream_events,
             stream_cancel,
+            stream_timeout,
         )
     });
     while !cancel.load(Ordering::Relaxed) {
-        if let Some(status) = owned
-            .lock()
-            .unwrap()
-            .as_mut()
-            .and_then(|c| c.try_wait().ok().flatten())
-        {
-            return Err(format!("OpenCode server exited ({status})"));
-        }
+        check_server()?;
         match commands.recv_timeout(Duration::from_millis(50)) {
             Ok(request) => {
                 let result = execute(
                     &client,
-                    &url,
-                    &cwd,
+                    url,
+                    cwd,
                     &request.method,
                     &request.path,
                     request.body.as_ref(),

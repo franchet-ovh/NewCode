@@ -75,6 +75,7 @@ impl Task {
             && matches!(
                 self.call.service,
                 Service::AgentFetch { .. }
+                    | Service::AgentSession { .. }
                     | Service::CancelAgentFetch { .. }
                     | Service::DeleteAgentIssue { .. }
                     | Service::PruneClosedAgentIssue { .. }
@@ -247,8 +248,16 @@ impl Addons {
             addon.status.clear();
             if addon.manifest.execution == focus_addon_sdk::Execution::Workspace {
                 if let Some(process) = addon.process.take() {
-                    self.retiring
-                        .insert(addon.manifest.id.clone(), process.retire());
+                    if self.agent_broker.has_sessions(addon.incarnation) {
+                        self.agent_broker.park(
+                            addon.manifest.id.clone(),
+                            addon.incarnation,
+                            process,
+                        );
+                    } else {
+                        self.retiring
+                            .insert(addon.manifest.id.clone(), process.retire());
+                    }
                 }
                 addon.error = None;
                 addon.working = false;
@@ -291,14 +300,20 @@ impl Addons {
             context.storage = addon.storage.clone();
             context.state = addon.seed.clone();
             addon.surface = Default::default();
-            match Process::start(&addon.directory, &addon.manifest, &context, ctx) {
-                Ok(process) => {
-                    addon.process = Some(process);
-                    addon.error = None;
-                    self.process_generation += 1;
-                    addon.incarnation = self.process_generation;
+            if let Some((incarnation, process)) = self.agent_broker.reattach(&id, &context) {
+                addon.incarnation = incarnation;
+                addon.process = Some(process);
+                addon.error = None;
+            } else {
+                match Process::start(&addon.directory, &addon.manifest, &context, ctx) {
+                    Ok(process) => {
+                        addon.process = Some(process);
+                        addon.error = None;
+                        self.process_generation += 1;
+                        addon.incarnation = self.process_generation;
+                    }
+                    Err(error) => addon.error = Some(error),
                 }
-                Err(error) => addon.error = Some(error),
             }
         }
         if let Some(process) = &addon.process {
@@ -325,6 +340,10 @@ impl Addons {
     fn spawn(&mut self, task: Task, ctx: &egui::Context) {
         if task.call.generation != self.context.generation && !task.background() {
             self.respond(task, ServiceReply::error("context", "Workspace changed"));
+            return;
+        }
+        if matches!(task.call.service, Service::AgentSession { .. }) {
+            self.route_agent_session(task, ctx);
             return;
         }
         if matches!(

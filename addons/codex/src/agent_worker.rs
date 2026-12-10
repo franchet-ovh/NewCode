@@ -81,7 +81,7 @@ fn capture_stderr(mut stream: impl Read) -> String {
     String::from_utf8_lossy(&tail).into_owned()
 }
 
-fn plan_turn(input: &AgentWorkerInput, thread: &str) -> Value {
+pub(crate) fn plan_turn(input: &AgentWorkerInput, thread: &str) -> Value {
     json!({"threadId":thread,"approvalPolicy":"never","sandboxPolicy":{"type":"readOnly"},
         "collaborationMode":{"mode":"plan","settings":{"model":input.session.selection.model,
             "reasoning_effort":input.session.selection.reasoning,"developer_instructions":null}},
