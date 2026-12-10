@@ -36,6 +36,7 @@ fn restores_order_active_file_and_skips_missing_files() {
 #[test]
 fn workspace_switch_restores_state_and_handles_unsaved_choices() {
     use super::super::close_dialog::CloseChoice;
+    use crate::ui_theme::{self, Appearance};
     let marker = "FOCUS_WORKSPACE_TEST_ROOT";
     let Ok(root) = std::env::var(marker) else {
         let root = tempfile::tempdir().unwrap();
@@ -102,9 +103,9 @@ fn workspace_switch_restores_state_and_handles_unsaved_choices() {
             active_file: Some(file.clone()),
             explorer_width: width,
             appearance: if enabled {
-                crate::ui_theme::Appearance::Dark
+                Appearance::Dark
             } else {
-                crate::ui_theme::Appearance::Light
+                Appearance::Light
             },
             addon_enabled: [("codex".into(), enabled)].into(),
             ..Default::default()
@@ -120,11 +121,17 @@ fn workspace_switch_restores_state_and_handles_unsaved_choices() {
     let ctx = eframe::egui::Context::default();
     let mut app = super::test_app();
     app.dirty = false;
+    app.select_appearance(&ctx, Appearance::Linen);
+    assert_eq!(
+        ui_theme::current(&ctx).colors.editor,
+        eframe::egui::Color32::from_rgb(255, 254, 250)
+    );
     app.request_workspace(a.clone());
     app.resolve_workspace_switch(CloseChoice::Discard, &ctx);
     assert_eq!(app.open_files, [file_a.clone()]);
     assert_eq!(app.buffer, "a disk");
-    assert!(!ctx.global_style().visuals.dark_mode);
+    assert_eq!(app.settings.appearance, Appearance::Light);
+    app.select_appearance(&ctx, Appearance::Glacier);
     assert!(!app.settings.addon_enabled["codex"]);
     app.request_workspace(a.join("."));
     assert!(app.pending_workspace.is_none());
@@ -153,6 +160,7 @@ fn workspace_switch_restores_state_and_handles_unsaved_choices() {
     assert!(app.settings.addon_enabled["codex"]);
     assert_eq!(app.settings.explorer_width, 360.0);
     assert!(ctx.global_style().visuals.dark_mode);
+    app.select_appearance(&ctx, Appearance::Linen);
     assert!(app.search_query.is_empty());
     app.buffer = "discarded b".into();
     app.mark_modified();
@@ -160,7 +168,11 @@ fn workspace_switch_restores_state_and_handles_unsaved_choices() {
     app.resolve_workspace_switch(CloseChoice::Discard, &ctx);
     assert_eq!(app.buffer, "edited a");
     assert_eq!(app.settings.explorer_width, 250.0);
-    assert!(!ctx.global_style().visuals.dark_mode);
+    assert_eq!(app.settings.appearance, Appearance::Glacier);
+    assert_eq!(
+        ui_theme::current(&ctx).colors.editor,
+        eframe::egui::Color32::WHITE
+    );
     assert!(!app.settings.addon_enabled["codex"]);
     assert!(app.unsaved_files.is_empty());
     assert!(!app.dirty);
@@ -168,4 +180,9 @@ fn workspace_switch_restores_state_and_handles_unsaved_choices() {
     app.resolve_workspace_switch(CloseChoice::Discard, &ctx);
     assert_eq!(app.buffer, "b disk");
     assert_eq!(app.open_files, [file_b]);
+    assert_eq!(app.settings.appearance, Appearance::Linen);
+    assert_eq!(
+        ui_theme::current(&ctx).colors.editor,
+        eframe::egui::Color32::from_rgb(255, 254, 250)
+    );
 }

@@ -480,10 +480,23 @@ fn navigation(
     let width = metrics(ui).activity_width;
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(width), Sense::click());
     let c = colors(ui);
-    if selected || response.hovered() || response.has_focus() {
-        ui.painter()
-            .rect_filled(rect, 0.0, if selected { c.accent_soft } else { c.hover });
+    let background = if selected {
+        c.accent_soft
+    } else if response.hovered() || response.has_focus() {
+        c.hover
+    } else {
+        c.activity
+    };
+    if background != c.activity {
+        ui.painter().rect_filled(rect, 0.0, background);
     }
+    let activity_contrast = contrast_ratio(c.activity_text, background);
+    let foreground =
+        if activity_contrast < 3.0 && contrast_ratio(c.text, background) > activity_contrast {
+            c.text
+        } else {
+            c.activity_text
+        };
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect.shrink(1.0),
@@ -505,12 +518,21 @@ fn navigation(
     paint(
         ui,
         Rect::from_center_size(rect.center(), Vec2::splat(20.0)),
-        c.activity_text,
+        foreground,
     );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });
     response.on_hover_text(label)
+}
+
+fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let luminance = |color| {
+        let color = egui::Rgba::from(color);
+        0.2126 * color.r() + 0.7152 * color.g() + 0.0722 * color.b()
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 pub fn heading(ui: &mut Ui, symbol: Icon, text: &str, color: Color32) {

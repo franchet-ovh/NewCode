@@ -241,14 +241,14 @@ impl EditorApp {
             for (value, label) in [
                 (theme::Appearance::Light, "Nord Light"),
                 (theme::Appearance::Dark, "Nord Dark"),
+                (theme::Appearance::Glacier, "Glacier"),
+                (theme::Appearance::Linen, "Linen"),
             ] {
                 if ui
                     .add(theme::menu_item(label).checked(self.settings.appearance == value))
                     .clicked()
                 {
-                    self.settings.appearance = value;
-                    theme::apply(ctx, self.settings.appearance);
-                    self.save_settings();
+                    self.select_appearance(ctx, value);
                     ui.close();
                 }
             }
@@ -278,6 +278,12 @@ impl EditorApp {
             }
         }
     }
+    pub(super) fn select_appearance(&mut self, ctx: &egui::Context, appearance: theme::Appearance) {
+        self.settings.appearance = appearance;
+        theme::apply(ctx, appearance);
+        self.save_settings();
+    }
+
     pub(super) fn activity_bar(&mut self, root: &mut egui::Ui) {
         let colors = theme::colors(root);
         egui::Panel::left("activity_bar")

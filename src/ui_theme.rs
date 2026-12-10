@@ -11,12 +11,14 @@ pub(crate) enum Appearance {
     #[default]
     Light,
     Dark,
+    Glacier,
+    Linen,
 }
 
 pub(crate) fn preset(appearance: Appearance) -> Theme {
     let rgb = |hex: u32| Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
     // Approved reference: ui-mocks/ui-upgrade.html.
-    let mut colors = Colors {
+    let nord_light = Colors {
         text: rgb(0x263746),
         muted: rgb(0x617587),
         faint: rgb(0x91a2ae),
@@ -48,8 +50,62 @@ pub(crate) fn preset(appearance: Appearance) -> Theme {
         string: rgb(0x387e5b),
         type_name: rgb(0xa26025),
     };
-    if appearance == Appearance::Dark {
-        colors = Colors {
+    // Glacier and Linen use the semantic palette from ui-mocks/index.html.
+    let colors = match appearance {
+        Appearance::Light => nord_light,
+        Appearance::Glacier => Colors {
+            window: rgb(0xf7f9fc),
+            chrome: rgb(0xedf2f7),
+            panel: rgb(0xf8fafc),
+            raised: rgb(0xffffff),
+            editor: rgb(0xffffff),
+            border: rgb(0xdce3eb),
+            border_strong: rgb(0xc6d0dc),
+            text: rgb(0x253242),
+            muted: rgb(0x718096),
+            faint: rgb(0x9ca9b7),
+            accent: rgb(0x2876c7),
+            accent_soft: rgb(0xdcecff),
+            accent_strong: rgb(0x185da5),
+            activity: rgb(0x26384c),
+            activity_text: rgb(0xd9e3ed),
+            selection: rgb(0xe4f0fd),
+            hover: rgb(0xedf3f8),
+            terminal: rgb(0xf6f8fb),
+            terminal_text: rgb(0x334155),
+            success: rgb(0x218c67),
+            warning: rgb(0xc87822),
+            error: rgb(0xc64d5a),
+            purple: rgb(0x7867c7),
+            ..nord_light
+        },
+        Appearance::Linen => Colors {
+            window: rgb(0xfbfaf7),
+            chrome: rgb(0xf2efe8),
+            panel: rgb(0xf8f6f1),
+            raised: rgb(0xfffdf9),
+            editor: rgb(0xfffefa),
+            border: rgb(0xe4dfd5),
+            border_strong: rgb(0xcdc5b8),
+            text: rgb(0x34332f),
+            muted: rgb(0x7f796e),
+            faint: rgb(0xaaa397),
+            accent: rgb(0x287e75),
+            accent_soft: rgb(0xdceeea),
+            accent_strong: rgb(0x17645d),
+            activity: rgb(0xf0ede6),
+            activity_text: rgb(0x6d695f),
+            selection: rgb(0xe3f0ed),
+            hover: rgb(0xeeebe4),
+            terminal: rgb(0xf6f3ed),
+            terminal_text: rgb(0x42423d),
+            success: rgb(0x3a8460),
+            warning: rgb(0xb56d2c),
+            error: rgb(0xb85151),
+            purple: rgb(0x7765a7),
+            ..nord_light
+        },
+        Appearance::Dark => Colors {
             text: rgb(0xe0e8ef),
             muted: rgb(0xa4b5c5),
             faint: rgb(0x8296a9),
@@ -80,8 +136,8 @@ pub(crate) fn preset(appearance: Appearance) -> Theme {
             keyword: rgb(0xc3ade2),
             string: rgb(0x8bc5ad),
             type_name: rgb(0xdfbd86),
-        };
-    }
+        },
+    };
     let metrics = Metrics::default();
     let mut style = egui::Style::default();
     let v = &mut style.visuals;
