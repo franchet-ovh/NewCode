@@ -1,5 +1,6 @@
 //! Background turns on the foreground addon's initialized App Server.
 use super::{AppServer, CodexUi, LaunchSecurity};
+use crate::agent_worker::{naming_diagnostic, request_session_name};
 use focus_addon_sdk::{
     AgentResult, AgentSessionCommand, AgentSessionUpdate, AgentWorkerEvent, AgentWorkerInput,
 };
@@ -12,6 +13,7 @@ pub(super) struct Job {
     cwd: PathBuf,
     request: Option<u64>,
     checking_sandbox: bool,
+    naming_thread: bool,
     thread: Option<String>,
     turn: Option<String>,
     text: String,
@@ -57,6 +59,7 @@ impl CodexUi {
                         cwd: directory,
                         request: None,
                         checking_sandbox: false,
+                        naming_thread: false,
                         thread: None,
                         turn: None,
                         text: String::new(),
@@ -262,6 +265,19 @@ impl Job {
                 self.request = Some(self.open(server, security)?);
                 return Ok(());
             }
+            if self.naming_thread {
+                self.naming_thread = false;
+                if event.get("result").is_none() {
+                    self.update.events.push(naming_diagnostic());
+                }
+                if self.cancelled {
+                    return Err("Codex session cancelled".into());
+                }
+                let thread = self.thread.as_deref().ok_or("Missing Codex thread ID")?;
+                self.request =
+                    Some(server.request("turn/start", self.turn_params(thread, security))?);
+                return Ok(());
+            }
             if let Some(error) = event["error"]["message"].as_str() {
                 return Err(error.into());
             }
@@ -277,6 +293,13 @@ impl Job {
                     session_id: Some(thread.into()),
                     ..Default::default()
                 });
+                if self.input.resume.is_none()
+                    && let Some(name) = &self.input.session_name
+                {
+                    self.request = Some(request_session_name(server, thread, name)?);
+                    self.naming_thread = true;
+                    return Ok(());
+                }
                 self.request =
                     Some(server.request("turn/start", self.turn_params(thread, security))?);
             } else if let Some(turn) = event["result"]["turn"]["id"].as_str() {
@@ -390,6 +413,7 @@ mod tests {
             input: Box::new(AgentWorkerInput {
                 settings: Value::Null,
                 resume: None,
+                session_name: Some("#164 [open] Name new sessions".into()),
                 directory: "/job".into(),
                 writable_roots: vec!["/git".into()],
                 skill: "/job/SKILL.md".into(),
@@ -475,6 +499,13 @@ mod tests {
                 &json!({"id":open["id"],"result":{"thread":{"id":"background"}}})
             )
         );
+        let name = receive();
+        assert_eq!(name["method"], "thread/name/set");
+        assert_eq!(
+            name["params"],
+            json!({"threadId":"background","name":"#164 [open] Name new sessions"})
+        );
+        assert!(ui.handle_agent_event(&json!({"id":name["id"],"result":{}})));
         let start = receive();
         assert_eq!(start["method"], "turn/start");
         assert_eq!(start["params"]["threadId"], "background");

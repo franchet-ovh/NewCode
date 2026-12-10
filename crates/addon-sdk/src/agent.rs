@@ -102,6 +102,8 @@ pub struct AgentWorkerInput {
     #[serde(default)]
     pub settings: Value,
     pub resume: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
     pub directory: PathBuf,
     pub writable_roots: Vec<PathBuf>,
     pub skill: PathBuf,

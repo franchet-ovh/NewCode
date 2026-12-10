@@ -63,6 +63,28 @@ fn reserve_worker(root: &Path, limit: usize) -> Result<(Lease, Lease), String> {
     }
 }
 
+fn issue_session_name(record: &AgentRecord) -> Option<String> {
+    let number = crate::job_issue_number(record)?;
+    let metadata = &record.request.metadata;
+    let state = metadata["state"].as_str()?.trim();
+    if state.is_empty() {
+        return None;
+    }
+    let title = metadata["title"].as_str().unwrap_or_default().trim();
+    let mut chars = title.chars();
+    let mut excerpt: String = chars.by_ref().take(48).collect();
+    if chars.next().is_some() {
+        excerpt.pop();
+        excerpt.push('…');
+    }
+    let prefix = format!("#{number} [{state}]");
+    Some(if excerpt.is_empty() {
+        prefix
+    } else {
+        format!("{prefix} {excerpt}")
+    })
+}
+
 pub(crate) fn issue_group(record: &AgentRecord) -> String {
     services::job_id(
         &record.owner,
@@ -1182,6 +1204,11 @@ fn run(
     }
     let mut input = AgentWorkerInput {
         settings,
+        session_name: if resume.is_none() {
+            issue_session_name(record)
+        } else {
+            None
+        },
         resume,
         directory: directory.clone(),
         writable_roots: roots,
@@ -1586,7 +1613,13 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
     }
     #[test]
     fn isolated_jobs_preserve_checkout_and_deduplicate_and_resume() {
-        let (_temp, repo, worker, mut manager, manifest, request) = fixture();
+        let (temp, repo, worker, mut manager, manifest, mut request) = fixture();
+        request.metadata["state"] = serde_json::json!("open");
+        let capture = temp.path().join("input.json");
+        let script = fs::read_to_string(&worker)
+            .unwrap()
+            .replace("cat >/dev/null", &format!("cat > '{}'", capture.display()));
+        fs::write(&worker, script).unwrap();
         fs::write(repo.join("file"), "unsaved local work").unwrap();
         let record = manager
             .start(
@@ -1612,6 +1645,8 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
         let done = wait(&mut manager, &record.id);
         assert_eq!(done.status, "completed", "{}", done.message);
         assert_eq!(done.session_id.as_deref(), Some("session-1"));
+        let input: AgentWorkerInput = serde_json::from_slice(&fs::read(&capture).unwrap()).unwrap();
+        assert_eq!(input.session_name.as_deref(), Some("#1 [open] Issue 1"));
         assert_eq!(
             command(&repo, &["branch", "--show-current"]).unwrap(),
             "main"
@@ -1657,7 +1692,7 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
                 None,
             )
             .unwrap();
-        let mut request = request;
+        request.metadata["state"] = serde_json::json!("closed");
         request.retry = true;
         let resumed = manager
             .start(
@@ -1671,6 +1706,9 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
             .unwrap();
         assert_eq!(resumed.session_id, done.session_id);
         assert_eq!(wait(&mut manager, &resumed.id).status, "completed");
+        let input: AgentWorkerInput = serde_json::from_slice(&fs::read(&capture).unwrap()).unwrap();
+        assert_eq!(input.resume.as_deref(), Some("session-1"));
+        assert_eq!(input.session_name, None);
     }
     #[test]
     fn stop_terminates_the_process_group_and_retains_the_worktree() {
@@ -1894,6 +1932,8 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
         request.branch.clear();
         request.remote = "nonexistent".into();
         request.key.push_str(":plan");
+        request.metadata =
+            serde_json::json!({"state": "open", "title": format!("  {}  ", "é".repeat(49))});
         let capture = temp.path().join("input.json");
         let script = fs::read_to_string(&worker)
             .unwrap()
@@ -1916,6 +1956,10 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
         assert!(done.tree_fingerprint.is_none());
         let input: AgentWorkerInput = serde_json::from_slice(&fs::read(capture).unwrap()).unwrap();
         assert_eq!(input.session.selection.mode, "plan");
+        assert_eq!(
+            input.session_name,
+            Some(format!("#1 [open] {}…", "é".repeat(47)))
+        );
         assert_eq!(
             command(&repo, &["branch", "--show-current"]).unwrap(),
             "main"
