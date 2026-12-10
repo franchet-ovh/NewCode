@@ -35,6 +35,23 @@ fn request(
         std::thread::sleep(Duration::from_millis(25));
     }
 }
+pub(crate) fn recovery_status(
+    mut server: Server,
+    session: Option<String>,
+) -> Result<focus_addon_sdk::AgentRecoveryStatus, String> {
+    use focus_addon_sdk::AgentRecoveryStatus;
+    let states = request(&mut server, "GET", "/session/status".into(), None, None)?;
+    let states = states
+        .as_object()
+        .ok_or("Invalid OpenCode session status")?;
+    let status = session.as_deref().and_then(|id| states.get(id));
+    Ok(if status.is_none_or(|status| status["type"] == "idle") {
+        AgentRecoveryStatus::Ready
+    } else {
+        AgentRecoveryStatus::SessionBusy
+    })
+}
+
 fn belongs_to(event: &Value, id: &str) -> bool {
     let properties = event
         .get("properties")
@@ -52,6 +69,15 @@ fn error_message(value: &Value) -> Option<&str> {
         .or_else(|| value["message"].as_str())
         .or_else(|| value.as_str())
         .or_else(|| value["name"].as_str())
+}
+
+fn session_error(error: &Value, fallback: &str) -> String {
+    let message = error_message(error).unwrap_or(fallback);
+    if error.pointer("/data/statusCode").and_then(Value::as_u64) == Some(429) {
+        format!("HTTP 429: {message}")
+    } else {
+        message.into()
+    }
 }
 
 fn check_input(event: &Value) -> Result<(), String> {
@@ -77,7 +103,7 @@ fn check_input(event: &Value) -> Result<(), String> {
             };
             Err(format!("needs_input: {detail}"))
         }
-        "session.error" => Err(error_message(&properties["error"]).unwrap_or("OpenCode session failed; inspect the retained session").into()),
+        "session.error" => Err(session_error(&properties["error"], "OpenCode session failed; inspect the retained session")),
         _ => Ok(()),
     }
 }
@@ -112,9 +138,10 @@ fn result(messages: &Value) -> Result<Option<AgentResult>, String> {
             continue;
         }
         if !info["error"].is_null() {
-            return Err(error_message(&info["error"])
-                .unwrap_or("OpenCode returned a session error")
-                .into());
+            return Err(session_error(
+                &info["error"],
+                "OpenCode returned a session error",
+            ));
         }
         if let Some(value) = info
             .get("structured")
@@ -398,6 +425,7 @@ impl SharedJob {
                 send.send(AgentSessionUpdate {
                     events: vec![event],
                     finished: None,
+                    ..Default::default()
                 })
                 .map_err(|error| error.to_string())
             };
@@ -419,6 +447,7 @@ impl SharedJob {
             let _ = send.send(AgentSessionUpdate {
                 events: vec![],
                 finished: Some(result),
+                ..Default::default()
             });
         });
         Self {

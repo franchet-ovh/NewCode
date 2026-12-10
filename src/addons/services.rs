@@ -38,6 +38,9 @@ pub(super) fn execute(
         | Service::PruneClosedAgentIssue { .. }
         | Service::AgentFetch { .. }
         | Service::CancelAgentFetch { .. }
+        | Service::GithubQueue { .. }
+        | Service::SyncGithubWorkflow
+        | Service::PrepareGithubIssue { .. }
         | Service::AgentTaskSummary
         | Service::ManageAddons
         | Service::OpenWorkspace { .. } => {

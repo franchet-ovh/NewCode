@@ -24,6 +24,7 @@ mod tests;
 pub(crate) struct CodexUi {
     server: Option<AppServer>,
     agent_jobs: HashMap<String, agents::Job>,
+    recovery_checks: HashMap<String, agents::RecoveryCheck>,
     pub(crate) launch_security: LaunchSecurity,
     session_full_access: bool,
     input: String,
@@ -60,6 +61,7 @@ impl Default for CodexUi {
         Self {
             server: None,
             agent_jobs: HashMap::new(),
+            recovery_checks: HashMap::new(),
             launch_security: LaunchSecurity::default(),
             session_full_access: false,
             input: String::new(),
@@ -136,6 +138,7 @@ impl CodexUi {
                 })) { Ok(id) => Some(id), Err(e) => { self.status=e; return; } };
                 self.clear_plan();
                 self.requests.clear();
+                self.recovery_checks.clear();
                 self.sessions.clear();
                 self.sessions_cursor = None;
                 self.resume_latest = true;

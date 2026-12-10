@@ -1,4 +1,6 @@
 mod jobs;
+mod queue;
+mod recovery;
 use egui;
 use focus_addon_sdk::{
     AgentCall, AgentEnvironment, AgentGitContext, AgentRecord, AgentTaskSummary, Service,
@@ -14,6 +16,9 @@ use std::{collections::BTreeMap, path::PathBuf};
 #[derive(Default)]
 struct App {
     jobs: jobs::Manager,
+    queue: queue::Queue,
+    recovery: recovery::Recovery,
+    context: focus_addon_sdk::Context,
     host: Option<Host>,
     error: Option<String>,
     notes: BTreeMap<String, String>,
@@ -115,6 +120,25 @@ impl App {
         if self.jobs.environment.selected != environment.selected {
             eprintln!("INFO Configured harness: {}", environment.selected);
         }
+        let source_enabled =
+            |env: &AgentEnvironment| env.sources.iter().any(|source| source.id == "github");
+        let harness_ready = |env: &AgentEnvironment| {
+            env.harnesses.iter().any(|harness| {
+                harness.manifest.id == env.selected
+                    && harness.enabled
+                    && harness
+                        .capabilities
+                        .as_ref()
+                        .is_some_and(|caps| !caps.models.is_empty())
+            })
+        };
+        if self.jobs.environment.selected != environment.selected
+            || source_enabled(&self.jobs.environment) != source_enabled(&environment)
+            || harness_ready(&self.jobs.environment) != harness_ready(&environment)
+        {
+            self.queue.refresh(true);
+            self.recovery.clear();
+        }
         self.jobs.environment = environment;
         Ok(())
     }
@@ -162,37 +186,7 @@ impl App {
         ctx: &egui::Context,
     ) -> Result<(), String> {
         if !recode && record.result.as_ref().is_some_and(|r| r.status == "ready") {
-            let root = self.jobs.load()?;
-            let _lease = Lease::acquire(&root, &record.id, false)?;
-            jobs::ensure_issue_available(&root, &record.owner, &record.request.key)?;
-            let mut fresh: AgentRecord = serde_json::from_slice(
-                &std::fs::read(root.join("jobs").join(&record.id).join("job.json"))
-                    .map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
-            if matches!(
-                fresh.status.as_str(),
-                "published"
-                    | "publishing"
-                    | "running"
-                    | "preparing"
-                    | "planned"
-                    | "merged"
-                    | "merging"
-            ) {
-                return Err("This job was claimed or published by another editor".into());
-            }
-            if fresh.message.starts_with("Merge monitoring stopped:") {
-                fresh.status = "published".into();
-                fresh.request.metadata["repair_attempts"] = serde_json::json!(0);
-                fresh.message = "Merge monitoring retry requested".into();
-            } else {
-                fresh.status = "completed".into();
-                fresh.message = "Publication retry requested; waiting for source addon".into();
-            }
-            fresh.diagnostic = None;
-            jobs::save(&root, &fresh)?;
-            self.jobs.records.insert(fresh.id.clone(), fresh);
+            self.retry_saved_result(&record, false)?;
         } else {
             if recode {
                 record.request.session.prompt.push_str("\n\nRevalidate the current worktree and rerun relevant checks before returning ready.");
@@ -214,14 +208,102 @@ impl App {
         }
         Ok(())
     }
+
+    fn retry_saved_result(
+        &mut self,
+        expected: &AgentRecord,
+        automatic: bool,
+    ) -> Result<(), String> {
+        let root = self.jobs.load()?;
+        let _lease = Lease::acquire(&root, &expected.id, false)?;
+        jobs::ensure_issue_available(&root, &expected.owner, &expected.request.key)?;
+        let mut record: AgentRecord = serde_json::from_slice(
+            &std::fs::read(root.join("jobs").join(&expected.id).join("job.json"))
+                .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        if !recovery::same_attempt(expected, &record)
+            || !matches!(
+                record.status.as_str(),
+                "blocked" | "interrupted" | "needs_input" | "cancelled"
+            )
+            || record
+                .result
+                .as_ref()
+                .is_none_or(|result| result.status != "ready")
+        {
+            return Err("The job changed before recovery could start".into());
+        }
+        if record.message.starts_with("Merge monitoring stopped:") {
+            record.status = "published".into();
+            if !automatic {
+                record.request.metadata["repair_attempts"] = serde_json::json!(0);
+            }
+            record.message = "Waiting to resume merge monitoring".into();
+        } else {
+            record.status = "completed".into();
+            record.message = "Waiting to retry publication".into();
+        }
+        record.diagnostic = None;
+        record.failure = None;
+        jobs::save(&root, &record)?;
+        self.jobs.records.insert(record.id.clone(), record);
+        Ok(())
+    }
+
+    fn resume_automatically(&mut self, ctx: &egui::Context) -> bool {
+        use focus_addon_sdk::AgentFailure;
+        let Some((record, failure)) = self.recovery.ready(self.jobs.has_worker_capacity()) else {
+            return false;
+        };
+        let result = if matches!(
+            failure,
+            AgentFailure::GithubMerge | AgentFailure::GithubPublication
+        ) {
+            self.retry_saved_result(&record, true)
+        } else {
+            let mut request = record.request.clone();
+            request.retry = true;
+            request.metadata["auto_resume_attempt"] = serde_json::json!(recovery::attempt(&record));
+            self.start(record.owner.clone(), record.workspace.clone(), request, ctx)
+                .map(|_| ())
+        };
+        match result {
+            Err(error) if jobs::admission_busy(&error) => {
+                self.recovery.defer_admission(&record.id);
+            }
+            other => {
+                if other.is_ok()
+                    && let Some(host) = &self.host
+                {
+                    host.request(Service::SyncGithubWorkflow);
+                }
+                self.recovery.attempted(&record.id, other.err());
+            }
+        }
+        true
+    }
 }
 impl Panel for App {
     fn host(&mut self, host: Host) {
         self.jobs.host = Some(host.clone());
         self.host = Some(host);
     }
-    fn context(&mut self, _context: focus_addon_sdk::Context, _ctx: &egui::Context) {}
+    fn context(&mut self, context: focus_addon_sdk::Context, _ctx: &egui::Context) {
+        self.context = context;
+        self.queue.refresh(true);
+        self.recovery.clear();
+    }
     fn notification(&mut self, method: &str, params: serde_json::Value, _ctx: &egui::Context) {
+        if method == "agents.queue_changed"
+            && params["generation"].as_u64() == Some(self.context.generation)
+        {
+            let invalidate = params["invalidate"].as_bool().unwrap_or(true);
+            self.queue.refresh(invalidate);
+            if invalidate {
+                self.recovery.clear();
+            }
+        }
         if method == "agents.environment" {
             match serde_json::from_value(params)
                 .map_err(|e| e.to_string())
@@ -301,8 +383,37 @@ impl Panel for App {
             .map(ServiceReply::success)
             .unwrap_or_else(|e| ServiceReply::error("agent", e))
     }
-    fn tick(&mut self, _ctx: &egui::Context) {
+    fn tick(&mut self, ctx: &egui::Context) {
         self.jobs.poll();
+        if let Some(workspace) = self.context.workspace.clone()
+            && let Some(host) = self.host.clone()
+            && self.jobs.root.is_some()
+            && self
+                .jobs
+                .environment
+                .sources
+                .iter()
+                .any(|source| source.id == "github")
+        {
+            if self.queue.poll(|service| host.request(service)) {
+                self.recovery.refresh(&self.jobs, &self.context);
+            }
+            self.recovery.poll(&self.jobs, &self.context, &host);
+            if !self.resume_automatically(ctx)
+                && let Some(request) = self
+                    .queue
+                    .candidate(|service| host.request(service), &self.jobs)
+            {
+                match self.start("github".into(), workspace, request, ctx) {
+                    Ok(_) => {
+                        self.queue.dispatched();
+                        host.request(Service::SyncGithubWorkflow);
+                    }
+                    Err(error) if jobs::admission_busy(&error) => self.queue.defer_admission(),
+                    Err(error) => self.queue.dispatch_failed(error),
+                }
+            }
+        }
         self.notes
             .retain(|id, _| self.jobs.records.contains_key(id));
         if let Some(error) = self.jobs.error.take() {
@@ -338,6 +449,9 @@ impl Panel for App {
                 host.request(Service::ManageAddons);
             }
         }
+        if let Some(error) = &self.queue.error {
+            ui.label(format!("GitHub issue queue: {error}"));
+        }
         ui.checkbox(&mut self.show_finished, "Show finished jobs");
         let mut cancel = None;
         let mut retry = None;
@@ -367,6 +481,15 @@ impl Panel for App {
         records
             .sort_by_key(|(_, record)| !matches!(record.status.as_str(), "running" | "preparing"));
         egui::ScrollArea::vertical().show(ui, |ui| {
+            let queued = self.queue.pending();
+            if !queued.is_empty() {
+                ui.collapsing(format!("{} queued", queued.len()), |ui| {
+                    for request in queued {
+                        let title = request.metadata["title"].as_str().unwrap_or(&request.key);
+                        ui.label(format!("#{} {title}", request.metadata["number"]));
+                    }
+                });
+            }
             for (group, record) in records {
                 ui.separator();
                 let deleting = self.jobs.is_removing(&record.id);
@@ -374,6 +497,9 @@ impl Panel for App {
                     ui.strong(job_title(&record));
                     ui.label(&record.request.assistant);
                     ui.label(&record.message);
+                    if jobs::record_failure(&record).is_some() {
+                        ui.label(self.recovery.status(&record.id).unwrap_or("Waiting for the next recovery check"));
+                    }
                     if record.status == "blocked" && let Some(detail) = &record.diagnostic
                         && detail != &record.message
                     {
@@ -539,6 +665,7 @@ mod tests {
             session_id: None,
             session_history: vec![],
             diagnostic: None,
+            failure: None,
             result: None,
             pr_url: None,
             tree_fingerprint: None,

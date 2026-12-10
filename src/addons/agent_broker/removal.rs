@@ -511,6 +511,7 @@ mod tests {
             session_id: None,
             session_history: vec![],
             diagnostic: None,
+            failure: None,
             result: None,
             pr_url: Some("https://example.test/pr/1".into()),
             tree_fingerprint: None,

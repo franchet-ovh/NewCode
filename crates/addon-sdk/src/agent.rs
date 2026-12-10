@@ -20,6 +20,12 @@ pub struct AgentRequest {
     pub retry: bool,
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct GithubQueuePage {
+    pub requests: Vec<AgentRequest>,
+    pub next: Option<u16>,
+}
+
 /// Checkpoints for publishing a question and accepting a GitHub reply.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
@@ -55,6 +61,28 @@ pub struct AgentResult {
     pub selection: Option<AssistantSelection>,
 }
 
+/// Operational failures which can be checked before an automatic retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentFailure {
+    Quota,
+    HarnessUnavailable,
+    Communication,
+    GithubPublication,
+    GithubMerge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRecoveryStatus {
+    Checking,
+    Ready,
+    SessionBusy,
+    SessionUnknown,
+    QuotaDepleted,
+    QuotaUnknown,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentRecord {
     pub id: String,
@@ -69,6 +97,8 @@ pub struct AgentRecord {
     pub session_history: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<AgentFailure>,
     pub result: Option<AgentResult>,
     pub pr_url: Option<String>,
     #[serde(default)]
@@ -196,6 +226,12 @@ pub struct AgentWorkerEvent {
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum AgentSessionCommand {
     Reserve,
+    CheckRecovery {
+        check: u64,
+        session: Option<String>,
+        cwd: PathBuf,
+        quota: bool,
+    },
     Start {
         cwd: PathBuf,
         input: Box<AgentWorkerInput>,
@@ -211,6 +247,8 @@ pub struct AgentSessionUpdate {
     pub events: Vec<AgentWorkerEvent>,
     /// A terminal result; an error string indicates the session failed.
     pub finished: Option<Result<(), String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<AgentRecoveryStatus>,
 }
 
 /// Installed host harness, resolved by the editor (never from repository code).

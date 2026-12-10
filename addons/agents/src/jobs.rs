@@ -1,8 +1,9 @@
 //! Addon-owned background jobs. Providers implement the worker protocol in their addon.
 use egui;
 use focus_addon_sdk::{
-    AgentCheckpoint, AgentRecord, AgentRequest, AgentSessionCommand, AgentSessionUpdate,
-    AgentWorkerEvent, AgentWorkerInput, GitOperation, Manifest, Service, ServiceReply,
+    AgentCheckpoint, AgentFailure, AgentRecord, AgentRequest, AgentSessionCommand,
+    AgentSessionUpdate, AgentWorkerEvent, AgentWorkerInput, GitOperation, Manifest, Service,
+    ServiceReply,
 };
 use focus_addon_support::agent::{self as services, Lease, Worker, worktree_fingerprint};
 use focus_addon_support::{host::Host, runtime::Runtime};
@@ -23,6 +24,107 @@ use std::{
 
 fn active(status: &str) -> bool {
     matches!(status, "preparing" | "running")
+}
+
+pub(crate) fn admission_busy(error: &str) -> bool {
+    error.starts_with("Maximum parallel tasks reached") || error.starts_with("This addon is in use")
+}
+
+fn operational_failure(message: &str) -> Option<AgentFailure> {
+    let message = message.to_ascii_lowercase();
+    if [
+        "usage limit reached",
+        "usage limit exceeded",
+        "hit your usage limit",
+        "insufficient_quota",
+        "quota exceeded",
+        "quota depleted",
+        "exceeded your current quota",
+        "usage_limit_exceeded",
+        "usage_limit_reached",
+        "rate_limit_exceeded",
+        "http 429",
+        "rate limit reached",
+    ]
+    .iter()
+    .any(|text| message.contains(text))
+    {
+        Some(AgentFailure::Quota)
+    } else if [
+        "harness stopped",
+        "harness session has closed",
+        "harness could not connect",
+        "opencode could not connect",
+        "codex app server stopped",
+        "could not start codex app-server",
+        "codex is offline",
+        "selected harness in addons",
+        "requires the original",
+        "reconnect the original",
+    ]
+    .iter()
+    .any(|text| message.contains(text))
+    {
+        Some(AgentFailure::HarnessUnavailable)
+    } else if communication_failure(&message) {
+        Some(AgentFailure::Communication)
+    } else {
+        None
+    }
+}
+
+fn communication_failure(message: &str) -> bool {
+    [
+        "timed out",
+        "connection reset",
+        "connection refused",
+        "connection closed",
+        "broken pipe",
+        "could not resolve host",
+        "failed to connect",
+        "https request failed",
+        "cannot read https response",
+        "unexpected eof",
+        "socket hang up",
+        "server disconnected",
+        "network is unreachable",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "http 429",
+        "rate limit exceeded",
+        "rate limit reached",
+        "rate limit ·",
+    ]
+    .iter()
+    .any(|text| message.contains(text))
+}
+
+pub(crate) fn record_failure(record: &AgentRecord) -> Option<AgentFailure> {
+    if record.status != "blocked" {
+        return None;
+    }
+    record.failure.or_else(|| {
+        if record
+            .result
+            .as_ref()
+            .is_some_and(|result| result.status == "ready")
+        {
+            let retryable = communication_failure(&record.message.to_ascii_lowercase());
+            if retryable && record.message.starts_with("Publication stopped:") {
+                Some(AgentFailure::GithubPublication)
+            } else if retryable && record.message.starts_with("Merge monitoring stopped:") {
+                Some(AgentFailure::GithubMerge)
+            } else {
+                None
+            }
+        } else if record.result.is_none() {
+            operational_failure(&record.message)
+        } else {
+            None
+        }
+    })
 }
 
 fn reserve_worker(root: &Path, limit: usize) -> Result<(Lease, Lease), String> {
@@ -146,6 +248,17 @@ pub(crate) struct Manager {
     pruning: Option<(String, mpsc::Receiver<ServiceReply>)>,
 }
 impl Manager {
+    pub fn has_worker_capacity(&self) -> bool {
+        self.records
+            .values()
+            .filter(|record| active(&record.status))
+            .count()
+            < self
+                .environment
+                .max_parallel_tasks
+                .map_or(1, |limit| limit.get())
+    }
+
     pub fn owns(&self, id: &str) -> bool {
         self.running.contains_key(id)
     }
@@ -417,6 +530,14 @@ impl Manager {
                 {
                     return Err("Retry cannot change the job's assistant, remote or branch".into());
                 }
+                if let Some(attempt) = request.metadata["auto_resume_attempt"].as_u64() {
+                    let current_attempt = fresh.request.metadata["workflow_attempt"]
+                        .as_u64()
+                        .unwrap_or(0);
+                    if current_attempt != attempt || record_failure(&fresh).is_none() {
+                        return Ok(fresh);
+                    }
+                }
                 if let Some(reply_id) = reply_id {
                     let reply = &fresh.request.metadata["workflow_reply"];
                     if fresh.status != "needs_input" || reply["id"].as_u64() != Some(reply_id) {
@@ -481,7 +602,9 @@ impl Manager {
             for key in ["workflow_question_id", "workflow_reply", "resume_reply_id"] {
                 metadata.remove(key);
             }
-            metadata.insert("workflow_resumed_from".into(), serde_json::json!(reply_id));
+            if !metadata.contains_key("auto_resume_attempt") {
+                metadata.insert("workflow_resumed_from".into(), serde_json::json!(reply_id));
+            }
         }
         let planning = request.session.selection.mode == "plan";
         let record = AgentRecord {
@@ -504,6 +627,7 @@ impl Manager {
             session_id: previous_session,
             session_history,
             diagnostic: None,
+            failure: None,
             result: None,
             pr_url: previous_pr,
             tree_fingerprint: None,
@@ -558,6 +682,18 @@ impl Manager {
                 }
                 .into();
                 job.message = services::scrub(&error, None);
+                if job.status == "blocked"
+                    && job
+                        .result
+                        .as_ref()
+                        .is_none_or(|result| result.status == "blocked")
+                {
+                    job.failure = operational_failure(&job.message);
+                }
+            }
+            job.failure = record_failure(&job);
+            if let Some(metadata) = job.request.metadata.as_object_mut() {
+                metadata.remove("auto_resume_attempt");
             }
             if job.status != "blocked" {
                 job.diagnostic = None;
@@ -741,8 +877,10 @@ impl Manager {
             _ => return Err("Invalid agent state transition".into()),
         }
         record.status = status;
-        record.message = message;
+        record.message = services::scrub(&message, None);
         record.pr_url = pr_url;
+        record.failure = None;
+        record.failure = record_failure(&record);
         save(&root, &record)?;
         eprintln!("INFO Job {} status: {}", record.request.key, record.status);
         if matches!(record.status.as_str(), "publishing" | "merging") {
@@ -1041,9 +1179,11 @@ fn run(
         None => None,
     };
     let planning = record.request.session.selection.mode == "plan";
-    let resume = (!planning || record.request.metadata["workflow_resumed_from"].is_u64())
-        .then(|| record.session_id.clone())
-        .flatten();
+    let resume = (!planning
+        || record.request.metadata["workflow_resumed_from"].is_u64()
+        || record.request.metadata["auto_resume_attempt"].is_u64())
+    .then(|| record.session_id.clone())
+    .flatten();
     let runtime_file = root
         .join("jobs")
         .join(&record.id)
@@ -1490,6 +1630,7 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
             session_id: None,
             session_history: vec![],
             diagnostic: None,
+            failure: None,
             result: None,
             pr_url: None,
             tree_fingerprint: None,
@@ -1547,6 +1688,7 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
             session_id: None,
             session_history: vec![],
             diagnostic: None,
+            failure: None,
             result: None,
             pr_url: None,
             tree_fingerprint: None,
@@ -1806,6 +1948,80 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
                 .is_err()
         );
     }
+    #[test]
+    fn automatic_recovery_resumes_the_recorded_plan_once() {
+        let (_temp, repo, worker, mut manager, manifest, mut request) = fixture();
+        request.session.selection.mode = "plan".into();
+        fs::write(&worker, r#"#!/bin/sh
+cat >/dev/null
+printf '%s
+' '{"session_id":"session-1"}' '{"result":{"status":"blocked","summary":"Usage limit exceeded","tests":[],"title":"","body":""}}'
+exit 1
+"#).unwrap();
+        let initial = manager
+            .start(
+                "github".into(),
+                repo.clone(),
+                manifest.clone(),
+                worker.clone(),
+                request,
+                egui::Context::default(),
+            )
+            .unwrap();
+        let blocked = wait(&mut manager, &initial.id);
+        assert_eq!(blocked.failure, Some(AgentFailure::Quota));
+        let root = manager.root.clone().unwrap();
+        drop(manager);
+        let mut manager = Manager::default();
+        manager.load_from(root.clone()).unwrap();
+        fs::write(
+            &worker,
+            r#"#!/bin/sh
+cat >recovery-input
+printf '%s
+' '{"result":{"status":"ready","summary":"Recovered","tests":[],"title":"Fix","body":"Plan"}}'
+"#,
+        )
+        .unwrap();
+        let mut request = blocked.request.clone();
+        request.retry = true;
+        request.metadata["auto_resume_attempt"] =
+            serde_json::json!(crate::recovery::attempt(&blocked));
+        let resumed = manager
+            .start(
+                "github".into(),
+                repo.clone(),
+                manifest.clone(),
+                worker.clone(),
+                request.clone(),
+                egui::Context::default(),
+            )
+            .unwrap();
+        let done = wait(&mut manager, &resumed.id);
+        assert_eq!(done.status, "completed");
+        assert_eq!(done.failure, None);
+        let input: AgentWorkerInput =
+            serde_json::from_slice(&fs::read(repo.join("recovery-input")).unwrap()).unwrap();
+        assert_eq!(input.resume.as_deref(), Some("session-1"));
+        let mut restarted = Manager::default();
+        restarted.load_from(root).unwrap();
+        let stale = restarted
+            .start(
+                "github".into(),
+                repo,
+                manifest,
+                worker,
+                request,
+                egui::Context::default(),
+            )
+            .unwrap();
+        assert_eq!(stale.status, "completed");
+        assert_eq!(
+            crate::recovery::attempt(&stale),
+            crate::recovery::attempt(&resumed)
+        );
+    }
+
     #[test]
     fn github_reply_resumes_the_recorded_plan_once_after_restart() {
         let (_temp, repo, worker, mut manager, manifest, mut request) = fixture();
