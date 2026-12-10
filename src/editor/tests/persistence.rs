@@ -160,6 +160,8 @@ fn workspace_switch_restores_state_and_handles_unsaved_choices() {
     assert!(app.settings.addon_enabled["codex"]);
     assert_eq!(app.settings.explorer_width, 360.0);
     assert!(ctx.global_style().visuals.dark_mode);
+    app.mobile.was_compact = true;
+    app.select_mobile_panel(super::super::mobile::MobilePanel::Settings, &ctx);
     app.select_appearance(&ctx, Appearance::Linen);
     assert!(app.search_query.is_empty());
     app.buffer = "discarded b".into();
@@ -167,6 +169,7 @@ fn workspace_switch_restores_state_and_handles_unsaved_choices() {
     app.request_workspace(a.clone());
     app.resolve_workspace_switch(CloseChoice::Discard, &ctx);
     assert_eq!(app.buffer, "edited a");
+    assert!(app.sidebar_mode == super::SidebarMode::Settings);
     assert_eq!(app.settings.explorer_width, 250.0);
     assert_eq!(app.settings.appearance, Appearance::Glacier);
     assert_eq!(

@@ -15,6 +15,13 @@ pub(crate) enum Appearance {
     Linen,
 }
 
+pub(crate) const APPEARANCE_PRESETS: [(Appearance, &str); 4] = [
+    (Appearance::Light, "Nord Light"),
+    (Appearance::Dark, "Nord Dark"),
+    (Appearance::Glacier, "Glacier"),
+    (Appearance::Linen, "Linen"),
+];
+
 pub(crate) fn preset(appearance: Appearance) -> Theme {
     let rgb = |hex: u32| Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
     // Approved reference: ui-mocks/ui-upgrade.html.

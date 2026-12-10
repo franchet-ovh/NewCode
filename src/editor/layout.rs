@@ -238,12 +238,7 @@ impl EditorApp {
             self.indentation_menu(ui);
         });
         theme::menu_button(ui, "Appearance", |ui| {
-            for (value, label) in [
-                (theme::Appearance::Light, "Nord Light"),
-                (theme::Appearance::Dark, "Nord Dark"),
-                (theme::Appearance::Glacier, "Glacier"),
-                (theme::Appearance::Linen, "Linen"),
-            ] {
+            for (value, label) in theme::APPEARANCE_PRESETS {
                 if ui
                     .add(theme::menu_item(label).checked(self.settings.appearance == value))
                     .clicked()
@@ -281,7 +276,13 @@ impl EditorApp {
     pub(super) fn select_appearance(&mut self, ctx: &egui::Context, appearance: theme::Appearance) {
         self.settings.appearance = appearance;
         theme::apply(ctx, appearance);
-        self.save_settings();
+        if let Err(error) = self.save_settings_result() {
+            log::warn!("Workspace settings write failed: {error}");
+            self.status = format!("Could not save appearance: {error}");
+        } else if self.settings.workspace.is_some() {
+            self.status = "Workspace appearance saved".into();
+        }
+        ctx.request_repaint();
     }
 
     pub(super) fn activity_bar(&mut self, root: &mut egui::Ui) {
@@ -347,6 +348,16 @@ impl EditorApp {
                         self.sidebar_mode = SidebarMode::AddonManager;
                         self.addons.open_manager();
                         self.addons.take_manager_request();
+                    }
+                    if theme::nav_button(
+                        ui,
+                        Icon::Settings,
+                        self.sidebar_mode == SidebarMode::Settings,
+                        "Settings",
+                    )
+                    .clicked()
+                    {
+                        self.sidebar_mode = SidebarMode::Settings;
                     }
                     if self
                         .addons

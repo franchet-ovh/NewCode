@@ -146,7 +146,7 @@ impl EditorApp {
                     self.sidebar_mode = SidebarMode::Git;
                 }
             }
-            Action::Indentation => self.indentation.open = true,
+            Action::Indentation => self.open_indentation_settings(ctx),
             Action::Logs => {
                 self.logs.show_diagnostics();
                 self.bottom_tab = Tab::Logs;

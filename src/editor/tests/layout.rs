@@ -53,6 +53,7 @@ fn themed_window_fits_compact_and_standard_sizes() {
             SidebarMode::Search,
             SidebarMode::Git,
             SidebarMode::AddonManager,
+            SidebarMode::Settings,
         ] {
             app.sidebar_mode = sidebar;
             for _ in 0..3 {
