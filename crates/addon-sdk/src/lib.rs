@@ -609,6 +609,12 @@ pub enum GitOperation {
         remote: String,
         branch: String,
     },
+    /// Fetch the PR base, rebase a validated agent branch, and push it.
+    PublishRebased {
+        remote: String,
+        branch: String,
+        base: String,
+    },
     DeleteLocal {
         branch: String,
         expected: String,
@@ -626,7 +632,10 @@ pub enum GitOperation {
 }
 impl GitOperation {
     pub fn changes_worktree(&self) -> bool {
-        matches!(self, Self::Checkout { .. } | Self::DeleteLocal { .. })
+        matches!(
+            self,
+            Self::Checkout { .. } | Self::DeleteLocal { .. } | Self::PublishRebased { .. }
+        )
     }
     pub fn mutation(&self) -> bool {
         !matches!(self, Self::Read { .. })

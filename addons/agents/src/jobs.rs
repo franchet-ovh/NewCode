@@ -921,6 +921,18 @@ impl Manager {
             {
                 ()
             }
+            GitOperation::PublishRebased {
+                remote,
+                branch,
+                base,
+            } if record.status == "publishing"
+                && remote == &record.request.remote
+                && branch == &record.request.branch
+                && record.request.metadata["base"].as_str() == Some(base.as_str())
+                && record.request.metadata["repair"].as_bool() != Some(true) =>
+            {
+                ()
+            }
             _ => return Err("This operation is not allowed for an agent worktree".into()),
         }
         Ok(record.worktree.clone())
@@ -1756,6 +1768,8 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
     #[test]
     fn isolated_jobs_preserve_checkout_and_deduplicate_and_resume() {
         let (temp, repo, worker, mut manager, manifest, mut request) = fixture();
+        command(&repo, &["push", "origin", "main"]).unwrap();
+        request.metadata["base"] = serde_json::json!("main");
         request.metadata["state"] = serde_json::json!("open");
         let capture = temp.path().join("input.json");
         let script = fs::read_to_string(&worker)
@@ -1824,6 +1838,44 @@ printf '%s\n' '{"diagnostic":"fatal: read-only file system (api_key=fixture-secr
                 )
                 .is_err()
         );
+        let publish = |remote: &str, branch: &str, base: &str| GitOperation::PublishRebased {
+            remote: remote.into(),
+            branch: branch.into(),
+            base: base.into(),
+        };
+        let matching = publish("origin", &done.request.branch, "main");
+        assert!(
+            manager
+                .git_workspace("github", &done.id, &matching)
+                .is_err()
+        );
+        manager
+            .update(
+                "github",
+                &done.id,
+                "publishing".into(),
+                "claimed".into(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            manager
+                .git_workspace("github", &done.id, &matching)
+                .unwrap(),
+            done.worktree
+        );
+        for mismatch in [
+            publish("other", &done.request.branch, "main"),
+            publish("origin", "other", "main"),
+            publish("origin", &done.request.branch, "other"),
+        ] {
+            assert!(
+                manager
+                    .git_workspace("github", &done.id, &mismatch)
+                    .is_err()
+            );
+        }
         manager
             .update(
                 "github",
