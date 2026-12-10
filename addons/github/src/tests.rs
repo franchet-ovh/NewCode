@@ -759,7 +759,6 @@ fn completed_agent_pushes_before_creating_a_non_draft_pr() {
         ok(json!([])),
         text("publishing"),
         text("committed"),
-        text("1"),
         text("pushed"),
         ok(json!({"html_url":"https://github.com/owner/project/pull/43"})),
         text("published"),
@@ -772,9 +771,9 @@ fn completed_agent_pushes_before_creating_a_non_draft_pr() {
             matches!(
                 r,
                 Service::AgentGit {
-                    operation: GitOperation::Push { .. },
+                    operation: GitOperation::PublishRebased { remote, branch, base },
                     ..
-                }
+                } if remote == "origin" && branch == "ai/issue-42" && base == "main"
             )
         })
         .unwrap();
@@ -789,6 +788,33 @@ fn completed_agent_pushes_before_creating_a_non_draft_pr() {
     assert!(
         matches!(host.requests.last().unwrap(),Service::AgentUpdate{status,pr_url:Some(_),..} if status=="published")
     );
+}
+
+#[test]
+fn failed_rebased_publication_blocks_without_creating_a_pr() {
+    let mut app = app();
+    app.stored.automation.insert(repo().slug(), false);
+    let mut host = Fake::from(vec![
+        ok(json!([agent_record("completed")])),
+        text("claimed"),
+        ok(queued_issue()),
+        text("https://github.com/owner/project.git"),
+        ok(json!([])),
+        text("publishing"),
+        text("committed"),
+        ServiceReply::error("git", "Could not rebase onto origin/main"),
+        text("blocked"),
+    ]);
+    app.automation_tick(&mut host).unwrap();
+    assert!(matches!(
+        host.requests.as_slice(),
+        [.., Service::AgentGit { operation: GitOperation::PublishRebased { .. }, .. },
+         Service::AgentUpdate { status, message, .. }]
+         if status == "blocked" && message.contains("Could not rebase")
+    ));
+    assert!(!host.requests.iter().any(
+        |r| matches!(r, Service::Run {input:Some(body),..} if body.contains("\"draft\":false"))
+    ));
 }
 
 #[test]
@@ -808,7 +834,9 @@ fn publication_recovery_finds_existing_pr_without_committing_or_pushing_again() 
     assert!(!host.requests.iter().any(|r| matches!(
         r,
         Service::AgentGit {
-            operation: GitOperation::Commit { .. } | GitOperation::Push { .. },
+            operation: GitOperation::Commit { .. }
+                | GitOperation::Push { .. }
+                | GitOperation::PublishRebased { .. },
             ..
         }
     )));

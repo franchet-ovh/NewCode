@@ -230,26 +230,36 @@ impl App {
             if record.request.metadata["expected_head"].as_str() == Some(head.trim()) {
                 return Err("Repair returned ready without a new commit; inspect the failed checks before retrying".into());
             }
+            let range = format!("{}/{base}..HEAD", record.request.remote);
+            let commits = self.agent_git(
+                host,
+                record,
+                GitOperation::Read {
+                    args: vec!["rev-list".into(), "--count".into(), range],
+                },
+            )?;
+            if commits.trim() == "0" {
+                return Err("Agent returned ready but made no changes; no PR created".into());
+            }
+            self.agent_git(
+                host,
+                record,
+                GitOperation::Push {
+                    remote: record.request.remote.clone(),
+                    branch: branch.clone(),
+                },
+            )?;
+        } else {
+            self.agent_git(
+                host,
+                record,
+                GitOperation::PublishRebased {
+                    remote: record.request.remote.clone(),
+                    branch: branch.clone(),
+                    base: base.into(),
+                },
+            )?;
         }
-        let range = format!("{}/{base}..HEAD", record.request.remote);
-        let commits = self.agent_git(
-            host,
-            record,
-            GitOperation::Read {
-                args: vec!["rev-list".into(), "--count".into(), range],
-            },
-        )?;
-        if commits.trim() == "0" {
-            return Err("Agent returned ready but made no changes; no PR created".into());
-        }
-        self.agent_git(
-            host,
-            record,
-            GitOperation::Push {
-                remote: record.request.remote.clone(),
-                branch: branch.clone(),
-            },
-        )?;
         let body = format!(
             "{}\n\nValidation:\n{}\n\nCloses #{number}\n\nAgent session: {}",
             result.body.trim(),

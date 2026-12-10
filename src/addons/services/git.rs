@@ -98,6 +98,145 @@ fn git_token(manifest: &Manifest, url: &str) -> Option<String> {
         .flatten()
 }
 
+fn authenticated_git(
+    manifest: &Manifest,
+    workspace: &Path,
+    runtime: Option<&Runtime>,
+    args: &[String],
+    url: &str,
+) -> Result<String, String> {
+    let secret = git_token(manifest, url);
+    run(
+        git_command(workspace, runtime, args, secret.as_deref(), Some(url))?,
+        None,
+        secret.as_deref(),
+    )
+    .result()
+}
+
+const REBASE_STATE: &[&str] = &["rebase-merge", "rebase-apply"];
+
+fn git_state_exists(workspace: &Path, markers: &[&str]) -> Result<bool, String> {
+    for marker in markers {
+        let path = git(workspace, None, &["rev-parse", "--git-path", marker])?;
+        match std::fs::symlink_metadata(workspace.join(path.trim_end_matches('\n'))) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(format!("Cannot inspect Git state ({marker}): {error}")),
+        }
+    }
+    Ok(false)
+}
+
+fn publish_rebased(
+    manifest: &Manifest,
+    workspace: &Path,
+    remote: &str,
+    branch: &str,
+    base: &str,
+) -> Result<String, String> {
+    let base_ref = format!("refs/heads/{base}");
+    git(workspace, None, &["check-ref-format", &base_ref])?;
+    valid_branch(workspace, None, branch)?;
+    if git_state_exists(workspace, REBASE_STATE)?
+        || git_state_exists(
+            workspace,
+            &[
+                "MERGE_HEAD",
+                "CHERRY_PICK_HEAD",
+                "REVERT_HEAD",
+                "sequencer",
+                "BISECT_START",
+            ],
+        )?
+        || !git(
+            workspace,
+            None,
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+            ],
+        )?
+        .trim()
+        .is_empty()
+    {
+        return Err(
+            "Publication requires a clean worktree with no Git operation in progress".into(),
+        );
+    }
+    let url = remote_url(workspace, None, remote)?;
+    let push_url = push_url(workspace, None, remote)?;
+    // Fetch only the configured base and resolve the commit from this fetch.
+    authenticated_git(
+        manifest,
+        workspace,
+        None,
+        &[
+            "fetch".into(),
+            "--no-tags".into(),
+            "--no-prune".into(),
+            "--no-recurse-submodules".into(),
+            "--refmap=".into(),
+            "--".into(),
+            remote.into(),
+            base_ref,
+        ],
+        &url,
+    )
+    .map_err(|error| format!("Could not fetch {remote}/{base}: {error}"))?;
+    let base_commit = git(
+        workspace,
+        None,
+        &["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+    )?;
+    if let Err(error) = git(
+        workspace,
+        None,
+        &[
+            "-c",
+            "rebase.updateRefs=false",
+            "rebase",
+            "--no-autostash",
+            base_commit.trim(),
+        ],
+    ) {
+        let recovery = git_state_exists(workspace, REBASE_STATE).and_then(|in_progress| {
+            if in_progress {
+                git(workspace, None, &["rebase", "--abort"])?;
+            }
+            Ok(())
+        });
+        let error = format!("Could not rebase onto {remote}/{base}: {error}");
+        return Err(match recovery {
+            Ok(()) => error,
+            Err(abort_error) => {
+                format!("{error}\nCould not confirm or abort the rebase: {abort_error}")
+            }
+        });
+    }
+    let range = format!("{}..HEAD", base_commit.trim());
+    if git(workspace, None, &["rev-list", "--count", &range])?.trim() == "0" {
+        return Err("No commits remain above the PR base after rebase; no PR created".into());
+    }
+    authenticated_git(
+        manifest,
+        workspace,
+        None,
+        &[
+            "push".into(),
+            "--set-upstream".into(),
+            "--no-follow-tags".into(),
+            "--".into(),
+            remote.into(),
+            format!("refs/heads/{branch}:refs/heads/{branch}"),
+        ],
+        &push_url,
+    )
+    .map_err(|error| format!("Could not push {branch} to {remote} after rebase: {error}"))
+}
+
 pub(super) fn execute(
     manifest: &Manifest,
     workspace: &Path,
@@ -134,6 +273,20 @@ pub(in crate::addons) fn execute_for_branch(
         }
         let pushing = matches!(&operation, GitOperation::Push { .. });
         match operation {
+            GitOperation::PublishRebased {
+                remote,
+                branch,
+                base,
+            } => {
+                if expected_branch != Some(branch.as_str())
+                    || fingerprint.is_none()
+                    || runtime.is_some()
+                {
+                    return Err("Rebased publication requires a validated agent worktree".into());
+                }
+                // Keep the push under this lease because rebasing can change the fingerprint.
+                publish_rebased(manifest, workspace, &remote, &branch, &base)
+            }
             GitOperation::RemoveWorktree { expected } => {
                 if expected_branch.is_none() || runtime.is_some() {
                     return Err("Only editor-owned host agent worktrees can be removed".into());
@@ -223,13 +376,7 @@ pub(in crate::addons) fn execute_for_branch(
                         format!("refs/heads/{branch}:refs/remotes/{remote}/{branch}"),
                     ]
                 };
-                let secret = git_token(manifest, &url);
-                run(
-                    git_command(workspace, runtime, &args, secret.as_deref(), Some(&url))?,
-                    None,
-                    secret.as_deref(),
-                )
-                .result()
+                authenticated_git(manifest, workspace, runtime, &args, &url)
             }
             GitOperation::Checkout { branch, remote } => {
                 valid_branch(workspace, runtime, &branch)?;
@@ -388,8 +535,10 @@ mod publication_tests {
         command(&["add", "."]);
         command(&["commit", "-m", "initial"]);
         let manifest = Manifest::default();
-        let operation = GitOperation::Commit {
-            message: "publish".into(),
+        let operation = GitOperation::PublishRebased {
+            remote: "origin".into(),
+            branch: "job".into(),
+            base: "main".into(),
         };
         let reply = execute_for_branch(
             &manifest,
@@ -413,6 +562,107 @@ mod publication_tests {
         );
         assert!(!reply.ok);
         assert!(reply.output.contains("changed after validation"));
+    }
+
+    #[test]
+    fn rebased_publication_handles_advanced_base_conflict_empty_range_and_push_rejection() {
+        for scenario in ["success", "conflict", "empty", "rejection"] {
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = temp.path();
+            let remote = workspace.join("remote.git");
+            let repo = workspace.join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            let command = |args: &[&str]| git(&repo, None, args).unwrap().trim().to_owned();
+            let write = |path, data| std::fs::write(repo.join(path), data).unwrap();
+            let commit = |message| {
+                command(&["add", "--all"]);
+                command(&["commit", "-m", message]);
+            };
+            command(&["init", "-b", "main"]);
+            command(&["config", "user.name", "Agent test"]);
+            command(&["config", "user.email", "agent@example.test"]);
+            write("base", "initial");
+            commit("initial");
+            command(&["switch", "-c", "job"]);
+            match scenario {
+                "conflict" => write("base", "job"),
+                "empty" => write("base", "advanced"),
+                _ => write("job-file", "agent change"),
+            }
+            commit("agent changes");
+            let original = command(&["rev-parse", "HEAD"]);
+            command(&["switch", "main"]);
+            write("base", "advanced");
+            commit("advance base");
+            let base = command(&["rev-parse", "HEAD"]);
+            let remote_path = remote.to_str().unwrap();
+            command(&["clone", "--bare", ".", remote_path]);
+            if scenario != "rejection" {
+                git(&remote, None, &["update-ref", "-d", "refs/heads/job"]).unwrap();
+            }
+            command(&["remote", "add", "origin", remote_path]);
+            let worktree = workspace.join("worktree");
+            command(&["worktree", "add", worktree.to_str().unwrap(), "job"]);
+            let fingerprint = focus_addon_support::agent::worktree_fingerprint(&worktree).unwrap();
+            let command = |args: &[&str]| git(&worktree, None, args).unwrap().trim().to_owned();
+
+            let reply = execute_for_branch(
+                &Manifest::default(),
+                &worktree,
+                None,
+                GitOperation::PublishRebased {
+                    remote: "origin".into(),
+                    branch: "job".into(),
+                    base: "main".into(),
+                },
+                Some("job"),
+                Some(&fingerprint),
+            );
+            assert_eq!(command(&["branch", "--show-current"]), "job");
+            assert!(command(&["status", "--porcelain"]).is_empty());
+            assert!(!git_state_exists(&worktree, REBASE_STATE).unwrap());
+            let head = command(&["rev-parse", "HEAD"]);
+            let pushed = git(&remote, None, &["rev-parse", "--verify", "refs/heads/job"]);
+            match scenario {
+                "success" => {
+                    assert!(reply.ok, "{}", reply.output);
+                    assert_eq!(command(&["rev-parse", "HEAD^"]), base);
+                    assert_eq!(pushed.unwrap().trim(), head);
+                }
+                "conflict" => {
+                    assert!(
+                        !reply.ok && reply.output.contains("Could not rebase"),
+                        "{}",
+                        reply.output
+                    );
+                    assert_eq!(head, original);
+                    assert_eq!(
+                        std::fs::read_to_string(worktree.join("base")).unwrap(),
+                        "job"
+                    );
+                    assert!(pushed.is_err());
+                }
+                "empty" => {
+                    assert!(
+                        !reply.ok && reply.output.contains("No commits remain"),
+                        "{}",
+                        reply.output
+                    );
+                    assert_eq!(head, base);
+                    assert!(pushed.is_err());
+                }
+                "rejection" => {
+                    assert!(
+                        !reply.ok && reply.output.contains("Could not push"),
+                        "{}",
+                        reply.output
+                    );
+                    assert_eq!(command(&["rev-parse", "HEAD^"]), base);
+                    assert_eq!(pushed.unwrap().trim(), original);
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 }
 
