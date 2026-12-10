@@ -271,11 +271,10 @@ impl EditorApp {
             }
             // A new identity also clears stale undo history containing discarded edits.
             self.next_document_id += 1;
-            if let Some(id) = self.document_ids.insert(
-                path.to_path_buf(),
-                egui::Id::new(("document_editor", self.next_document_id)),
-            ) {
+            let new_id = egui::Id::new(("document_editor", self.next_document_id));
+            if let Some(id) = self.document_ids.insert(path.to_path_buf(), new_id) {
                 self.source_history.remove(&id);
+                self.document_previews.reload(id, new_id);
             }
             self.unsaved_files.remove(path);
             self.disk_changes.remember(path, text, version);

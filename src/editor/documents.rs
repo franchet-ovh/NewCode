@@ -96,6 +96,7 @@ impl EditorApp {
                 }
                 if let Some(id) = self.document_ids.remove(&preview) {
                     self.source_history.remove(&id);
+                    self.document_previews.forget(id);
                 }
                 self.disk_changes.forget(&preview);
                 self.open_files.iter().position(|open| open == &preview)
@@ -204,6 +205,7 @@ impl EditorApp {
         self.disk_changes.forget(&path);
         if let Some(id) = self.document_ids.remove(&path) {
             self.source_history.remove(&id);
+            self.document_previews.forget(id);
         }
         self.unsaved_files.remove(&path);
         self.keep_preview(&path);

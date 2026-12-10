@@ -194,6 +194,8 @@ pub fn apply(ctx: &egui::Context) {
 #[derive(Clone, Copy)]
 pub enum Icon {
     Plus,
+    Preview,
+    Source,
     Folder,
     File,
     Search,
@@ -232,6 +234,25 @@ pub fn paint_icon(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
         );
     };
     match icon {
+        Icon::Preview => {
+            line(&[
+                (1., 10.),
+                (5., 6.),
+                (10., 4.),
+                (15., 6.),
+                (19., 10.),
+                (15., 14.),
+                (10., 16.),
+                (5., 14.),
+                (1., 10.),
+            ]);
+            painter.circle_stroke(p(10., 10.), rect.width() * 0.13, stroke);
+        }
+        Icon::Source => {
+            line(&[(6., 6.), (2., 10.), (6., 14.)]);
+            line(&[(14., 6.), (18., 10.), (14., 14.)]);
+            line(&[(12., 4.), (8., 16.)]);
+        }
         Icon::Plus => {
             line(&[(10., 4.), (10., 16.)]);
             line(&[(4., 10.), (16., 10.)]);
