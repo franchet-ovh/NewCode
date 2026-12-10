@@ -266,7 +266,7 @@ impl EditorApp {
         self.rename_target = None;
         self.rename_text.clear();
         self.search_query.clear();
-        self.search_results.clear();
+        self.workspace_search.invalidate();
         self.find_open = false;
         self.find_query.clear();
         self.find_query_snapshot.clear();
