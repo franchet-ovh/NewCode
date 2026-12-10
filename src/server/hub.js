@@ -9,6 +9,7 @@ const stopDialog = document.querySelector('#stop-dialog');
 const waiting = new Set(), stopping = new Set();
 let selected = location.hash.slice(1), records = [], workspaces = [], stopId = null;
 let editorSnapshot = '', workspaceSnapshot = '';
+let refreshTimer, refreshing = false, refreshQueued = false;
 const sidebar = document.querySelector('#hub-sidebar');
 const sidebarToggle = document.querySelector('#sidebar-toggle');
 const sidebarBackdrop = document.querySelector('#sidebar-backdrop');
@@ -38,8 +39,8 @@ showSidebar(sidebarOpen);
 
 
 function error(element, message = '') { element.textContent = message; element.hidden = !message; }
-async function api(path, method = 'GET', body) {
-  const response = await fetch(path, {method, cache:'no-store', ...(body === undefined ? {} : {body:JSON.stringify(body), headers:{'Content-Type':'application/json'}})});
+async function api(path, method = 'GET', body, signal) {
+  const response = await fetch(path, {method, signal, cache:'no-store', ...(body === undefined ? {} : {body:JSON.stringify(body), headers:{'Content-Type':'application/json'}})});
   const text = await response.text();
   let value;
   try { value = JSON.parse(text); } catch { value = {error:text}; }
@@ -63,6 +64,8 @@ async function start(workspace) {
     if (value.editor_id) { waiting.delete(workspace.id); select(value.editor_id); }
   } catch (failure) { waiting.delete(workspace.id); error(actionError, failure.message); }
   workspaceSnapshot = '';
+  render();
+  void refresh();
 }
 async function stop(id, choice = null) {
   if (stopping.has(id)) return;
@@ -75,9 +78,50 @@ async function stop(id, choice = null) {
       document.querySelector('#stop-message').textContent = `Save changes before stopping ${records.find(record => record.id === id)?.title || 'this editor'}?`;
       if (!stopDialog.open) stopDialog.showModal();
     } else if (!response.ok) throw new Error(value.error || 'Could not stop editor');
-    else { stopDialog.close(); stopId = null; }
+    else { stopDialog.close(); stopId = null; void refresh(); }
   } catch (failure) { error(stopDialog.open ? document.querySelector('#stop-error') : actionError, failure.message); }
   finally { stopping.delete(id); }
+}
+const taskStatusLabels = {
+  preparing: 'Preparing', completed: 'Completed', publishing: 'Publishing', planned: 'Planned',
+  published: 'Published', merging: 'Merging', merged: 'Merged', blocked: 'Error',
+  needs_input: 'Needs input', interrupted: 'Interrupted', cancelled: 'Cancelled',
+  deleting: 'Deletion pending', other: 'Other',
+};
+function taskGauge(label, count, total) {
+  const gauge = document.createElement('div'); gauge.className = 'task-gauge';
+  const caption = document.createElement('span'); caption.textContent = label;
+  const ratio = document.createElement('span'); ratio.textContent = `${count}/${total}`;
+  const meter = document.createElement('meter');
+  meter.max = Math.max(total, 1); meter.value = count;
+  meter.setAttribute('aria-label', label);
+  meter.setAttribute('aria-valuetext', `${count} of ${total} tasks`);
+  gauge.append(caption, ratio, meter);
+  return gauge;
+}
+function renderTaskSummaries() {
+  for (const [index, row] of [...workspaceList.children].entries()) {
+    const workspace = workspaces[index];
+    if (!workspace) continue;
+    for (const session of row.querySelectorAll('.workspace-session')) {
+      const summary = workspace.task_summaries?.[session.dataset.editor];
+      const key = JSON.stringify(summary ?? null);
+      if (session.dataset.tasks === key) continue;
+      session.dataset.tasks = key;
+      const running = session.querySelector('.workspace-running');
+      const statuses = session.querySelector('.workspace-task-statuses');
+      statuses.replaceChildren();
+      if (!summary) {
+        running.textContent = 'Task status unavailable';
+        continue;
+      }
+      running.replaceChildren(taskGauge('Running tasks', summary.running, summary.total));
+      for (const [status, label] of Object.entries(taskStatusLabels)) {
+        const count = summary.by_status[status];
+        if (count) statuses.append(taskGauge(label, count, summary.total));
+      }
+    }
+  }
 }
 function render() {
   const editorKey = JSON.stringify(records);
@@ -97,7 +141,7 @@ function render() {
       list.append(row);
     }
   }
-  const workspaceKey = JSON.stringify([workspaces, [...waiting]]);
+  const workspaceKey = JSON.stringify([workspaces.map(({task_summaries, ...workspace}) => workspace), [...waiting]]);
   if (workspaceSnapshot !== workspaceKey) {
     workspaceSnapshot = workspaceKey; workspaceList.replaceChildren();
     for (const workspace of workspaces) {
@@ -109,8 +153,13 @@ function render() {
       row.append(title, path, detail);
       if (workspace.editors.length) {
         for (const id of workspace.editors) {
+          const session = document.createElement('div'); session.className = 'workspace-session'; session.dataset.editor = id;
+          const open = document.createElement('div'); open.className = 'workspace-open';
           const button = document.createElement('button'); button.textContent = workspace.editors.length > 1 ? `Open ${id.slice(0,6)}` : 'Open';
-          button.addEventListener('click', () => select(id)); row.append(button);
+          button.addEventListener('click', () => select(id));
+          const running = document.createElement('div'); running.className = 'workspace-running';
+          const statuses = document.createElement('div'); statuses.className = 'workspace-task-statuses';
+          open.append(button, running); session.append(open, statuses); row.append(session);
         }
       } else {
         const button = document.createElement('button'); button.className = 'start-workspace'; button.textContent = 'Start';
@@ -122,11 +171,23 @@ function render() {
     }
     if (!workspaces.length) { const hint = document.createElement('p'); hint.className = 'subtitle'; hint.textContent = 'Previously opened workspaces will be listed here.'; workspaceList.append(hint); }
   }
+  renderTaskSummaries();
   status.textContent = records.length ? `${records.length} editor${records.length === 1 ? '' : 's'} running` : 'No editors are open';
 }
-async function refresh() {
+async function refresh(onLoad = false) {
+  if (document.hidden && !onLoad) return;
+  clearTimeout(refreshTimer);
+  if (refreshing) { refreshQueued = true; return; }
+  refreshing = true;
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), 10000);
   try {
-    const [editors, known] = await Promise.all([api('/api/editors'), api('/api/workspaces')]);
+    const responses = await Promise.allSettled([
+      api('/api/editors', 'GET', undefined, controller.signal),
+      api('/api/workspaces', 'GET', undefined, controller.signal),
+    ]);
+    if (responses.some(result => result.status === 'rejected')) throw new Error('Could not load editors and workspaces');
+    const [editors, known] = responses.map(result => result.value);
     if (!editors.response.ok || !known.response.ok) throw new Error('Could not load editors and workspaces');
     records = editors.value; workspaces = known.value;
     for (const id of [...waiting]) {
@@ -140,7 +201,12 @@ async function refresh() {
       if (records.length) select(records[0].id);
     } else if (!frame.getAttribute('src')) select(selected);
   } catch (failure) { status.textContent = failure.message; }
-  setTimeout(refresh, 1000);
+  finally {
+    clearTimeout(deadline);
+    refreshing = false;
+    if (refreshQueued) { refreshQueued = false; void refresh(); }
+    else if (!document.hidden) refreshTimer = setTimeout(refresh, 5000);
+  }
 }
 document.querySelector('#add-workspace').addEventListener('click', () => { error(document.querySelector('#add-error')); addDialog.showModal(); document.querySelector('#workspace-path').focus(); });
 document.querySelector('#add-cancel').addEventListener('click', () => addDialog.close());
@@ -150,11 +216,15 @@ document.querySelector('#add-form').addEventListener('submit', async event => {
   try {
     const {response, value} = await api('/api/workspaces', 'POST', {path:document.querySelector('#workspace-path').value.trim()});
     if (!response.ok) throw new Error(value.error || 'Could not add workspace');
-    addDialog.close(); document.querySelector('#add-form').reset();
+    addDialog.close(); document.querySelector('#add-form').reset(); void refresh();
   } catch (failure) { error(document.querySelector('#add-error'), failure.message); }
   finally { button.disabled = false; }
 });
 document.querySelector('#stop-save').addEventListener('click', () => void stop(stopId, 'save'));
 document.querySelector('#stop-discard').addEventListener('click', () => void stop(stopId, 'discard'));
 document.querySelector('#stop-cancel').addEventListener('click', () => { stopDialog.close(); stopId = null; });
-void refresh();
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) clearTimeout(refreshTimer);
+  else void refresh();
+});
+void refresh(true);

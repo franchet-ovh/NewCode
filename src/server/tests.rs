@@ -42,13 +42,14 @@ fn authenticated_catalog_and_private_proxy() {
     })
     .unwrap();
     assert_eq!(config.address.to_string(), "0.0.0.0:8999");
+    let workspace_path = root.path().canonicalize().unwrap();
     let private = Server::http("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", private.server_addr().to_ip().unwrap());
-    let registration = registry::Registration::new(
+    let mut registration = registry::Registration::new(
         endpoint.clone(),
         "instance-capability".into(),
         "native",
-        Some(root.path().into()),
+        Some(workspace_path.clone()),
     )
     .unwrap();
     let id = registration.record.id.clone();
@@ -163,6 +164,72 @@ fn authenticated_catalog_and_private_proxy() {
     for secret in ["instance-capability", "endpoint", "token", &endpoint] {
         assert!(!catalog.contains(secret));
     }
+    let mut sibling = registry::Registration::new(
+        endpoint.clone(),
+        "sibling-capability".into(),
+        "native",
+        Some(workspace_path.clone()),
+    )
+    .unwrap();
+    let sibling_id = sibling.record.id.clone();
+    let workspace_catalog = || -> serde_json::Value {
+        let body = get("/api/workspaces")
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap();
+        assert!(!body.contains("capability"));
+        serde_json::from_str(&body).unwrap()
+    };
+    let initial = workspace_catalog();
+    let workspace_id = initial[0]["id"].clone();
+    assert_eq!(initial[0]["task_summaries"], serde_json::json!({}));
+
+    let running = serde_json::json!({"total": 2, "running": 1, "by_status": {
+        "running": 1, "completed": 1
+    }});
+    let summary = serde_json::from_value(running.clone()).unwrap();
+    registration.update(
+        "Running".into(),
+        Some(workspace_path.clone()),
+        Some(&summary),
+    );
+    let empty = serde_json::json!({"total": 0, "running": 0, "by_status": {}});
+    let empty_summary = serde_json::from_value(empty.clone()).unwrap();
+    sibling.update(
+        "Empty".into(),
+        Some(workspace_path.clone()),
+        Some(&empty_summary),
+    );
+    let active = workspace_catalog();
+    assert_eq!(active[0]["editors"].as_array().unwrap().len(), 2);
+    assert_eq!(active[0]["task_summaries"][&id], running);
+    assert_eq!(active[0]["task_summaries"][&sibling_id], empty);
+
+    let new_workspace = workspace_path.join("another");
+    std::fs::create_dir(&new_workspace).unwrap();
+    sibling.update("Another".into(), Some(new_workspace), None);
+    let switched = workspace_catalog();
+    let original = switched
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == workspace_id)
+        .unwrap();
+    assert_eq!(original["editors"], serde_json::json!([id]));
+    assert_eq!(original["task_summaries"].as_object().unwrap().len(), 1);
+    let another = switched
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] != workspace_id)
+        .unwrap();
+    assert_eq!(another["editors"], serde_json::json!([sibling_id]));
+    assert_eq!(another["task_summaries"], serde_json::json!({}));
+    drop(sibling);
+
     assert_eq!(
         get(&format!("/editors/{id}/")).send().unwrap().status(),
         200
@@ -207,6 +274,10 @@ fn authenticated_catalog_and_private_proxy() {
     );
     drop(registration);
     assert_eq!(get("/api/editors").send().unwrap().text().unwrap(), "[]");
+    for workspace in workspace_catalog().as_array().unwrap() {
+        assert_eq!(workspace["editors"], serde_json::json!([]));
+        assert_eq!(workspace["task_summaries"], serde_json::json!({}));
+    }
     assert_eq!(post("frame").body("{}").send().unwrap().status(), 410);
     stop.store(true, Ordering::Release);
     gateway.join().unwrap();

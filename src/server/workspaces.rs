@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io,
     os::unix::{
         fs::{MetadataExt, PermissionsExt},
@@ -90,7 +90,14 @@ impl State {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         Ok(workspaces.into_iter().map(|workspace| {
-            let editors: Vec<_> = records.iter().filter(|record| record.workspace.as_ref() == Some(&workspace.path)).map(|record| record.id.clone()).collect();
+            let mut editors = Vec::new();
+            let mut task_summaries = BTreeMap::new();
+            for record in records.iter().filter(|record| record.workspace.as_ref() == Some(&workspace.path)) {
+                editors.push(&record.id);
+                if let Some(summary) = &record.task_summary {
+                    task_summaries.insert(&record.id, summary);
+                }
+            }
             if let Some(launch) = launches.get_mut(&workspace.id) {
                 if !alive(launch.pid) && launch.error.is_none() { launch.error = Some("Editor exited before registering. Try Start again.".into()); }
                 if alive(launch.pid) && now().saturating_sub(launch.started) >= 30 { launch.error = Some("Editor startup timed out; its process is still running. No additional copy will be started.".into()); }
@@ -100,7 +107,7 @@ impl State {
             let launching = pending.is_some_and(|launch| alive(launch.pid));
             let error = pending.and_then(|launch| launch.error.clone());
             let state = if !editors.is_empty() { "running" } else if error.is_some() { "failed" } else if launching { "starting" } else if !workspace.path.is_dir() { "unavailable" } else { "stopped" };
-            serde_json::json!({"id": workspace.id, "name": workspace.path.file_name().unwrap_or(workspace.path.as_os_str()).to_string_lossy(), "path": workspace.path, "state": state, "editors": editors, "error": error, "launching": launching})
+            serde_json::json!({"id": workspace.id, "name": workspace.path.file_name().unwrap_or(workspace.path.as_os_str()).to_string_lossy(), "path": workspace.path, "state": state, "editors": editors, "task_summaries": task_summaries, "error": error, "launching": launching})
         }).collect())
     }
     pub fn start(

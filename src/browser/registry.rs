@@ -1,9 +1,11 @@
 //! Private per-user discovery; instance capabilities never appear in the public catalog.
+use focus_addon_sdk::AgentTaskSummary;
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::PathBuf,
+    time::{Duration, Instant},
 };
 
 pub(crate) fn random_id() -> io::Result<String> {
@@ -22,6 +24,8 @@ pub(crate) struct Record {
     pub title: String,
     pub workspace: Option<PathBuf>,
     pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_summary: Option<AgentTaskSummary>,
 }
 
 pub(crate) fn runtime_directory() -> io::Result<PathBuf> {
@@ -53,6 +57,7 @@ pub(crate) struct Registration {
     path: PathBuf,
     pub record: Record,
     announcer: Option<Announcer>,
+    retry_at: Option<Instant>,
 }
 impl Registration {
     pub fn new(
@@ -71,6 +76,7 @@ impl Registration {
             title: crate::launch::window_title(workspace.as_deref()),
             workspace,
             mode: mode.into(),
+            task_summary: None,
         };
         if let Some(path) = &record.workspace {
             let _ = crate::workspaces::remember(path);
@@ -79,24 +85,39 @@ impl Registration {
             announcer: None,
             path: directory()?.join(format!("{id}.json")),
             record,
+            retry_at: None,
         };
         registration.write()?;
         registration.announcer = Some(Announcer::start(registration.record.id.clone()));
         Ok(registration)
     }
-    pub fn update(&mut self, title: String, workspace: Option<PathBuf>) {
-        if self.record.title != title || self.record.workspace != workspace {
-            self.record.title = title;
-            self.record.workspace = workspace;
-            if let Some(path) = &self.record.workspace {
-                let _ = crate::workspaces::remember(path);
-            }
-            if let Err(error) = self.write() {
-                log::warn!("Could not update editor registration: {error}");
-            }
-            if let Some(announcer) = &self.announcer {
-                let _ = announcer.wake.try_send(());
-            }
+    pub fn update(
+        &mut self,
+        title: String,
+        workspace: Option<PathBuf>,
+        task_summary: Option<&AgentTaskSummary>,
+    ) {
+        let metadata_changed = self.record.title != title || self.record.workspace != workspace;
+        if !metadata_changed
+            && self.record.task_summary.as_ref() == task_summary
+            && self
+                .retry_at
+                .is_none_or(|retry_at| Instant::now() < retry_at)
+        {
+            return;
+        }
+        if metadata_changed && let Some(path) = &workspace {
+            let _ = crate::workspaces::remember(path);
+        }
+        self.record.title = title;
+        self.record.workspace = workspace;
+        self.record.task_summary = task_summary.cloned();
+        self.retry_at = self.write().err().map(|error| {
+            log::warn!("Could not update editor registration: {error}");
+            Instant::now() + Duration::from_secs(5)
+        });
+        if metadata_changed && let Some(announcer) = &self.announcer {
+            let _ = announcer.wake.try_send(());
         }
     }
     fn write(&self) -> io::Result<()> {

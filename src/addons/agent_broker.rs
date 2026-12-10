@@ -1,9 +1,15 @@
 //! Routing only. Agent state, orchestration, and publication leases belong to the addon.
 mod removal;
 use super::*;
-use focus_addon_sdk::{AgentCall, AgentEnvironment, AgentGitContext, AgentHarness};
+use focus_addon_sdk::{
+    AgentCall, AgentEnvironment, AgentGitContext, AgentHarness, AgentTaskSummary,
+};
 pub(super) use removal::{delete_issue, remove_published};
 use std::time::Instant;
+
+const TASK_POLL_INTERVAL: Duration = Duration::from_secs(5);
+static EMPTY_TASKS: AgentTaskSummary = AgentTaskSummary::EMPTY;
+
 #[derive(Default)]
 pub(super) struct Broker {
     next: u64,
@@ -12,6 +18,14 @@ pub(super) struct Broker {
     github_parallelism: Option<(u64, u64, usize)>,
     pub open: Option<PathBuf>,
     pub(super) fetches: BTreeMap<(u64, u64), AgentFetch>,
+    task_poll: Option<TaskPoll>,
+}
+struct TaskPoll {
+    // Workspace generation and Agents process incarnation.
+    scope: (u64, u64),
+    request: Option<u64>,
+    next_poll: Instant,
+    summary: Option<AgentTaskSummary>,
 }
 pub(super) struct AgentFetch {
     pub job_id: Option<String>,
@@ -34,6 +48,82 @@ impl Addons {
     pub fn take_open_workspace(&mut self) -> Option<PathBuf> {
         self.agent_broker.open.take()
     }
+
+    fn task_scope(&self) -> Option<(u64, u64)> {
+        self.context.workspace.as_ref()?;
+        let addon = self.entries.iter().find(|addon| {
+            addon.manifest.id == "agents"
+                && addon.enabled
+                && addon.error.is_none()
+                && addon.process.as_ref().is_some_and(|process| process.ready)
+        })?;
+        Some((self.context.generation, addon.incarnation))
+    }
+
+    pub(crate) fn task_summary(&self) -> Option<&AgentTaskSummary> {
+        self.context.workspace.as_ref()?;
+        if !self
+            .entries
+            .iter()
+            .any(|addon| addon.manifest.id == "agents")
+        {
+            return Some(&EMPTY_TASKS);
+        }
+        let poll = self.agent_broker.task_poll.as_ref()?;
+        if self.task_scope() == Some(poll.scope) {
+            poll.summary.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn poll_workspace_tasks(&mut self) {
+        let Some(scope) = self.task_scope() else {
+            self.agent_broker.task_poll = None;
+            return;
+        };
+        let now = Instant::now();
+        let poll = self.agent_broker.task_poll.as_mut();
+        if poll
+            .as_ref()
+            .is_some_and(|poll| poll.scope == scope && now < poll.next_poll)
+        {
+            return;
+        }
+        let summary = poll
+            .filter(|poll| poll.scope == scope && poll.request.is_none())
+            .and_then(|poll| poll.summary.take());
+        self.agent_broker.next += 1;
+        let id = self.agent_broker.next;
+        let request = self.agent_environment().ok().and_then(|environment| {
+            let process = self
+                .entries
+                .iter()
+                .find(|addon| addon.manifest.id == "agents" && addon.incarnation == scope.1)?
+                .process
+                .as_ref()?;
+            process
+                .send(Message::request(
+                    id,
+                    "agents.call",
+                    AgentCall {
+                        owner: "focus-editor".into(),
+                        workspace: self.context.workspace.clone(),
+                        service: Service::AgentTaskSummary,
+                        environment,
+                    },
+                ))
+                .ok()?;
+            Some(id)
+        });
+        self.agent_broker.task_poll = Some(TaskPoll {
+            scope,
+            request,
+            next_poll: now + TASK_POLL_INTERVAL,
+            summary: request.and(summary),
+        });
+    }
+
     fn agent_environment(&self) -> Result<AgentEnvironment, String> {
         Ok(AgentEnvironment {
             root: crate::app_paths::agents().map_err(|e| e.to_string())?,
@@ -156,6 +246,22 @@ impl Addons {
             return false;
         }
         let Some(id) = message.id else { return false };
+        let scope = self.task_scope();
+        if let Some(poll) = &mut self.agent_broker.task_poll
+            && poll.request == Some(id)
+            && incarnation == poll.scope.1
+        {
+            poll.request = None;
+            if scope == Some(poll.scope) {
+                poll.summary = message.result.as_ref().and_then(|result| {
+                    if result["ok"].as_bool() != Some(true) {
+                        return None;
+                    }
+                    serde_json::from_str(result["output"].as_str()?).ok()
+                });
+            }
+            return true;
+        }
         if !self
             .agent_broker
             .pending
@@ -235,6 +341,7 @@ impl Addons {
         true
     }
     pub(super) fn poll_agents(&mut self) {
+        self.poll_workspace_tasks();
         let limit = self.max_parallel_agent_tasks().map_or(1, |n| n.get());
         if let Some(addon) = self.entries.iter().find(|a| a.manifest.id == "github")
             && let Some(process) = &addon.process

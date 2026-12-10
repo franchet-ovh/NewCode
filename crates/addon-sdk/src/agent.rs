@@ -2,7 +2,10 @@
 use crate::{AssistantSelection, AssistantSession};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentRequest {
@@ -70,6 +73,75 @@ pub struct AgentRecord {
     pub pr_url: Option<String>,
     #[serde(default)]
     pub tree_fingerprint: Option<String>,
+}
+
+/// Counts of the Agents records for one workspace. Contains no record details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTaskSummary {
+    total: usize,
+    running: usize,
+    by_status: BTreeMap<TaskStatus, usize>,
+}
+
+#[derive(Clone, Copy, Debug, Ord, PartialOrd, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TaskStatus {
+    Running,
+    Preparing,
+    Completed,
+    Publishing,
+    Planned,
+    Published,
+    Merging,
+    Merged,
+    Blocked,
+    NeedsInput,
+    Interrupted,
+    Cancelled,
+    Deleting,
+    #[serde(other)]
+    Other,
+}
+
+impl AgentTaskSummary {
+    pub const EMPTY: Self = Self {
+        total: 0,
+        running: 0,
+        by_status: BTreeMap::new(),
+    };
+
+    pub fn for_workspace<'a>(
+        records: impl IntoIterator<Item = &'a AgentRecord>,
+        workspace: &Path,
+    ) -> Self {
+        let mut summary = Self::EMPTY;
+        for record in records
+            .into_iter()
+            .filter(|record| record.workspace == workspace)
+        {
+            use TaskStatus::*;
+            let status = match record.status.as_str() {
+                "running" => Running,
+                "preparing" => Preparing,
+                "completed" => Completed,
+                "publishing" => Publishing,
+                "planned" => Planned,
+                "published" => Published,
+                "merging" => Merging,
+                "merged" => Merged,
+                "blocked" => Blocked,
+                "needs_input" => NeedsInput,
+                "interrupted" => Interrupted,
+                "cancelled" => Cancelled,
+                "deleting" => Deleting,
+                _ => Other,
+            };
+            summary.total += 1;
+            summary.running += usize::from(status == Running);
+            *summary.by_status.entry(status).or_default() += 1;
+        }
+        summary
+    }
 }
 
 impl AgentRecord {

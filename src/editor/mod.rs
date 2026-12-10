@@ -245,6 +245,11 @@ impl EditorApp {
     pub(crate) fn workspace(&self) -> Option<std::path::PathBuf> {
         self.settings.workspace.clone()
     }
+
+    pub(crate) fn task_summary(&self) -> Option<&focus_addon_sdk::AgentTaskSummary> {
+        self.addons.task_summary()
+    }
+
     pub(crate) fn save_documents(&mut self) -> bool {
         let paths: Vec<_> = self
             .open_files
