@@ -368,11 +368,15 @@ impl App {
             }
             "repository" => {
                 let remote = action.text("remote");
-                self.selected = self
+                let selected = self
                     .repos
                     .iter()
                     .position(|r| r.remote == remote)
                     .ok_or("Select a repository")?;
+                if self.selected != selected {
+                    self.selected = selected;
+                    self.automation_checked = None;
+                }
                 self.load_repository(host)?;
             }
             "refresh" => {
@@ -389,6 +393,7 @@ impl App {
             }
             "assistant_options" => self.assistant_options(&action),
             "automation_toggle" => self.toggle_automation()?,
+            "automation_sync" => self.check_automation(host, true)?,
             "assistant_refresh" => self.load_assistants(host),
             "merge" => self.merge(host, &action)?,
             "cleanup" => self.check_cleanup(host)?,

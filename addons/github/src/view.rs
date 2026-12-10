@@ -3,6 +3,12 @@ use focus_addon_sdk::{
     Badge, ButtonRole as B, ButtonStyle, RowLayout as L, TextRole, View, Widget as W,
 };
 use serde_json::Value;
+use std::time::Duration;
+
+fn countdown(remaining: Duration) -> String {
+    let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
 
 fn issue_badges(issue: &Value) -> Vec<Badge> {
     issue["labels"]
@@ -129,7 +135,7 @@ impl App {
             sidebar.push(W::muted(if self.automation_enabled() {
                 "ai:ready queue · configured Agents harness · one job at a time"
             } else {
-                "ai:ready queue paused"
+                "Queue paused"
             }));
             sidebar.push(W::button(
                 "automation_toggle",
@@ -139,6 +145,28 @@ impl App {
                     "Enable issue queue"
                 },
             ));
+            let cooldown = self.queue_cooldown_remaining();
+            if let Some(remaining) = cooldown {
+                sidebar.push(W::muted(format!(
+                    "GitHub rate limit · retry in {}",
+                    countdown(remaining)
+                )));
+            } else if self.automation_enabled() {
+                let remaining = self.automation_checked.map_or(Duration::ZERO, |checked| {
+                    crate::issue_workflow::ISSUE_POLL_INTERVAL.saturating_sub(checked.elapsed())
+                });
+                sidebar.push(W::muted(if remaining.is_zero() {
+                    "Next queue check · Due now".into()
+                } else {
+                    format!("Next queue check · {}", countdown(remaining))
+                }));
+            }
+            sidebar.push(W::Button {
+                id: "automation_sync".into(),
+                label: "Sync issue queue now".into(),
+                enabled: !busy && self.automation_enabled() && cooldown.is_none(),
+                style: ButtonStyle::default(),
+            });
             sidebar.push(W::muted(
                 "See Agents for worktree paths, sessions, and pull requests.",
             ));
