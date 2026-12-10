@@ -649,6 +649,112 @@ fn queued_issue() -> Value {
 }
 
 #[test]
+fn manual_queue_sync_bypasses_the_interval_and_restarts_the_countdown() {
+    let mut app = app();
+    assistant_ready(&mut app, "codex");
+    let previous_check = Instant::now() - Duration::from_secs(60);
+    app.automation_checked = Some(previous_check);
+    assert!(app.view(false).sidebar.iter().any(|widget| matches!(
+        widget,
+        Widget::Button { id, enabled: true, .. } if id == "automation_sync"
+    )));
+    assert!(app.view(true).sidebar.iter().any(|widget| matches!(
+        widget,
+        Widget::Button { id, enabled: false, .. } if id == "automation_sync"
+    )));
+
+    let mut host = Fake::from(vec![ok(json!([])), ok(json!([])), ok(json!([]))]);
+    app.automation_tick(&mut host).unwrap();
+    assert!(host.requests.is_empty());
+
+    let started = Instant::now();
+    app.perform(&mut host, action("automation_sync", json!({})))
+        .unwrap();
+    for label in ["ai%3Avalidated", "ai%3Aready"] {
+        let endpoint = format!("repos/owner/project/issues?state=open&labels={label}&");
+        assert!(host.requests.iter().any(|request| matches!(
+            request,
+            Service::Run { args, .. } if args.iter().any(|arg| arg.starts_with(&endpoint))
+        )));
+    }
+    assert!(app.automation_checked.unwrap() >= started);
+    assert!(app.view(false).sidebar.iter().any(|widget| matches!(
+        widget,
+        Widget::Text { text, .. } if text.starts_with("Next queue check · ") && text.contains(':')
+    )));
+    let request_count = host.requests.len();
+    app.automation_tick(&mut host).unwrap();
+    assert_eq!(host.requests.len(), request_count);
+}
+
+#[test]
+fn manual_queue_sync_respects_pause_cooldown_and_worker_limit() {
+    let mut app = app();
+    assistant_ready(&mut app, "codex");
+    let previous_check = Instant::now();
+    app.automation_checked = Some(previous_check);
+
+    for (paused, cooldown, status) in [
+        (true, None, "Queue paused"),
+        (
+            false,
+            Some(Instant::now() + Duration::from_secs(120)),
+            "GitHub rate limit · retry in ",
+        ),
+    ] {
+        app.stored.automation.insert(repo().slug(), !paused);
+        app.cooldown = cooldown;
+        let view = app.view(false);
+        assert!(view.sidebar.iter().any(|widget| matches!(
+            widget,
+            Widget::Text { text, .. } if text.starts_with(status)
+        )));
+        assert!(view.sidebar.iter().any(|widget| matches!(
+            widget,
+            Widget::Button { id, enabled: false, .. } if id == "automation_sync"
+        )));
+        let mut host = Fake::default();
+        app.perform(&mut host, action("automation_sync", json!({})))
+            .unwrap();
+        assert!(host.requests.is_empty());
+        assert_eq!(app.automation_checked, Some(previous_check));
+    }
+
+    app.cooldown = None;
+    let mut host = Fake::from(vec![ok(json!([agent_record("running")]))]);
+    app.perform(&mut host, action("automation_sync", json!({})))
+        .unwrap();
+    assert_eq!(host.requests.len(), 1);
+    assert_eq!(app.automation_workers, 1);
+}
+
+#[test]
+fn changing_repository_resets_the_queue_countdown() {
+    let mut app = app();
+    app.repos.push(Repo {
+        remote: "fork".into(),
+        owner: "contributor".into(),
+        ..repo()
+    });
+    app.automation_checked = Some(Instant::now());
+    let mut host = Fake::from(vec![
+        ok(json!({"default_branch":"main"})),
+        text("main"),
+        ok(json!([])),
+        text("main"),
+    ]);
+    app.perform(&mut host, action("repository", json!({"remote":"fork"})))
+        .unwrap();
+    assert_eq!(app.repo().unwrap().remote, "fork");
+    assert!(app.automation_checked.is_none());
+    assert!(app.view(false).sidebar.iter().any(|widget| matches!(
+        widget,
+        Widget::Text { text, .. } if text == "Next queue check · Due now"
+    )));
+    fs::remove_dir_all(&app.context.storage).unwrap();
+}
+
+#[test]
 fn queue_fills_available_slots_oldest_first() {
     let mut app = app();
     assistant_ready(&mut app, "codex");

@@ -8,7 +8,7 @@ use focus_addon_sdk::{
     GitOperation, Service,
 };
 use serde_json::json;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(crate) fn has_label(issue: &serde_json::Value, name: &str) -> bool {
     issue["labels"]
@@ -284,10 +284,27 @@ impl App {
         )
     }
     pub(crate) fn automation_tick(&mut self, host: &mut impl Host) -> Result<(), String> {
+        self.check_automation(host, false)
+    }
+
+    pub(crate) fn queue_cooldown_remaining(&self) -> Option<Duration> {
+        self.cooldown
+            .and_then(|until| until.checked_duration_since(Instant::now()))
+    }
+
+    pub(crate) fn check_automation(
+        &mut self,
+        host: &mut impl Host,
+        force: bool,
+    ) -> Result<(), String> {
         if self.repos.is_empty()
-            || self
-                .automation_checked
-                .is_some_and(|t| t.elapsed() < crate::issue_workflow::ISSUE_POLL_INTERVAL)
+            || self.queue_cooldown_remaining().is_some()
+            || if force {
+                !self.automation_enabled()
+            } else {
+                self.automation_checked
+                    .is_some_and(|t| t.elapsed() < crate::issue_workflow::ISSUE_POLL_INTERVAL)
+            }
         {
             return Ok(());
         }
