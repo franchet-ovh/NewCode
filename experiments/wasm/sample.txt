@@ -1,0 +1,67 @@
+Focus Editor rendering sample
+
+Click this line and type some text. Select a phrase with the mouse or with Shift and the arrow keys.
+Scroll down to the last section, then return here. Resize the window and watch the line numbers and selection.
+Use a narrow window to test horizontal scrolling. As you move toward the far end of this sentence, watch the text pass behind the line-number gutter, which should stay pinned to the left edge of the editor while the scrollbar moves.
+
+The trailhead
+
+The trail starts in the shade of cedars and follows a creek upstream.
+
+At the first bridge, the water runs shallow over a bed of smooth stones.
+
+The slope rises beyond the bridge and the path narrows between ferns.
+
+The meadow
+
+The trees give way to a wide meadow with a view of the ridge.
+
+Along the edge of the meadow, the path passes a bench, a low stone wall, and a stand of silver birches before curving back toward the forest and disappearing around the hillside.
+
+Cloud shadows drift over the long grass as the wind changes direction.
+
+The ridge
+
+The final switchback leads to an open ledge above the valley.
+
+From the ledge, a thin ribbon of water marks the route through the trees.
+
+On the descent, the path is easy to follow where roots cross the dry ground.
+
+The overlook
+
+The path hugs the slope for a while, with low scrub on both sides.
+Between two boulders there is room to stop and look west.
+Across the valley, pale rock marks a break in the trees.
+
+A raven circles below the ledge and then climbs into the wind.
+Its call carries farther than the sound of the creek.
+For a moment, the ridge is quiet again.
+
+The old road
+
+A low bank marks the turn onto the old road.
+Grass grows down the middle where the wheel tracks have worn away.
+Near the bend, a fallen trunk has been cut to let walkers pass.
+
+The road crosses the creek over a wide wooden bridge.
+The planks are dry on one side and green along the shaded edge.
+Water has piled leaves against the upstream stones.
+
+The pond
+
+The road ends near a pond below the foot of the ridge.
+In the morning, mist gathers over the center of the water.
+By afternoon, the reeds have cast long shadows across the bank.
+
+A small path follows the shore for a short distance.
+From there the trail passes into the trees again.
+The pond is soon out of sight, but frogs can still be heard.
+
+The return
+
+Back at the creek, the stones are still warm from the afternoon sun.
+
+The water sounds louder here as it passes under the footbridge and turns toward the valley, leaving the trail to follow the last bend through the cedars.
+
+End of sample.

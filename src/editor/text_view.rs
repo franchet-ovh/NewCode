@@ -1,7 +1,7 @@
 //! Source text rendering, layout caching, gutter painting, and cursor scrolling.
 
 use super::{EditorApp, search::highlight_find_matches};
-use crate::{syntax::colored_job, ui_theme as theme};
+use crate::{source_view::SourceGutter, syntax::colored_job, ui_theme as theme};
 use eframe::egui::{
     self, FontId, TextStyle,
     text::{CCursor, CCursorRange},
@@ -110,81 +110,32 @@ impl EditorApp {
             .show(ui, |ui| {
                 ui.add_space(metrics.editor_top_padding);
                 let colors = theme::colors(ui);
-                let font = TextStyle::Monospace.resolve(ui.style());
-                let line_count = self.buffer.split('\n').count().max(1);
-                let digit_width = ui.fonts_mut(|f| {
-                    f.layout_no_wrap("0".into(), font.clone(), colors.faint)
-                        .size()
-                        .x
-                });
-                let gutter_width = metrics
-                    .editor_gutter_width
-                    .max(digit_width * line_count.to_string().len() as f32 + 24.0);
-                let text_width =
-                    (viewport_width - gutter_width - metrics.editor_gutter_gap).max(1.0);
+                let gutter = SourceGutter::new(
+                    ui,
+                    self.buffer.split('\n').count(),
+                    metrics.editor_gutter_width,
+                    metrics.editor_gutter_gap,
+                    metrics.editor_line_height,
+                );
+                let text_width = gutter.source_width(viewport_width);
                 let editor_galley = layouter(ui, &self.buffer, text_width);
-                let viewport_clip = ui.clip_rect();
                 let response = ui
                     .horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = metrics.editor_gutter_gap;
-                        let (allocated_gutter, _) = ui.allocate_exact_size(
-                            egui::vec2(
-                                gutter_width,
-                                editor_galley.size().y + metrics.editor_line_height,
-                            ),
-                            egui::Sense::hover(),
-                        );
-                        // The source scrolls on both axes. Paint and interact with the gutter
-                        // at the viewport's left edge so horizontal scrolling cannot move it.
-                        let gutter_rect = egui::Rect::from_min_size(
-                            egui::pos2(viewport_clip.left(), allocated_gutter.top()),
-                            allocated_gutter.size(),
-                        );
-                        ui.interact(gutter_rect, editor_id.with("gutter"), egui::Sense::hover());
-                        let source_clip = egui::Rect::from_min_max(
-                            egui::pos2(
-                                viewport_clip.left() + gutter_width + metrics.editor_gutter_gap,
-                                viewport_clip.top(),
-                            ),
-                            viewport_clip.max,
-                        );
+                        ui.spacing_mut().item_spacing.x = gutter.gap;
+                        let gutter_rect = gutter.reserve(ui, editor_id, editor_galley.size().y);
+                        let source_clip = gutter.source_clip();
                         ui.set_clip_rect(source_clip);
                         let edit =
                             super::source_edit::source_edit(self, ui, text_width, &mut layouter);
-                        ui.set_clip_rect(viewport_clip);
-                        let painter = ui
-                            .painter()
-                            .with_clip_rect(viewport_clip.intersect(gutter_rect));
-                        painter.rect_filled(gutter_rect, 0.0, colors.editor);
-                        let mut char_offset = 0;
-                        for (index, line) in self.buffer.split('\n').enumerate() {
-                            let line_rect = edit.galley.pos_from_cursor(CCursor::new(char_offset));
-                            let line_y = edit.galley_pos.y + line_rect.top();
-                            if line_y + metrics.editor_line_height >= viewport_clip.top()
-                                && line_y <= viewport_clip.bottom()
-                            {
-                                let mut job = egui::text::LayoutJob::single_section(
-                                    (index + 1).to_string(),
-                                    egui::TextFormat {
-                                        font_id: font.clone(),
-                                        color: colors.faint,
-                                        line_height: Some(metrics.editor_line_height),
-                                        ..Default::default()
-                                    },
-                                );
-                                job.first_row_min_height = metrics.editor_line_height;
-                                let number = ui.fonts_mut(|fonts| fonts.layout_job(job));
-                                painter.galley(
-                                    egui::pos2(
-                                        gutter_rect.right() - 12.0 - number.size().x,
-                                        line_y,
-                                    ),
-                                    number,
-                                    colors.faint,
-                                );
-                            }
-                            char_offset += line.chars().count() + 1;
-                        }
+                        ui.set_clip_rect(gutter.viewport_clip);
+                        gutter.paint(
+                            ui,
+                            gutter_rect,
+                            &edit,
+                            &self.buffer,
+                            colors.editor,
+                            colors.faint,
+                        );
                         if let Some(cursor) = jump_cursor {
                             if !self.find_open {
                                 edit.response.request_focus();
@@ -193,7 +144,7 @@ impl EditorApp {
                                 .galley
                                 .pos_from_cursor(CCursor::new(cursor))
                                 .translate(edit.galley_pos.to_vec2());
-                            target.min.x -= gutter_width + metrics.editor_gutter_gap;
+                            target.min.x -= gutter.horizontal_offset();
                             target.min.y -= metrics.editor_line_height * 4.0;
                             target.max.y -= metrics.editor_line_height * 4.0;
                             ui.scroll_to_rect(target, Some(egui::Align::TOP));

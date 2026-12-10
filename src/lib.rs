@@ -1,3 +1,5 @@
+#![cfg(not(target_arch = "wasm32"))]
+
 mod filesystem;
 use focus_addon_support::assistant_ui;
 mod addons;
@@ -15,6 +17,7 @@ mod platform;
 mod repository_jobs;
 mod server;
 mod settings;
+mod source_view;
 mod syntax;
 mod terminal;
 mod terminal_fonts;

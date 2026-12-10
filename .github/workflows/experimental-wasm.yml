@@ -1,0 +1,35 @@
+name: Experimental WebAssembly build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install pinned web toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --target wasm32-unknown-unknown
+          cargo +1.100.1 install --locked wasm-bindgen-cli --version 0.2.130
+      - name: Build static bundle
+        run: bash experiments/wasm/build.sh
+      - name: Test bundle over HTTP
+        run: |
+          python3 -m zipfile -c "$RUNNER_TEMP/focus-wasm.zip" dist/wasm/*
+          python3 -m zipfile -e "$RUNNER_TEMP/focus-wasm.zip" "$RUNNER_TEMP/focus-wasm"
+          python3 -m venv "$RUNNER_TEMP/wasm-test"
+          "$RUNNER_TEMP/wasm-test/bin/pip" install playwright==1.57.0
+          "$RUNNER_TEMP/wasm-test/bin/playwright" install --with-deps chromium firefox
+          sudo apt-get install -y --no-install-recommends libegl1 libegl-mesa0 xauth
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a "$RUNNER_TEMP/wasm-test/bin/python" \
+            experiments/wasm/smoke.py "$RUNNER_TEMP/focus-wasm"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: focus-wasm
+          path: ${{ runner.temp }}/focus-wasm/
+          if-no-files-found: error

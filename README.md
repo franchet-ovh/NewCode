@@ -177,6 +177,8 @@ The first build downloads the pinned Ghostty source and Zig packages. Subsequent
 
 By default, the editor opens a native desktop window without requiring Chromium. Use `--ui` to select it explicitly. With `--browser`, the editor opens a dedicated, resizable Chromium app window with no tabs or address bar. It uses a private temporary browser profile, with extensions and synchronization disabled, and keeps Chromium's renderer sandbox enabled. Your personal browser profile is separate. The editor interface renders in a WebGL 2 canvas connected to a private localhost server; files, Git, terminals, Dev Containers, and addons run in the Rust process with normal host access. Browser assets are embedded in the executable, with no Node.js, Electron, web build step, or external asset downloads. Local file/folder selection uses desktop dialogs; remote controllers use an in-editor host filesystem picker.
 
+The [experimental WebAssembly build](experiments/wasm/README.md) runs a sample editor in the browser. Its guide covers downloading the CI artifact, serving it locally, and comparing it with native and regular browser mode.
+
 On Linux, the launcher searches `PATH` for `chromium`, `chromium-browser`, `google-chrome`, and `google-chrome-stable`. On macOS it also checks Chrome and Chromium app bundles in `/Applications` and `~/Applications`. If no compatible browser is installed, install one or use `--ui`. Browser startup or sandbox failures are reported in diagnostics; the launcher never retries without the sandbox. External links open in your normal system browser.
 
 Choose either presentation:
