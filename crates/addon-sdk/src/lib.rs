@@ -609,6 +609,13 @@ pub enum GitOperation {
         remote: String,
         branch: String,
     },
+    /// Push a validated fast-forward repair only if the remote still has the expected head.
+    PushRepair {
+        remote: String,
+        branch: String,
+        expected: String,
+        url: String,
+    },
     /// Fetch the PR base, rebase a validated agent branch, and push it.
     PublishRebased {
         remote: String,

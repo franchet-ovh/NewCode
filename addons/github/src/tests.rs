@@ -975,6 +975,14 @@ fn validated_issue() -> Value {
         json!([{"name":"ai:validated"},{"name":"ai:model:model"},{"name":"ai:level:low"}]);
     issue
 }
+fn linked_pulls(nodes: Value) -> ServiceReply {
+    ok(
+        json!({"data":{"repository":{"issue":{"closedByPullRequestsReferences":{
+            "nodes":nodes,"pageInfo":{"hasNextPage":false}
+        }}}}}),
+    )
+}
+
 #[test]
 fn validated_queue_uses_label_settings_and_the_reviewed_plan() {
     let mut app = app();
@@ -984,8 +992,11 @@ fn validated_queue_uses_label_settings_and_the_reviewed_plan() {
         ok(json!([planned_record("planned")])),
         ok(json!([validated_issue()])),
         ok(json!([])),
+        linked_pulls(json!([])),
         ok(validated_issue()),
         ok(json!([planned_record("planned")])),
+        ok(json!([])),
+        linked_pulls(json!([])),
         ok(json!([
             label_event(5, "ai:validated", 83),
             label_event(3, "ai:validated", 71)
@@ -1026,6 +1037,91 @@ fn validated_queue_uses_label_settings_and_the_reviewed_plan() {
     )));
 }
 
+fn linked_pr(number: u64) -> Value {
+    json!({"id":format!("pr-{number}"),"number":number,"state":"OPEN",
+        "repository":{"nameWithOwner":"owner/project"}})
+}
+
+#[test]
+fn validated_queue_adopts_one_conflicting_pr_without_a_saved_plan() {
+    let mut app = app();
+    assistant_ready(&mut app, "codex");
+    let mut pr = merge_pr(false);
+    pr["head"]["ref"] = json!("contributor-fix");
+    pr["base"]["ref"] = json!("release");
+    pr["mergeable"] = json!(false);
+    let mut host = Fake::from(vec![
+        ok(json!([])),
+        ok(json!([validated_issue()])),
+        ok(json!([])),
+        linked_pulls(json!([linked_pr(43)])),
+        ok(pr.clone()),
+        ok(validated_issue()),
+        ok(json!([])),
+        linked_pulls(json!([linked_pr(43)])),
+        ok(pr),
+        ok(json!([label_event(5, "ai:validated", 83)])),
+    ]);
+    let request = app
+        .queue_page(&mut host, 0)
+        .unwrap()
+        .requests
+        .pop()
+        .unwrap();
+    let request = app
+        .prepare_queued_issue(&mut host, request, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.key, "owner/project#42");
+    assert_eq!(request.branch, "contributor-fix");
+    assert_eq!(request.metadata["base"], "release");
+    assert_eq!(request.metadata["pr_number"], 43);
+    assert_eq!(request.metadata["expected_head"], "head-sha");
+    assert_eq!(request.metadata["repair_attempts"], 1);
+    assert_eq!(request.session.selection.reasoning.as_deref(), Some("low"));
+    assert!(!request.retry);
+    assert!(host.replies.is_empty());
+    assert!(
+        !host
+            .requests
+            .iter()
+            .any(|r| matches!(r, Service::Git { .. }))
+    );
+}
+
+#[test]
+fn existing_prs_prevent_fresh_implementation_when_unsafe_or_unknown() {
+    for scenario in ["multiple", "fork", "unknown", "not conflicting"] {
+        let mut app = app();
+        assistant_ready(&mut app, "codex");
+        let mut pr = merge_pr(false);
+        let mut replies = vec![
+            ok(json!([planned_record("planned")])),
+            ok(json!([validated_issue()])),
+            ok(json!([pr.clone()])),
+        ];
+        if scenario == "multiple" {
+            replies.push(linked_pulls(json!([linked_pr(44)])));
+        } else {
+            // The same PR can appear in both lookups.
+            replies.push(linked_pulls(json!([linked_pr(43)])));
+            if scenario == "fork" {
+                pr["head"]["repo"]["full_name"] = json!("fork/project");
+                pr["mergeable"] = json!(false);
+            } else if scenario == "not conflicting" {
+                pr["mergeable"] = json!(true);
+            }
+            replies.push(ok(pr));
+        }
+        let mut host = Fake::from(replies);
+        assert!(
+            app.queue_page(&mut host, 0).unwrap().requests.is_empty(),
+            "{scenario}"
+        );
+        assert!(host.replies.is_empty());
+    }
+}
+
 #[test]
 fn queued_implementation_is_dropped_if_its_saved_plan_was_removed() {
     let mut app = app();
@@ -1034,6 +1130,7 @@ fn queued_implementation_is_dropped_if_its_saved_plan_was_removed() {
         ok(json!([planned_record("planned")])),
         ok(json!([validated_issue()])),
         ok(json!([])),
+        linked_pulls(json!([])),
         ok(validated_issue()),
         ok(json!([])),
     ]);
@@ -1456,22 +1553,44 @@ fn merge_issue() -> Value {
     issue
 }
 fn merge_pr(merged: bool) -> Value {
-    json!({"number":43,"state":if merged {"closed"} else {"open"},"node_id":"pr-43","head":{"sha":"head-sha"},"merged_at":if merged {json!("today")} else {Value::Null}})
+    json!({
+        "number":43,"state":if merged {"closed"} else {"open"},"node_id":"pr-43",
+        "html_url":"https://github.com/owner/project/pull/43",
+        "head":{"sha":"head-sha","ref":"ai/issue-42","repo":{"full_name":"owner/project"}},
+        "base":{"ref":"main","repo":{"full_name":"owner/project"}},
+        "merged_at":if merged {json!("today")} else {Value::Null}
+    })
 }
 fn checks(mergeable: &str, state: &str) -> ServiceReply {
     ok(
-        json!({"data":{"node":{"mergeable":mergeable,"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":state,"contexts":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}]}}}}),
+        json!({"data":{"node":{"mergeable":mergeable,"commits":{"nodes":[{"commit":{"oid":"head-sha","statusCheckRollup":{"state":state,"contexts":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}]}}}}),
     )
 }
+fn repair_record() -> focus_addon_sdk::AgentRecord {
+    let mut record = merge_record();
+    record.status = "completed".into();
+    crate::automation_lifecycle::prepare_repair(&mut record.request, &merge_pr(false), true, "")
+        .unwrap();
+    record
+}
+
 #[test]
 fn merge_requires_opt_in_and_pending_checks_prevent_merge_and_cleanup() {
     let mut app = app();
-    let mut host = Fake::from(vec![ok(validated_issue()), ok(json!([merge_pr(false)]))]);
-    assert!(!app.monitor_agent(&mut host, &merge_record(), true).unwrap());
-    assert_eq!(host.requests.len(), 2);
+    for (mergeable, state) in [("MERGEABLE", "FAILURE"), ("UNKNOWN", "FAILURE")] {
+        let mut host = Fake::from(vec![
+            ok(validated_issue()),
+            ok(merge_pr(false)),
+            text("claimed"),
+            checks(mergeable, state),
+            text("published"),
+        ]);
+        assert!(!app.monitor_agent(&mut host, &merge_record(), true).unwrap());
+        assert_eq!(host.requests.len(), 5);
+    }
     let mut host = Fake::from(vec![
         ok(merge_issue()),
-        ok(json!([merge_pr(false)])),
+        ok(merge_pr(false)),
         text("merging"),
         checks("MERGEABLE", "PENDING"),
         text("waiting"),
@@ -1495,7 +1614,7 @@ fn successful_checks_request_guarded_auto_merge() {
     let mut app = app();
     let mut host = Fake::from(vec![
         ok(merge_issue()),
-        ok(json!([merge_pr(false)])),
+        ok(merge_pr(false)),
         text("merging"),
         checks("MERGEABLE", "SUCCESS"),
         text("merge requested"),
@@ -1519,12 +1638,21 @@ fn conflicts_and_failed_checks_resume_a_bounded_repair_job() {
         ("MERGEABLE", "FAILURE"),
     ] {
         let mut app = app();
-        let record = merge_record();
+        let mut record = merge_record();
+        if state == "PENDING" {
+            record.request.metadata["phase"] = json!("manual");
+            record.request.metadata["queued"] = json!(false);
+        }
         let mut started = record.clone();
         started.status = "preparing".into();
         let mut host = Fake::from(vec![
-            ok(merge_issue()),
-            ok(json!([merge_pr(false)])),
+            ok(json!([record])),
+            ok(if mergeable == "CONFLICTING" {
+                validated_issue()
+            } else {
+                merge_issue()
+            }),
+            ok(merge_pr(false)),
             text("merging"),
             checks(mergeable, state),
             text("released"),
@@ -1532,16 +1660,16 @@ fn conflicts_and_failed_checks_resume_a_bounded_repair_job() {
             ok(json!({})),
             ok(json!({})),
         ]);
-        assert!(app.monitor_agent(&mut host, &record, true).unwrap());
+        app.automation_tick(&mut host).unwrap();
         let Service::StartAgent { request } = start_request(&host) else {
             panic!("No repair")
         };
         assert!(request.retry);
-        assert_eq!(request.key, record.request.key);
+        assert_eq!(request.key, "owner/project#42");
         assert_eq!(request.metadata["repair"], true);
         assert_eq!(request.metadata["expected_head"], "head-sha");
         assert_eq!(request.metadata["repair_attempts"], 1);
-        assert!(request.session.prompt.contains("resolve any conflicts"));
+        assert!(request.session.prompt.contains("Resolve any conflicts"));
     }
 }
 #[test]
@@ -1552,7 +1680,7 @@ fn repairs_wait_for_the_single_worker_and_stop_after_repeated_failure() {
         record.request.metadata["repair_attempts"] = json!(3);
         let mut replies = vec![
             ok(merge_issue()),
-            ok(json!([merge_pr(false)])),
+            ok(merge_pr(false)),
             text("merging"),
             checks("CONFLICTING", "FAILURE"),
         ];
@@ -1578,22 +1706,18 @@ fn repairs_wait_for_the_single_worker_and_stop_after_repeated_failure() {
 fn repaired_results_push_the_existing_pr_instead_of_skipping_publication() {
     let mut app = app();
     app.stored.automation.insert(repo().slug(), false);
-    let mut record = merge_record();
-    record.status = "completed".into();
-    record.request.metadata["repair"] = json!(true);
-    record.request.metadata["expected_head"] = json!("head-sha");
-    let mut existing = merge_pr(false);
-    existing["html_url"] = json!("https://github.com/owner/project/pull/43");
+    let record = repair_record();
     let mut host = Fake::from(vec![
         ok(json!([record])),
         text("claimed"),
         ok(validated_issue()),
         text("https://github.com/owner/project.git"),
-        ok(json!([existing])),
+        ok(merge_pr(false)),
         text("publishing"),
         text("committed"),
         text("repaired-sha"),
-        text("1"),
+        ok(validated_issue()),
+        ok(merge_pr(false)),
         text("pushed"),
         text("published"),
     ]);
@@ -1601,7 +1725,7 @@ fn repaired_results_push_the_existing_pr_instead_of_skipping_publication() {
     assert!(host.requests.iter().any(|r| matches!(
         r,
         Service::AgentGit {
-            operation: GitOperation::Push { .. },
+            operation: GitOperation::PushRepair { .. },
             ..
         }
     )));
@@ -1609,6 +1733,55 @@ fn repaired_results_push_the_existing_pr_instead_of_skipping_publication() {
         |r| matches!(r, Service::Run {input:Some(body),..} if body.contains("\"draft\":false"))
     ));
 }
+#[test]
+fn repair_publication_stops_if_the_pr_changes_after_the_commit() {
+    for (field, value) in [
+        (
+            "head",
+            json!({"sha":"new-sha","ref":"ai/issue-42","repo":{"full_name":"owner/project"}}),
+        ),
+        (
+            "base",
+            json!({"ref":"release","repo":{"full_name":"owner/project"}}),
+        ),
+        ("state", json!("closed")),
+        ("node_id", json!("other-pr")),
+    ] {
+        let mut app = app();
+        app.stored.automation.insert(repo().slug(), false);
+        let record = repair_record();
+        let mut changed = merge_pr(false);
+        changed[field] = value;
+        let mut host = Fake::from(vec![
+            ok(json!([record])),
+            text("claimed"),
+            ok(validated_issue()),
+            text("https://github.com/owner/project.git"),
+            ok(merge_pr(false)),
+            text("publishing"),
+            text("committed"),
+            text("repaired-sha"),
+            ok(validated_issue()),
+            ok(changed),
+            text("blocked"),
+        ]);
+        app.automation_tick(&mut host).unwrap();
+        assert!(
+            matches!(host.requests.last(), Some(Service::AgentUpdate {
+            status, message, pr_url: Some(_), ..
+        }) if status == "blocked" && message.contains("changed or closed before push")),
+            "{field}"
+        );
+        assert!(!host.requests.iter().any(|r| matches!(
+            r,
+            Service::AgentGit {
+                operation: GitOperation::PushRepair { .. },
+                ..
+            }
+        )));
+    }
+}
+
 #[test]
 fn merged_pr_removes_only_its_worktree_after_successful_checks() {
     let mut app = app();
@@ -1618,7 +1791,7 @@ fn merged_pr_removes_only_its_worktree_after_successful_checks() {
     record.worktree = path;
     let mut host = Fake::from(vec![
         ok(merge_issue()),
-        ok(json!([merge_pr(true)])),
+        ok(merge_pr(true)),
         text("merging"),
         checks("MERGEABLE", "SUCCESS"),
         text("removed"),
@@ -1636,7 +1809,7 @@ fn merged_pr_with_errors_retains_the_worktree() {
     let mut app = app();
     let mut host = Fake::from(vec![
         ok(merge_issue()),
-        ok(json!([merge_pr(true)])),
+        ok(merge_pr(true)),
         text("merging"),
         checks("MERGEABLE", "FAILURE"),
     ]);
@@ -1658,10 +1831,10 @@ fn repair_receives_private_check_output_and_logs_without_the_addon_credential() 
     let mut app = app();
     let mut started = merge_record();
     started.status = "preparing".into();
-    let state = json!({"data":{"node":{"mergeable":"MERGEABLE","commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE","contexts":{"nodes":[{"databaseId":99,"name":"Tests","conclusion":"FAILURE","detailsUrl":"https://github.com/owner/project/actions/runs/123/job/99"}],"pageInfo":{"hasNextPage":false}}}}}]}}}});
+    let state = json!({"data":{"node":{"mergeable":"MERGEABLE","commits":{"nodes":[{"commit":{"oid":"head-sha","statusCheckRollup":{"state":"FAILURE","contexts":{"nodes":[{"databaseId":99,"name":"Tests","conclusion":"FAILURE","detailsUrl":"https://github.com/owner/project/actions/runs/123/job/99"}],"pageInfo":{"hasNextPage":false}}}}}]}}}});
     let mut host = Fake::from(vec![
         ok(merge_issue()),
-        ok(json!([merge_pr(false)])),
+        ok(merge_pr(false)),
         text("merging"),
         ok(state),
         ok(json!({"output":{"summary":"Test suite failed"}})),
@@ -1687,7 +1860,7 @@ fn a_manual_merge_also_completes_worktree_cleanup_without_requesting_a_merge() {
     let mut app = app();
     let mut host = Fake::from(vec![
         ok(validated_issue()),
-        ok(json!([merge_pr(true)])),
+        ok(merge_pr(true)),
         text("claimed"),
         checks("MERGEABLE", "SUCCESS"),
         text("merged"),
@@ -1716,16 +1889,13 @@ fn recovered_plans_wait_for_the_live_catalog_before_publication() {
 fn a_noop_repair_stops_before_pushing_and_retains_its_pr_link() {
     let mut app = app();
     app.stored.automation.insert(repo().slug(), false);
-    let mut record = merge_record();
-    record.status = "completed".into();
-    record.request.metadata["repair"] = json!(true);
-    record.request.metadata["expected_head"] = json!("head-sha");
+    let record = repair_record();
     let mut host = Fake::from(vec![
         ok(json!([record])),
         text("claimed"),
         ok(validated_issue()),
         text("https://github.com/owner/project.git"),
-        ok(json!([merge_pr(false)])),
+        ok(merge_pr(false)),
         text("publishing"),
         text("no changes"),
         text("head-sha"),
@@ -1738,7 +1908,7 @@ fn a_noop_repair_stops_before_pushing_and_retains_its_pr_link() {
     assert!(!host.requests.iter().any(|r| matches!(
         r,
         Service::AgentGit {
-            operation: GitOperation::Push { .. },
+            operation: GitOperation::PushRepair { .. },
             ..
         }
     )));
