@@ -1,6 +1,6 @@
 # Focus Editor Agents Addon Workflow
 
-The GitHub addon scans the selected repository for work. Agents tracks and runs the jobs, and the configured Codex or OpenCode harness does the planning and coding. The usual path is **label the issue → review the plan → approve implementation → review the pull request**. Each step leaves a different signal in GitHub or the Agents panel.
+Agents asks the GitHub addon for eligible issues in the selected repository, queues them, and starts jobs as worker slots become available. The configured Codex or OpenCode harness does the planning and coding. The usual path is **label the issue → review the plan → approve implementation → review the pull request**. Each step leaves a different signal in GitHub or the Agents panel.
 
 ## Set up the queue
 
@@ -8,7 +8,7 @@ The GitHub addon scans the selected repository for work. Agents tracks and runs 
 
 2. Open the **GitHub** addon and select the repository with the issue. The GitHub connection needs permission to read the issue and write comments, labels, and pull requests. If the panel says **Enable issue queue**, click it. **Pause issue queue** is the control shown when the queue is enabled.
 
-3. Keep the editor running. The GitHub addon checks every five minutes, including when its panel is hidden. Planning, implementation, and automatic repair share one background worker slot across editor instances.
+3. Keep the editor running. Agents refreshes the issue queue every five minutes, including when its panel is hidden. **Sync issue queue now** in GitHub requests an immediate refresh. Planning, implementation, and automatic repair share the configured worker limit across editor instances. The default is one worker.
 
 ## From issue to pull request
 
@@ -34,11 +34,11 @@ When Agents starts with the GitHub addon enabled, it checks saved GitHub issues 
 
 | Symptom | Where to look |
 | --- | --- |
-| No job appears after a queue check | Confirm the selected repository, queue status, harness and label. An active job, a retained job for the same issue, or an existing PR for `ai/issue-<number>` can prevent a new dispatch. |
+| No job appears after a queue check | Confirm the selected repository, queue status, harness and label. Open **Queued** in Agents to see issues waiting for a worker slot. A retained job for the same issue or an existing PR for `ai/issue-<number>` can prevent a new dispatch. |
 | GitHub has a plan comment but coding hasn’t started | Check that the plan job says `planned` and that the issue has `ai:validated` plus exactly one supported model and thinking label. A comment can appear before the label or job-state update succeeds. |
-| The job is blocked or interrupted | Read the job message and **Result and validation**. Use **Retry / resume** after resolving the blocker. A ready result can retry publication. If the worktree changed after validation, use **Re-run coding and checks**. |
+| The job is blocked or interrupted | Read the job message and **Result and validation**. On the next refresh, Agents checks whether a communication failure or harness outage has cleared. After quota depletion, it asks the original harness to confirm available quota before resuming. Use **Retry / resume** after addressing a manual blocker or when the harness cannot verify quota. A ready result can retry publication. If the worktree changed after validation, use **Re-run coding and checks**. |
 | The PR exists but its job disappeared from the panel | Turn on **Show finished jobs** to see retained jobs in `published` and `merged` states. Jobs removed by startup cleanup no longer appear. |
 
-Open **Logs → Addons** and look for entries from both **GitHub** and **Agents**. On a default Linux installation, the host log is `~/.local/share/focus-editor/logs/launch.log`. Search for `Agents scanning the issue queue`, `Agents requested planning`, `session started`, `worker started`, or `Agents queue check failed`. A queue scan with no eligible issues means the GitHub addon reached the scan. A session or worker start entry means Agents launched the job.
+Open **Logs → Addons** and look for entries from both **GitHub** and **Agents**. On a default Linux installation, the host log is `~/.local/share/focus-editor/logs/launch.log`. Search for `session started` or `worker started` to confirm that Agents launched a job. Agents shows queue refresh errors and the reason a retained job is waiting for recovery.
 
 These clarification comments and queue diagnostics come from the current source checkout. If your installed build predates those changes, it can lack these signals. If **Configure harness…** in the Agents panel does nothing, use the working entry point in **Addon Management → Agents**. [Harness configuration issue #145](https://github.com/franchet-ovh/NewCode/issues/145)

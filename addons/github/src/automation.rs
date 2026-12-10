@@ -4,8 +4,8 @@ use crate::{
     api::{Host, segment, string},
 };
 use focus_addon_sdk::{
-    Action, AgentRecord, AgentRequest, AssistantCapabilities, AssistantSelection, AssistantSession,
-    GitOperation, Service,
+    Action, AgentFailure, AgentRecord, AgentRequest, AssistantCapabilities, AssistantSelection,
+    AssistantSession, GitOperation, GithubQueuePage, Service,
 };
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -283,28 +283,17 @@ impl App {
             Some(url.into()),
         )
     }
-    pub(crate) fn automation_tick(&mut self, host: &mut impl Host) -> Result<(), String> {
-        self.check_automation(host, false)
-    }
-
     pub(crate) fn queue_cooldown_remaining(&self) -> Option<Duration> {
         self.cooldown
             .and_then(|until| until.checked_duration_since(Instant::now()))
     }
 
-    pub(crate) fn check_automation(
-        &mut self,
-        host: &mut impl Host,
-        force: bool,
-    ) -> Result<(), String> {
+    pub(crate) fn automation_tick(&mut self, host: &mut impl Host) -> Result<(), String> {
         if self.repos.is_empty()
             || self.queue_cooldown_remaining().is_some()
-            || if force {
-                !self.automation_enabled()
-            } else {
-                self.automation_checked
-                    .is_some_and(|t| t.elapsed() < crate::issue_workflow::ISSUE_POLL_INTERVAL)
-            }
+            || self
+                .automation_checked
+                .is_some_and(|t| t.elapsed() < crate::issue_workflow::ISSUE_POLL_INTERVAL)
         {
             return Ok(());
         }
@@ -347,7 +336,13 @@ impl App {
                     "WARN Agents publication for {} stopped: {error}",
                     record.request.key
                 );
-                self.agent_update(host, record, "blocked", &format!("Publication stopped: {error}. Retry explicitly after checking the remote state."), record.pr_url.clone())?;
+                self.agent_update(
+                    host,
+                    record,
+                    "blocked",
+                    &format!("Publication stopped: {error}"),
+                    record.pr_url.clone(),
+                )?;
             }
             publication_finished = true;
         }
@@ -386,161 +381,253 @@ impl App {
                 )?,
             }
         }
-        if !enabled {
-            return Ok(());
+        Ok(())
+    }
+
+    pub(crate) fn queue_page(
+        &mut self,
+        host: &mut impl Host,
+        cursor: u16,
+    ) -> Result<GithubQueuePage, String> {
+        if self.repos.is_empty() || !self.automation_enabled() {
+            return Ok(GithubQueuePage::default());
         }
-        if slots == 0 {
-            eprintln!("INFO Agents queue is waiting for an active job");
-            return Ok(());
+        if let Some(remaining) = self.queue_cooldown_remaining() {
+            return Err(format!(
+                "GitHub rate limit. Retry after {} seconds",
+                remaining.as_secs().max(1)
+            ));
         }
+        // Keep individual replies comfortably below the addon message size limit.
+        const PAGE_SIZE: usize = 20;
+        const PAGES_PER_LABEL: u16 = 50;
+        let label = match cursor / PAGES_PER_LABEL {
+            0 => "ai:validated",
+            1 => "ai:ready",
+            _ => return Err("Invalid issue queue cursor".into()),
+        };
+        let page = cursor % PAGES_PER_LABEL + 1;
         let repo = self.repo()?;
         let harness = host
             .service(self.context.generation, Service::AgentHarness)?
             .result()?;
-        let Some(caps) = self
+        // A newly started GitHub process may receive the first pull before
+        // the editor's assistant-catalog notification.
+        if !self.assistants.iter().any(|a| {
+            a.id == harness
+                && a.enabled
+                && a.capabilities
+                    .as_ref()
+                    .is_some_and(|caps| !caps.models.is_empty())
+        }) {
+            self.load_assistants(host);
+        }
+        let caps = self
             .assistants
             .iter()
             .find(|a| a.id == harness && a.enabled)
             .and_then(|a| a.capabilities.clone())
             .filter(|c| !c.models.is_empty())
-        else {
-            eprintln!(
-                "INFO Agents queue for {} is waiting for the {harness} model catalog",
-                repo.slug()
-            );
-            return Ok(());
+            .ok_or_else(|| format!("Waiting for the {harness} harness to connect"))?;
+        let jobs = self.tracked_jobs(host)?;
+        let list = self.api.request(host, self.context.generation, "GET", &format!(
+            "{}/issues?state=open&labels={}&sort=created&direction=asc&per_page={PAGE_SIZE}&page={page}",
+            repo.endpoint(), segment(label)), None)?;
+        let issues = list.as_array().ok_or("Invalid issue queue response")?;
+        let next = if issues.len() < PAGE_SIZE {
+            (label == "ai:validated").then_some(PAGES_PER_LABEL)
+        } else if page < PAGES_PER_LABEL {
+            Some(cursor + 1)
+        } else {
+            return Err(format!(
+                "Queue scan reached 1000 issues; narrow the {label} backlog"
+            ));
         };
-        eprintln!(
-            "INFO Agents scanning the issue queue for {} with {harness}",
-            repo.slug()
+        let mut requests = Vec::new();
+        for issue in issues {
+            if issue.get("pull_request").is_some() {
+                continue;
+            }
+            let number = issue["number"].as_u64().ok_or("Invalid queued issue")?;
+            let key = format!("{}#{number}", repo.slug());
+            let plan_key = format!("{key}:plan");
+            let plan = jobs
+                .iter()
+                .find(|job| job.owner == "github" && job.request.key == plan_key);
+            if jobs
+                .iter()
+                .any(|job| job.owner == "github" && job.request.key == key)
+                || (label == "ai:ready" && plan.is_some())
+                || (label == "ai:validated" && plan.is_none_or(|job| job.status != "planned"))
+            {
+                continue;
+            }
+            let branch = format!("ai/issue-{number}");
+            let existing = self.api.request(
+                host,
+                self.context.generation,
+                "GET",
+                &format!(
+                    "{}/pulls?state=all&head={}",
+                    repo.endpoint(),
+                    segment(&format!("{}:{branch}", repo.owner))
+                ),
+                None,
+            )?;
+            if !existing
+                .as_array()
+                .ok_or("Invalid pull request response")?
+                .is_empty()
+            {
+                continue;
+            }
+            let mut prompt = format!(
+                "Repository: {}\nIssue #{number}: {}\nURL: {}\nIssue description:\n{}",
+                repo.slug(),
+                string(issue, "title"),
+                string(issue, "html_url"),
+                string(issue, "body")
+            );
+            let (key, branch, selection, skill, phase) = if label == "ai:ready" {
+                let mut selection = caps.preferred();
+                selection.reasoning = caps
+                    .models
+                    .iter()
+                    .find(|m| m.id == selection.model)
+                    .and_then(|m| m.default_reasoning.clone());
+                selection.mode = "plan".into();
+                caps.validate(&selection)?;
+                prompt.push_str(&format!(
+                    "\n\nLive harness capabilities (use exact IDs for the implementation selection):\n{}",
+                    serde_json::to_string(&caps).map_err(|error| error.to_string())?,
+                ));
+                (
+                    plan_key,
+                    String::new(),
+                    selection,
+                    include_str!("../skills/plan-issue/SKILL.md"),
+                    "plan",
+                )
+            } else {
+                let selection = match label_selection(issue, &caps) {
+                    Ok(selection) => selection,
+                    Err(error) => {
+                        eprintln!("WARN Skipping issue {key}: {error}");
+                        continue;
+                    }
+                };
+                let plan = plan
+                    .and_then(|job| job.result.as_ref())
+                    .map_or("", |result| result.body.as_str());
+                prompt = format!(
+                    "Work on this GitHub issue in the current workspace using the selected mode.\n\n{prompt}\n\nValidated implementation plan:\n{plan}"
+                );
+                (key, branch, selection, SKILL, "implementation")
+            };
+            requests.push(AgentRequest {
+                key,
+                assistant: harness.clone(),
+                remote: repo.remote.clone(),
+                branch,
+                session: AssistantSession { selection, prompt },
+                skill: skill.into(),
+                metadata: json!({"repo":repo,"number":number,"title":string(issue,"title"),
+                    "state":string(issue,"state"),"base":string(&self.metadata,"_base"),
+                    "url":string(issue,"html_url"),"phase":phase,"queued":true}),
+                retry: false,
+            });
+        }
+        Ok(GithubQueuePage { requests, next })
+    }
+
+    pub(crate) fn prepare_queued_issue(
+        &mut self,
+        host: &mut impl Host,
+        mut request: AgentRequest,
+        recovery: Option<AgentFailure>,
+    ) -> Result<Option<AgentRequest>, String> {
+        let repo = self.repo()?;
+        let planning = request.metadata["phase"] == "plan";
+        let finishing = matches!(
+            recovery,
+            Some(AgentFailure::GithubMerge | AgentFailure::GithubPublication)
         );
-        // Validated work has priority. Each label queue is ordered oldest first.
-        for label in ["ai:validated", "ai:ready"] {
-            for page in 1..=20 {
-                let list = self.api.request(host, self.context.generation, "GET", &format!(
-                    "{}/issues?state=open&labels={}&sort=created&direction=asc&per_page=50&page={page}",
-                    repo.endpoint(), segment(label)), None)?;
-                let items = list.as_array().ok_or("Invalid issue queue response")?;
-                for issue in items {
-                    if issue.get("pull_request").is_some() {
-                        continue;
-                    }
-                    let number = issue["number"].as_u64().ok_or("Invalid queued issue")?;
-                    let key = format!("{}#{number}", repo.slug());
-                    if queue_jobs
-                        .iter()
-                        .any(|r| r.owner == "github" && r.request.key == key)
-                    {
-                        continue;
-                    }
-                    let plan_key = format!("{key}:plan");
-                    let plan = queue_jobs
-                        .iter()
-                        .find(|r| r.owner == "github" && r.request.key == plan_key);
-                    if label == "ai:ready" && plan.is_some() {
-                        continue;
-                    }
-                    if label == "ai:validated" && plan.is_none_or(|r| r.status != "planned") {
-                        continue;
-                    }
-                    let branch = format!("ai/issue-{number}");
-                    let existing = self.api.request(
-                        host,
-                        self.context.generation,
-                        "GET",
-                        &format!(
-                            "{}/pulls?state=all&head={}",
-                            repo.endpoint(),
-                            segment(&format!("{}:{branch}", repo.owner))
-                        ),
-                        None,
-                    )?;
-                    if existing.as_array().is_some_and(|v| !v.is_empty()) {
-                        continue;
-                    }
-                    if label == "ai:ready" {
-                        let mut selection = caps.preferred();
-                        // Use the configured model with its ordinary effort for the short planning pass.
-                        selection.reasoning = caps
-                            .models
-                            .iter()
-                            .find(|m| m.id == selection.model)
-                            .and_then(|m| m.default_reasoning.clone());
-                        selection.mode = "plan".into();
-                        caps.validate(&selection)?;
-                        let launcher = self.issue_launcher(host, &repo, number, Some(label))?;
-                        let request = AgentRequest {
-                            key: plan_key,
-                            assistant: harness.clone(),
-                            remote: repo.remote.clone(),
-                            branch: String::new(),
-                            session: AssistantSession {
-                                selection,
-                                prompt: format!(
-                                    "Repository: {}\nIssue #{number}: {}\nURL: {}\nIssue description:\n{}\n\nLive harness capabilities (use exact IDs for the implementation selection):\n{}",
-                                    repo.slug(),
-                                    string(issue, "title"),
-                                    string(issue, "html_url"),
-                                    string(issue, "body"),
-                                    serde_json::to_string(&caps).unwrap()
-                                ),
-                            },
-                            skill: include_str!("../skills/plan-issue/SKILL.md").into(),
-                            metadata: json!({"repo":repo,"number":number,"title":string(issue,"title"),"state":string(issue,"state"),"phase":"plan","queued":true,"workflow_launcher":launcher}),
-                            retry: false,
-                        };
-                        let job = self.start_issue_job(host, request)?;
-                        eprintln!("INFO Agents requested planning for {key} with {harness}");
-                        if matches!(job.status.as_str(), "preparing" | "running") {
-                            slots -= 1;
-                            if slots == 0 {
-                                return Ok(());
-                            }
-                        }
-                        continue;
-                    }
-                    let selection = label_selection(issue, &caps)?;
-                    let previous_detail = std::mem::replace(
-                        &mut self.detail,
-                        Detail::Item {
-                            value: issue.clone(),
-                            pull: false,
-                        },
-                    );
-                    let previous_branch = self.branch.clone();
-                    let previous_assistant = self.assistant.clone();
-                    let previous_selection = self.assistant_selection.clone();
-                    self.assistant = harness.clone();
-                    self.assistant_selection = selection;
-                    let action = Action {generation:self.context.generation, id:"issue_assistant".into(), values:serde_json::from_value(json!({
-                        "assistant":harness,"branch":branch,"base":string(&self.metadata,"_base"),"reuse":true,"isolated":true,"queued":true,
-                        "plan":plan.and_then(|r| r.result.as_ref()).map(|r| r.body.clone()).unwrap_or_default()
-                    })).unwrap()};
-                    let result = self.issue_assistant(host, &action);
-                    self.detail = previous_detail;
-                    self.branch = previous_branch;
-                    self.assistant = previous_assistant;
-                    self.assistant_selection = previous_selection;
-                    let started = result?;
-                    eprintln!("INFO Agents requested implementation for {key} with {harness}");
-                    if started {
-                        slots -= 1;
-                        if slots == 0 {
-                            return Ok(());
-                        }
-                    }
-                }
-                if items.len() < 50 {
-                    break;
-                }
-                if page == 20 {
-                    return Err(format!(
-                        "Queue scan reached 1000 issues; narrow the {label} backlog"
-                    ));
-                }
+        if request.metadata["repo"] != json!(repo)
+            || (!finishing && !self.automation_enabled() && request.metadata["queued"] == true)
+        {
+            return Ok(None);
+        }
+        let number = request.metadata["number"]
+            .as_u64()
+            .ok_or("Invalid queued issue")?;
+        let issue = self.api.request(
+            host,
+            self.context.generation,
+            "GET",
+            &format!("{}/issues/{number}", repo.endpoint()),
+            None,
+        )?;
+        let label = if planning || request.metadata["queued"] != true {
+            "ai:ready"
+        } else {
+            "ai:validated"
+        };
+        if recovery != Some(AgentFailure::GithubMerge)
+            && (issue["state"] != "open"
+                || ((planning || request.metadata["queued"] == true || finishing)
+                    && !has_label(&issue, label))
+                || (request.metadata["repair"] == true && !has_label(&issue, "ai:automerge")))
+        {
+            return Ok(None);
+        }
+        if recovery.is_some() {
+            self.automation_checked = None;
+            return Ok(Some(request));
+        }
+        if !planning {
+            let plan_key = format!("{}:plan", request.key);
+            if !self.tracked_jobs(host)?.iter().any(|job| {
+                job.owner == "github" && job.request.key == plan_key && job.status == "planned"
+            }) {
+                return Ok(None);
+            }
+            let Some(caps) = self
+                .assistants
+                .iter()
+                .find(|a| a.id == request.assistant && a.enabled)
+                .and_then(|a| a.capabilities.as_ref())
+            else {
+                return Ok(None);
+            };
+            if label_selection(&issue, caps).ok().as_ref() != Some(&request.session.selection) {
+                return Ok(None);
             }
         }
-        eprintln!("INFO Agents found no eligible issues in {}", repo.slug());
-        Ok(())
+        request.metadata["workflow_launcher"] =
+            json!(self.issue_launcher(host, &repo, number, Some(label))?);
+        if !planning {
+            let previous = std::mem::replace(
+                &mut self.detail,
+                Detail::Item {
+                    value: issue,
+                    pull: false,
+                },
+            );
+            let action = Action {
+                generation: self.context.generation,
+                id: "issue_assistant".into(),
+                values: [
+                    ("branch".into(), json!(request.branch)),
+                    ("base".into(), request.metadata["base"].clone()),
+                    ("reuse".into(), json!(true)),
+                ]
+                .into(),
+            };
+            let result = self.prepare_issue_branch(host, &action, false);
+            self.detail = previous;
+            result?;
+        }
+        self.automation_checked = None;
+        Ok(Some(request))
     }
 }

@@ -2,7 +2,8 @@
 use super::{AppServer, CodexUi, LaunchSecurity};
 use crate::agent_worker::{naming_diagnostic, request_session_name};
 use focus_addon_sdk::{
-    AgentResult, AgentSessionCommand, AgentSessionUpdate, AgentWorkerEvent, AgentWorkerInput,
+    AgentRecoveryStatus, AgentResult, AgentSessionCommand, AgentSessionUpdate, AgentWorkerEvent,
+    AgentWorkerInput,
 };
 use focus_addon_support::agent::{diagnostic, prompt, schema, validate};
 use serde_json::{Value, json};
@@ -20,6 +21,81 @@ pub(super) struct Job {
     update: AgentSessionUpdate,
     cancelled: bool,
     released: bool,
+}
+
+fn agent_error(error: &Value, message: &str) -> String {
+    let info = error
+        .get("codexErrorInfo")
+        .or_else(|| error.pointer("/data/codexErrorInfo"));
+    if info.and_then(Value::as_str) == Some("usageLimitExceeded") {
+        format!("Usage limit exceeded: {message}")
+    } else {
+        message.into()
+    }
+}
+
+pub(super) struct RecoveryCheck {
+    check: u64,
+    started: std::time::Instant,
+    thread_request: Option<u64>,
+    quota_request: Option<u64>,
+    thread: AgentRecoveryStatus,
+    quota: AgentRecoveryStatus,
+}
+
+fn quota_status(value: &Value) -> AgentRecoveryStatus {
+    let limits = value["rateLimitsByLimitId"]
+        .as_object()
+        .filter(|limits| !limits.is_empty());
+    let snapshots: Vec<_> = match limits {
+        Some(limits) => limits.values().collect(),
+        None => vec![&value["rateLimits"]],
+    };
+    let windows: Vec<_> = snapshots
+        .iter()
+        .flat_map(|snapshot| ["primary", "secondary"].map(|key| &snapshot[key]))
+        .filter(|window| !window.is_null())
+        .collect();
+    if windows.iter().any(|window| {
+        window["usedPercent"]
+            .as_f64()
+            .is_some_and(|used| used >= 100.0)
+    }) {
+        AgentRecoveryStatus::QuotaDepleted
+    } else if !windows.is_empty()
+        && windows.iter().all(|window| {
+            window["usedPercent"]
+                .as_f64()
+                .is_some_and(|used| (0.0..100.0).contains(&used))
+        })
+    {
+        AgentRecoveryStatus::Ready
+    } else {
+        AgentRecoveryStatus::QuotaUnknown
+    }
+}
+
+fn thread_status(value: &Value) -> AgentRecoveryStatus {
+    use AgentRecoveryStatus::*;
+    let thread = &value["thread"];
+    match thread["status"]["type"].as_str() {
+        Some("idle" | "notLoaded" | "systemError") => Ready,
+        Some("active") => SessionBusy,
+        _ => match thread["turns"].as_array() {
+            Some(turns) if turns.iter().any(|turn| turn["status"] == "inProgress") => SessionBusy,
+            Some(turns)
+                if turns.iter().all(|turn| {
+                    matches!(
+                        turn["status"].as_str(),
+                        Some("completed" | "failed" | "interrupted")
+                    )
+                }) =>
+            {
+                Ready
+            }
+            _ => SessionUnknown,
+        },
+    }
 }
 
 impl CodexUi {
@@ -100,9 +176,100 @@ impl CodexUi {
                     });
                 }
             }
+            AgentSessionCommand::CheckRecovery {
+                check,
+                session,
+                quota,
+                ..
+            } => {
+                self.start(cwd, ctx.clone());
+                let status = self.check_agent_recovery(&job, check, session.as_deref(), quota)?;
+                return Ok(AgentSessionUpdate {
+                    recovery: Some(status),
+                    ..Default::default()
+                });
+            }
             AgentSessionCommand::Reserve => (),
         }
         Ok(AgentSessionUpdate::default())
+    }
+
+    fn check_agent_recovery(
+        &mut self,
+        job: &str,
+        check: u64,
+        session: Option<&str>,
+        quota: bool,
+    ) -> Result<AgentRecoveryStatus, String> {
+        use AgentRecoveryStatus::*;
+        if self.agent_jobs.contains_key(job)
+            || session.is_some_and(|session| self.thread_id.as_deref() == Some(session))
+        {
+            return Ok(SessionBusy);
+        }
+        let server = self.server.as_mut().ok_or_else(|| self.status.clone())?;
+        if self.initializing_id.is_some() {
+            return Ok(Checking);
+        }
+        self.recovery_checks
+            .retain(|_, state| state.started.elapsed() < std::time::Duration::from_secs(150));
+        if self
+            .recovery_checks
+            .get(job)
+            .is_none_or(|state| state.check != check)
+        {
+            let thread_request = session
+                .map(|thread| {
+                    server.request(
+                        "thread/read",
+                        json!({"threadId": thread, "includeTurns": true}),
+                    )
+                })
+                .transpose()?;
+            let quota_request = quota
+                .then(|| server.request("account/rateLimits/read", json!({})))
+                .transpose()?;
+            self.recovery_checks.insert(
+                job.into(),
+                RecoveryCheck {
+                    check,
+                    started: std::time::Instant::now(),
+                    thread_request,
+                    quota_request,
+                    thread: if session.is_some() { Checking } else { Ready },
+                    quota: if quota { Checking } else { Ready },
+                },
+            );
+        }
+        let state = &self.recovery_checks[job];
+        let status = match (state.thread, state.quota) {
+            (_, QuotaDepleted) => QuotaDepleted,
+            (_, QuotaUnknown) => QuotaUnknown,
+            (SessionBusy, _) => SessionBusy,
+            (SessionUnknown, _) => SessionUnknown,
+            (Ready, Ready) => Ready,
+            _ => Checking,
+        };
+        if status != Checking {
+            self.recovery_checks.remove(job);
+        }
+        Ok(status)
+    }
+
+    fn handle_recovery_response(&mut self, id: u64, event: &Value) -> bool {
+        for state in self.recovery_checks.values_mut() {
+            if state.thread_request == Some(id) {
+                state.thread_request = None;
+                state.thread = thread_status(&event["result"]);
+                return true;
+            }
+            if state.quota_request == Some(id) {
+                state.quota_request = None;
+                state.quota = quota_status(&event["result"]);
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn progress_agent_jobs(&mut self) {
@@ -135,6 +302,9 @@ impl CodexUi {
             .is_none()
             .then(|| event["id"].as_u64())
             .flatten();
+        if reply.is_some_and(|id| self.handle_recovery_response(id, event)) {
+            return true;
+        }
         let thread = event["params"]["threadId"].as_str();
         let Some((_, job)) = self.agent_jobs.iter_mut().find(|(_, job)| {
             (reply.is_some() && job.request == reply)
@@ -279,7 +449,7 @@ impl Job {
                 return Ok(());
             }
             if let Some(error) = event["error"]["message"].as_str() {
-                return Err(error.into());
+                return Err(agent_error(&event["error"], error));
             }
             if self.thread.is_none() {
                 if self.cancelled {
@@ -364,10 +534,13 @@ impl Job {
                     return Err("Codex session cancelled".into());
                 }
                 if params["turn"]["status"] != "completed" {
-                    return Err(params["turn"]["error"]["message"]
-                        .as_str()
-                        .unwrap_or("Codex turn did not complete")
-                        .into());
+                    let error = &params["turn"]["error"];
+                    return Err(agent_error(
+                        error,
+                        error["message"]
+                            .as_str()
+                            .unwrap_or("Codex turn did not complete"),
+                    ));
                 }
                 let result = serde_json::from_str(
                     self.text
@@ -406,6 +579,44 @@ impl Job {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn recovery_requires_reported_quota_and_an_idle_thread() {
+        use AgentRecoveryStatus::*;
+        assert_eq!(quota_status(&json!({})), QuotaUnknown);
+        assert_eq!(
+            quota_status(&json!({
+                "rateLimits": {"primary": {"usedPercent": 50}, "secondary": {"usedPercent": 100}}
+            })),
+            QuotaDepleted
+        );
+        assert_eq!(
+            quota_status(&json!({
+                "rateLimits": {"primary": {"usedPercent": 50}, "secondary": null}
+            })),
+            Ready
+        );
+        assert_eq!(
+            quota_status(&json!({
+                "rateLimitsByLimitId": {"codex": {"primary": {"usedPercent": 10}},
+                    "other": {"secondary": {"usedPercent": 100}}}
+            })),
+            QuotaDepleted
+        );
+        assert_eq!(
+            thread_status(&json!({"thread": {"status": {"type": "active"}}})),
+            SessionBusy
+        );
+        assert_eq!(
+            thread_status(&json!({"thread": {"turns":[{"status":"inProgress"}]}})),
+            SessionBusy
+        );
+        assert_eq!(
+            thread_status(&json!({"thread": {"status": {"type": "idle"}}})),
+            Ready
+        );
+        assert_eq!(thread_status(&json!({})), SessionUnknown);
+    }
 
     fn start_command(mode: &str) -> AgentSessionCommand {
         AgentSessionCommand::Start {

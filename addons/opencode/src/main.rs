@@ -1,5 +1,7 @@
 use egui;
-use focus_addon_sdk::{AgentSessionCommand, AgentSessionUpdate, AgentWorkerInput, Context};
+use focus_addon_sdk::{
+    AgentRecoveryStatus, AgentSessionCommand, AgentSessionUpdate, AgentWorkerInput, Context,
+};
 use focus_addon_support::{assistant_ui, runner::Panel, ui_theme};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -28,10 +30,16 @@ enum AgentJob {
     Running(agent_worker::SharedJob),
 }
 
+struct RecoveryCheck {
+    check: u64,
+    result: std::sync::mpsc::Receiver<Result<AgentRecoveryStatus, String>>,
+}
+
 #[derive(Default)]
 struct App {
     current: opencode_ui::OpenCodeUi,
     agent_jobs: HashMap<String, AgentJob>,
+    recovery_checks: HashMap<String, RecoveryCheck>,
     cache: HashMap<PathBuf, opencode_ui::OpenCodeUi>,
     context: Context,
     sessions: BTreeMap<PathBuf, String>,
@@ -154,12 +162,65 @@ impl Panel for App {
             AgentSessionCommand::Release => {
                 self.agent_jobs.remove(&job);
             }
+            AgentSessionCommand::CheckRecovery {
+                check,
+                session,
+                cwd,
+                quota,
+            } => {
+                let status = if quota {
+                    AgentRecoveryStatus::QuotaUnknown
+                } else if self.agent_jobs.contains_key(&job)
+                    || session
+                        .as_deref()
+                        .is_some_and(|id| self.current.session_id() == Some(id))
+                {
+                    AgentRecoveryStatus::SessionBusy
+                } else {
+                    self.current
+                        .start(self.context.workspace.as_deref(), ctx.clone());
+                    if self
+                        .recovery_checks
+                        .get(&job)
+                        .is_none_or(|probe| probe.check != check)
+                        && let Some(server) = self.current.agent_connection(&cwd)
+                    {
+                        let (tx, result) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(agent_worker::recovery_status(server, session));
+                        });
+                        self.recovery_checks
+                            .insert(job.clone(), RecoveryCheck { check, result });
+                    }
+                    match self
+                        .recovery_checks
+                        .get(&job)
+                        .filter(|probe| probe.check == check)
+                        .map(|probe| probe.result.try_recv())
+                    {
+                        Some(Ok(result)) => {
+                            self.recovery_checks.remove(&job);
+                            result?
+                        }
+                        Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                            self.recovery_checks.remove(&job);
+                            return Err("OpenCode status check stopped".into());
+                        }
+                        _ => AgentRecoveryStatus::Checking,
+                    }
+                };
+                return Ok(AgentSessionUpdate {
+                    recovery: Some(status),
+                    ..Default::default()
+                });
+            }
             AgentSessionCommand::Reserve => (),
         }
         Ok(AgentSessionUpdate::default())
     }
 
     fn context(&mut self, context: Context, ctx: &egui::Context) {
+        self.recovery_checks.clear();
         self.current.cancel_issue_start();
         self.tick(ctx);
         self.current.stop();

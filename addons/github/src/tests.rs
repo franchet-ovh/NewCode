@@ -632,6 +632,7 @@ fn agent_record(status: &str) -> focus_addon_sdk::AgentRecord {
         session_id: Some("session-42".into()),
         session_history: vec![],
         diagnostic: None,
+        failure: None,
         pr_url: None,
         tree_fingerprint: None,
         result: Some(focus_addon_sdk::AgentResult {
@@ -649,11 +650,12 @@ fn queued_issue() -> Value {
 }
 
 #[test]
-fn manual_queue_sync_bypasses_the_interval_and_restarts_the_countdown() {
+fn github_tick_leaves_discovery_to_agents() {
     let mut app = app();
     assistant_ready(&mut app, "codex");
-    let previous_check = Instant::now() - Duration::from_secs(60);
-    app.automation_checked = Some(previous_check);
+    let mut host = Fake::from(vec![ok(json!([]))]);
+    app.automation_tick(&mut host).unwrap();
+    assert!(matches!(host.requests.as_slice(), [Service::Agents]));
     assert!(app.view(false).sidebar.iter().any(|widget| matches!(
         widget,
         Widget::Button { id, enabled: true, .. } if id == "automation_sync"
@@ -662,74 +664,33 @@ fn manual_queue_sync_bypasses_the_interval_and_restarts_the_countdown() {
         widget,
         Widget::Button { id, enabled: false, .. } if id == "automation_sync"
     )));
-
-    let mut host = Fake::from(vec![ok(json!([])), ok(json!([])), ok(json!([]))]);
-    app.automation_tick(&mut host).unwrap();
-    assert!(host.requests.is_empty());
-
-    let started = Instant::now();
-    app.perform(&mut host, action("automation_sync", json!({})))
-        .unwrap();
-    for label in ["ai%3Avalidated", "ai%3Aready"] {
-        let endpoint = format!("repos/owner/project/issues?state=open&labels={label}&");
-        assert!(host.requests.iter().any(|request| matches!(
-            request,
-            Service::Run { args, .. } if args.iter().any(|arg| arg.starts_with(&endpoint))
-        )));
-    }
-    assert!(app.automation_checked.unwrap() >= started);
-    assert!(app.view(false).sidebar.iter().any(|widget| matches!(
-        widget,
-        Widget::Text { text, .. } if text.starts_with("Next queue check · ") && text.contains(':')
-    )));
-    let request_count = host.requests.len();
-    app.automation_tick(&mut host).unwrap();
-    assert_eq!(host.requests.len(), request_count);
 }
 
 #[test]
-fn manual_queue_sync_respects_pause_cooldown_and_worker_limit() {
+fn discovery_and_sync_respect_pause_and_cooldown() {
     let mut app = app();
-    assistant_ready(&mut app, "codex");
-    let previous_check = Instant::now();
-    app.automation_checked = Some(previous_check);
-
-    for (paused, cooldown, status) in [
-        (true, None, "Queue paused"),
-        (
-            false,
-            Some(Instant::now() + Duration::from_secs(120)),
-            "GitHub rate limit · retry in ",
-        ),
-    ] {
-        app.stored.automation.insert(repo().slug(), !paused);
-        app.cooldown = cooldown;
-        let view = app.view(false);
-        assert!(view.sidebar.iter().any(|widget| matches!(
-            widget,
-            Widget::Text { text, .. } if text.starts_with(status)
-        )));
-        assert!(view.sidebar.iter().any(|widget| matches!(
-            widget,
-            Widget::Button { id, enabled: false, .. } if id == "automation_sync"
-        )));
-        let mut host = Fake::default();
-        app.perform(&mut host, action("automation_sync", json!({})))
-            .unwrap();
-        assert!(host.requests.is_empty());
-        assert_eq!(app.automation_checked, Some(previous_check));
-    }
-
-    app.cooldown = None;
-    let mut host = Fake::from(vec![ok(json!([agent_record("running")]))]);
-    app.perform(&mut host, action("automation_sync", json!({})))
-        .unwrap();
-    assert_eq!(host.requests.len(), 1);
-    assert_eq!(app.automation_workers, 1);
+    let mut host = Fake::default();
+    app.stored.automation.insert(repo().slug(), false);
+    assert!(app.queue_page(&mut host, 0).unwrap().requests.is_empty());
+    assert!(app.queue_page(&mut host, 0).unwrap().next.is_none());
+    assert!(app.view(false).sidebar.iter().any(|widget| matches!(
+        widget, Widget::Text { text, .. } if text == "Queue paused"
+    )));
+    app.stored.automation.insert(repo().slug(), true);
+    app.cooldown = Some(Instant::now() + Duration::from_secs(120));
+    assert!(
+        app.queue_page(&mut host, 0)
+            .unwrap_err()
+            .contains("rate limit")
+    );
+    assert!(app.view(false).sidebar.iter().any(|widget| matches!(
+        widget, Widget::Button { id, enabled: false, .. } if id == "automation_sync"
+    )));
+    assert!(host.requests.is_empty());
 }
 
 #[test]
-fn changing_repository_resets_the_queue_countdown() {
+fn changing_repository_invalidates_the_old_lifecycle_check() {
     let mut app = app();
     app.repos.push(Repo {
         remote: "fork".into(),
@@ -747,56 +708,54 @@ fn changing_repository_resets_the_queue_countdown() {
         .unwrap();
     assert_eq!(app.repo().unwrap().remote, "fork");
     assert!(app.automation_checked.is_none());
-    assert!(app.view(false).sidebar.iter().any(|widget| matches!(
-        widget,
-        Widget::Text { text, .. } if text == "Next queue check · Due now"
-    )));
     fs::remove_dir_all(&app.context.storage).unwrap();
 }
 
 #[test]
-fn queue_fills_available_slots_oldest_first() {
-    let mut app = app();
-    assistant_ready(&mut app, "codex");
-    app.max_parallel_tasks = std::num::NonZeroUsize::new(3).unwrap();
-    let running = agent_record("running");
-    let mut completed = planned_record("completed");
-    completed.request.assistant = "unavailable".into();
-    let mut issues = Vec::new();
-    for number in 43..=45 {
-        let mut issue = queued_issue();
-        issue["number"] = json!(number);
-        issues.push(issue);
-    }
-    let mut replies = vec![
-        ok(json!([running, completed])),
-        ok(json!([])),
-        ok(json!(issues)),
-    ];
-    for number in 43..=44 {
-        let mut job = planned_record("preparing");
-        job.request.key = format!("owner/project#{number}:plan");
-        job.request.metadata["number"] = json!(number);
-        replies.extend([
+fn discovery_returns_all_candidates_even_when_every_slot_is_occupied() {
+    for limit in [1, 3, 5] {
+        let mut app = app();
+        assistant_ready(&mut app, "codex");
+        app.max_parallel_tasks = std::num::NonZeroUsize::new(limit).unwrap();
+        app.automation_workers = 3;
+        let running = agent_record("running");
+        let issues: Vec<_> = (43..=45)
+            .map(|number| {
+                let mut issue = queued_issue();
+                issue["number"] = json!(number);
+                issue
+            })
+            .collect();
+        let mut host = Fake::from(vec![
+            ok(json!([running])),
+            ok(json!(issues)),
             ok(json!([])),
-            ok(json!([label_event(1, "ai:ready", 71)])),
-            ok(json!(job)),
-            ok(json!({})),
-            ok(json!({})),
+            ok(json!([])),
+            ok(json!([])),
         ]);
+        let page = app.queue_page(&mut host, 50).unwrap();
+        let keys: Vec<_> = page
+            .requests
+            .iter()
+            .map(|request| request.key.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "owner/project#43:plan",
+                "owner/project#44:plan",
+                "owner/project#45:plan"
+            ]
+        );
+        assert!(page.next.is_none());
+        assert!(
+            !host
+                .requests
+                .iter()
+                .any(|service| matches!(service, Service::StartAgent { .. }))
+        );
+        assert!(host.replies.is_empty());
     }
-    let mut host = Fake::from(replies);
-    app.automation_tick(&mut host).unwrap();
-    let keys: Vec<_> = host
-        .requests
-        .iter()
-        .filter_map(|service| match service {
-            Service::StartAgent { request } => Some(request.key.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(keys, ["owner/project#43:plan", "owner/project#44:plan"]);
-    assert!(host.replies.is_empty());
 }
 
 #[test]
@@ -820,26 +779,29 @@ fn ready_queue_plans_without_creating_a_branch_or_worktree() {
     let previous = app.form_key();
     let mut host = Fake::from(vec![
         ok(json!([])),
-        ok(json!([])),
         ok(json!([queued_issue()])),
         ok(json!([])),
+        ok(queued_issue()),
         ok(json!([label_event(1, "ai:ready", 71)])),
-        ok(json!(planned_record("preparing"))),
-        ok(json!({})),
-        ok(json!({})),
     ]);
-    app.automation_tick(&mut host).unwrap();
+    let request = app
+        .queue_page(&mut host, 50)
+        .unwrap()
+        .requests
+        .pop()
+        .unwrap();
+    let request = app
+        .prepare_queued_issue(&mut host, request, None)
+        .unwrap()
+        .unwrap();
     assert_eq!(app.branch, "my-work");
     assert_eq!(app.form_key(), previous);
     assert!(
         !host
             .requests
             .iter()
-            .any(|r| matches!(r, Service::Git { .. }))
+            .any(|r| matches!(r, Service::Git { .. } | Service::StartAgent { .. }))
     );
-    let Service::StartAgent { request } = start_request(&host) else {
-        panic!("No background agent")
-    };
     assert_eq!(request.session.selection.mode, "plan");
     assert!(request.branch.is_empty());
     assert_eq!(request.key, "owner/project#42:plan");
@@ -847,9 +809,7 @@ fn ready_queue_plans_without_creating_a_branch_or_worktree() {
     assert!(request.session.prompt.contains("Live harness capabilities"));
     assert_eq!(request.metadata["phase"], "plan");
     assert_eq!(request.metadata["workflow_launcher"], 71);
-    let count = host.requests.len();
-    app.automation_tick(&mut host).unwrap();
-    assert_eq!(host.requests.len(), count);
+    assert!(host.replies.is_empty());
 }
 
 #[test]
@@ -941,10 +901,9 @@ fn removing_ready_label_stops_publication_and_blocked_jobs_are_not_restarted() {
     assistant_ready(&mut app, "codex");
     let mut host = Fake::from(vec![
         ok(json!([agent_record("blocked")])),
-        ok(json!([])),
         ok(json!([queued_issue()])),
     ]);
-    app.automation_tick(&mut host).unwrap();
+    assert!(app.queue_page(&mut host, 50).unwrap().requests.is_empty());
     assert!(
         !host
             .requests
@@ -997,6 +956,8 @@ fn validated_queue_uses_label_settings_and_the_reviewed_plan() {
         ok(json!([planned_record("planned")])),
         ok(json!([validated_issue()])),
         ok(json!([])),
+        ok(validated_issue()),
+        ok(json!([planned_record("planned")])),
         ok(json!([
             label_event(5, "ai:validated", 83),
             label_event(3, "ai:validated", 71)
@@ -1004,14 +965,19 @@ fn validated_queue_uses_label_settings_and_the_reviewed_plan() {
         text(""),
         text(""),
         ok(json!({"name":"ai/issue-42"})),
-        ok(json!(agent_record("preparing"))),
-        ok(json!({})),
-        ok(json!({})),
     ]);
-    app.automation_tick(&mut host).unwrap();
-    let Service::StartAgent { request } = start_request(&host) else {
-        panic!("No implementation")
-    };
+    let page = app.queue_page(&mut host, 0).unwrap();
+    assert_eq!(page.next, Some(50));
+    assert!(
+        !host
+            .requests
+            .iter()
+            .any(|r| matches!(r, Service::Git { .. }))
+    );
+    let request = app
+        .prepare_queued_issue(&mut host, page.requests.into_iter().next().unwrap(), None)
+        .unwrap()
+        .unwrap();
     assert_eq!(request.session.selection.model, "model");
     assert_eq!(request.session.selection.mode, "default");
     assert_eq!(request.session.selection.reasoning.as_deref(), Some("low"));
@@ -1033,16 +999,42 @@ fn validated_queue_uses_label_settings_and_the_reviewed_plan() {
 }
 
 #[test]
-fn completed_worker_refreshes_the_queue_and_starts_validated_work_immediately() {
+fn queued_implementation_is_dropped_if_its_saved_plan_was_removed() {
+    let mut app = app();
+    assistant_ready(&mut app, "codex");
+    let mut host = Fake::from(vec![
+        ok(json!([planned_record("planned")])),
+        ok(json!([validated_issue()])),
+        ok(json!([])),
+        ok(validated_issue()),
+        ok(json!([])),
+    ]);
+    let request = app
+        .queue_page(&mut host, 0)
+        .unwrap()
+        .requests
+        .pop()
+        .unwrap();
+    assert!(
+        app.prepare_queued_issue(&mut host, request, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !host
+            .requests
+            .iter()
+            .any(|service| matches!(service, Service::Git { .. }))
+    );
+    assert!(host.replies.is_empty());
+}
+
+#[test]
+fn completed_worker_publishes_without_scanning_for_more_work() {
     let mut app = app();
     assistant_ready(&mut app, "codex");
     let mut finished = agent_record("running");
-    finished.id = "job-43".into();
-    finished.request.key = "owner/project#43".into();
-    finished.request.branch = "ai/issue-43".into();
-    finished.request.metadata["number"] = json!(43);
     finished.request.metadata["phase"] = json!("implementation");
-    let plan = planned_record("planned");
     let mut host = Fake::from(vec![
         ok(json!([finished])),
         ok(issue_with_labels(&["ai:running"])),
@@ -1050,59 +1042,27 @@ fn completed_worker_refreshes_the_queue_and_starts_validated_work_immediately() 
     ]);
     app.issue_workflow_tick(&mut host).unwrap();
     app.automation_tick(&mut host).unwrap();
-    assert!(app.automation_checked.is_some());
 
     finished.status = "completed".into();
-    let mut finished_issue = validated_issue();
-    finished_issue["number"] = json!(43);
-    let pr = json!({"html_url":"https://github.com/owner/project/pull/44"});
     let mut published = finished.clone();
     published.status = "published".into();
     let mut host = Fake::from(vec![
         ok(json!([finished])),
-        ok(finished_issue.clone()),
-        ok(json!([finished, plan])),
+        ok(validated_issue()),
+        ok(json!([finished])),
         text("claimed"),
-        ok(finished_issue.clone()),
+        ok(validated_issue()),
         text("https://github.com/owner/project.git"),
-        ok(json!([pr])),
+        ok(json!([{"html_url":"https://github.com/owner/project/pull/44"}])),
         text("published"),
-        ok(json!([published, plan])),
-        ok(json!([finished_issue, validated_issue()])),
-        ok(json!([])),
-        ok(json!([label_event(3, "ai:validated", 71)])),
-        text(""),
-        text(""),
-        ok(json!({"name":"ai/issue-42"})),
-        ok(json!(agent_record("preparing"))),
-        ok(json!({})),
-        ok(json!({})),
+        ok(json!([published])),
     ]);
     app.issue_workflow_tick(&mut host).unwrap();
     app.automation_tick(&mut host).unwrap();
-    app.automation_tick(&mut host).unwrap();
-
-    let requests: Vec<_> = host
-        .requests
-        .iter()
-        .filter_map(|service| match service {
-            Service::StartAgent { request } => Some(request),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].key, "owner/project#42");
-    assert_eq!(requests[0].metadata["phase"], "implementation");
-    let queue_queries: Vec<_> = host
-        .requests
-        .iter()
-        .filter_map(|service| match service {
-            Service::Run { args, .. } => args.iter().find(|arg| arg.contains("&labels=")),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(queue_queries.len(), 1);
-    assert!(queue_queries[0].contains("&labels=ai%3Avalidated&sort=created&direction=asc"));
+    assert!(host.requests.iter().any(|service| matches!(service,
+        Service::AgentUpdate { status, .. } if status == "published")));
+    assert!(!host.requests.iter().any(|service| matches!(service,
+        Service::Run { args, .. } if args.iter().any(|arg| arg.contains("&labels=")))));
     assert!(host.replies.is_empty());
 }
 
@@ -1116,21 +1076,18 @@ fn validation_requires_a_published_plan_and_supported_unambiguous_labels() {
             .as_array_mut()
             .unwrap()
             .push(json!({"name":"ai:model:unknown"}));
-        let mut host = Fake::from(if plan {
-            vec![
-                ok(json!([planned_record("planned")])),
-                ok(json!([issue])),
-                ok(json!([])),
-            ]
-        } else {
-            vec![ok(json!([])), ok(json!([issue])), ok(json!([]))]
-        });
-        let result = app.automation_tick(&mut host);
+        let mut host = Fake::from(vec![
+            ok(if plan {
+                json!([planned_record("planned")])
+            } else {
+                json!([])
+            }),
+            ok(json!([issue])),
+        ]);
         if plan {
-            assert!(result.unwrap_err().contains("exactly one"));
-        } else {
-            result.unwrap();
+            host.replies.push_back(ok(json!([])));
         }
+        assert!(app.queue_page(&mut host, 0).unwrap().requests.is_empty());
         assert!(
             !host
                 .requests
@@ -1724,10 +1681,7 @@ fn recovered_plans_wait_for_the_live_catalog_before_publication() {
     let mut app = app();
     let mut host = Fake::from(vec![ok(json!([planned_record("completed")]))]);
     app.automation_tick(&mut host).unwrap();
-    assert!(matches!(
-        host.requests.as_slice(),
-        [Service::Agents, Service::AgentHarness]
-    ));
+    assert!(matches!(host.requests.as_slice(), [Service::Agents]));
 }
 
 #[test]
@@ -1766,39 +1720,20 @@ fn a_noop_repair_stops_before_pushing_and_retains_its_pr_link() {
 fn ready_queue_plans_with_the_configured_opencode_harness() {
     let mut app = app();
     assistant_ready(&mut app, "opencode");
-    app.branch = "my-work".into();
-    let previous = app.form_key();
     let mut host = Fake::from(vec![
-        ok(json!([])),
         ok(json!([])),
         ok(json!([queued_issue()])),
         ok(json!([])),
-        ok(json!([label_event(1, "ai:ready", 71)])),
-        ok(json!(planned_record("preparing"))),
-        ok(json!({})),
-        ok(json!({})),
     ]);
     host.harness = Some("opencode".into());
-    app.automation_tick(&mut host).unwrap();
-    assert_eq!(app.branch, "my-work");
-    assert_eq!(app.form_key(), previous);
-    assert!(
-        !host
-            .requests
-            .iter()
-            .any(|r| matches!(r, Service::Git { .. }))
-    );
-    let Service::StartAgent { request } = start_request(&host) else {
-        panic!("No background agent")
-    };
+    let request = app
+        .queue_page(&mut host, 50)
+        .unwrap()
+        .requests
+        .pop()
+        .unwrap();
     assert_eq!(request.assistant, "opencode");
     assert_eq!(request.session.selection.mode, "plan");
     assert!(request.branch.is_empty());
-    assert_eq!(request.key, "owner/project#42:plan");
-    assert!(request.skill.contains("planning-only"));
-    assert!(request.session.prompt.contains("Live harness capabilities"));
-    assert_eq!(request.metadata["phase"], "plan");
-    let count = host.requests.len();
-    app.automation_tick(&mut host).unwrap();
-    assert_eq!(host.requests.len(), count);
+    assert!(host.replies.is_empty());
 }

@@ -520,6 +520,16 @@ pub enum Service {
         job: String,
         command: AgentSessionCommand,
     },
+    /// Queue pages are supplied by GitHub and consumed only by Agents.
+    GithubQueue {
+        cursor: u16,
+    },
+    SyncGithubWorkflow,
+    PrepareGithubIssue {
+        request: AgentRequest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery: Option<AgentFailure>,
+    },
     AgentHarness,
     /// Restricted to the Agents addon; tokens never leave the host.
     AgentFetch {

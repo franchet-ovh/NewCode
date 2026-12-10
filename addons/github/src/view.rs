@@ -133,7 +133,7 @@ impl App {
                 ),
             ]);
             sidebar.push(W::muted(if self.automation_enabled() {
-                "ai:ready queue · configured Agents harness · one job at a time"
+                "ai:ready queue · managed by Agents"
             } else {
                 "Queue paused"
             }));
@@ -151,15 +151,6 @@ impl App {
                     "GitHub rate limit · retry in {}",
                     countdown(remaining)
                 )));
-            } else if self.automation_enabled() {
-                let remaining = self.automation_checked.map_or(Duration::ZERO, |checked| {
-                    crate::issue_workflow::ISSUE_POLL_INTERVAL.saturating_sub(checked.elapsed())
-                });
-                sidebar.push(W::muted(if remaining.is_zero() {
-                    "Next queue check · Due now".into()
-                } else {
-                    format!("Next queue check · {}", countdown(remaining))
-                }));
             }
             sidebar.push(W::Button {
                 id: "automation_sync".into(),

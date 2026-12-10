@@ -9,7 +9,9 @@ mod view;
 mod workflows;
 
 use api::{Api, Host, read};
-use focus_addon_sdk::{Action, Connection, Context, Message, PROTOCOL_VERSION};
+use focus_addon_sdk::{
+    Action, Connection, Context, Message, PROTOCOL_VERSION, Service, ServiceCall, ServiceReply,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -393,7 +395,7 @@ impl App {
             }
             "assistant_options" => self.assistant_options(&action),
             "automation_toggle" => self.toggle_automation()?,
-            "automation_sync" => self.check_automation(host, true)?,
+            "automation_sync" => (),
             "assistant_refresh" => self.load_assistants(host),
             "merge" => self.merge(host, &action)?,
             "cleanup" => self.check_cleanup(host)?,
@@ -477,13 +479,77 @@ fn run() -> Result<(), String> {
             Some("action") => {
                 let action: Action = serde_json::from_value(message.params.unwrap_or_default())
                     .map_err(|e| e.to_string())?;
+                if action.generation != app.context.generation {
+                    continue;
+                }
                 reveal_detail = action.id.starts_with("item:")
                     || matches!(action.id.as_str(), "new_pr" | "create_pr");
                 if action.id != "filter" {
                     connection.publish(&app.view(true))?;
                 }
+                let queue_changed =
+                    matches!(action.id.as_str(), "repository" | "automation_toggle");
+                let sync = action.id == "automation_sync";
                 let result = app.perform(&mut connection, action);
+                if queue_changed
+                    || (sync
+                        && app.automation_enabled()
+                        && app.queue_cooldown_remaining().is_none())
+                {
+                    connection
+                        .send(Message::notification(
+                            "github.queue_changed",
+                            json!({
+                                "generation":app.context.generation, "invalidate":queue_changed
+                            }),
+                        ))
+                        .map_err(|error| error.to_string())?;
+                }
                 app.report(result);
+            }
+            Some("github.agents") => {
+                let Some(id) = message.id else { continue };
+                let result =
+                    serde_json::from_value::<ServiceCall>(message.params.unwrap_or_default())
+                        .map_err(|error| error.to_string())
+                        .and_then(|call| {
+                            if call.generation != app.context.generation {
+                                return Err("Workspace changed".into());
+                            }
+                            if app.queue_cooldown_remaining().is_some() {
+                                return Err(
+                                    "GitHub requests are paused until its rate-limit retry time"
+                                        .into(),
+                                );
+                            }
+                            match call.service {
+                                Service::GithubQueue { cursor } => {
+                                    app.queue_page(&mut connection, cursor).and_then(|page| {
+                                        serde_json::to_string(&page)
+                                            .map_err(|error| error.to_string())
+                                    })
+                                }
+                                Service::PrepareGithubIssue { request, recovery } => app
+                                    .prepare_queued_issue(&mut connection, request, recovery)
+                                    .and_then(|request| {
+                                        serde_json::to_string(&request)
+                                            .map_err(|error| error.to_string())
+                                    }),
+                                _ => Err("Unsupported GitHub queue request".into()),
+                            }
+                        });
+                let reply = match result {
+                    Ok(value) => ServiceReply::success(value),
+                    Err(error) => {
+                        if app.queue_cooldown_remaining().is_none() {
+                            app.report(Err(error.clone()));
+                        }
+                        ServiceReply::error("github_queue", error)
+                    }
+                };
+                connection
+                    .send(Message::response(id, reply))
+                    .map_err(|error| error.to_string())?;
             }
             Some("tick" | "agents.parallelism") => {
                 if message.method.as_deref() == Some("agents.parallelism") {

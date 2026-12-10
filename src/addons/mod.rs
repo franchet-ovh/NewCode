@@ -75,7 +75,14 @@ impl Task {
             && matches!(
                 self.call.service,
                 Service::AgentFetch { .. }
-                    | Service::AgentSession { .. }
+                    | Service::AgentSession {
+                        command: focus_addon_sdk::AgentSessionCommand::Reserve
+                            | focus_addon_sdk::AgentSessionCommand::Start { .. }
+                            | focus_addon_sdk::AgentSessionCommand::Poll
+                            | focus_addon_sdk::AgentSessionCommand::Cancel
+                            | focus_addon_sdk::AgentSessionCommand::Release,
+                        ..
+                    }
                     | Service::CancelAgentFetch { .. }
                     | Service::DeleteAgentIssue { .. }
                     | Service::PruneClosedAgentIssue { .. }
@@ -340,6 +347,15 @@ impl Addons {
     fn spawn(&mut self, task: Task, ctx: &egui::Context) {
         if task.call.generation != self.context.generation && !task.background() {
             self.respond(task, ServiceReply::error("context", "Workspace changed"));
+            return;
+        }
+        if matches!(
+            task.call.service,
+            Service::GithubQueue { .. }
+                | Service::PrepareGithubIssue { .. }
+                | Service::SyncGithubWorkflow
+        ) {
+            self.route_github_queue(task, ctx);
             return;
         }
         if matches!(task.call.service, Service::AgentSession { .. }) {
@@ -721,7 +737,7 @@ impl Addons {
                                 message,
                             ));
                         }
-                        Some("assistant.capabilities") | None => {
+                        Some("assistant.capabilities" | "github.queue_changed") | None => {
                             assistant_events.push((
                                 addon.manifest.id.clone(),
                                 addon.incarnation,
