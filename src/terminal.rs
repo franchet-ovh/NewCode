@@ -6,12 +6,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
 };
 
+static NEXT_WIDGET_ID: AtomicU64 = AtomicU64::new(0);
 static SHUTDOWNS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 
 struct Shutdown;
@@ -51,6 +52,7 @@ pub(crate) fn finish_shutdown() {
 
 pub(crate) struct Terminal {
     pub(crate) view: egui_tty::Terminal,
+    pub(crate) widget_id: eframe::egui::Id,
     pub(crate) command: String,
     cwd: Option<PathBuf>,
     container_id: Option<String>,
@@ -128,6 +130,7 @@ impl egui_tty::Tty for Pty {
 }
 
 impl Terminal {
+    #[cfg(test)]
     pub(crate) fn spawn(
         command: &str,
         cwd: Option<&Path>,
@@ -255,6 +258,10 @@ impl Terminal {
         });
         let (tx, output) = mpsc::sync_channel(128);
         let mut terminal = Self {
+            widget_id: eframe::egui::Id::new((
+                "terminal_session",
+                NEXT_WIDGET_ID.fetch_add(1, Ordering::Relaxed),
+            )),
             view: egui_tty::Terminal::with_scrollback(
                 egui_tty::TtyStream {
                     output,

@@ -231,8 +231,6 @@ impl EditorApp {
         self.addons.discover(&settings.addon_enabled);
         self.addons
             .apply_settings(&settings.addon_enabled, &settings.addon_state);
-        self.top = None;
-        self.terminal_error = None;
         if self.dev_container.is_attached() {
             self.dev_container.detach_attachment();
         }
@@ -288,7 +286,7 @@ impl EditorApp {
         let cwd = self.settings.workspace.clone();
         let runtime = self.dev_container.runtime().cloned();
         self.addons.sync(cwd.as_deref(), runtime.as_ref());
-        self.restart_terminal(ctx, cwd.as_deref(), runtime.as_ref());
+        self.reset_terminals(ctx, cwd.as_deref(), runtime.as_ref());
         self.status = format!("Workspace: {}", path.display());
         true
     }

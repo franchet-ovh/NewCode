@@ -75,8 +75,9 @@ pub(crate) struct EditorApp {
     column_drag: Option<egui::Vec2>,
     source_history: HashMap<egui::Id, source_history::SourceHistory>,
     dirty: bool,
-    top: Option<Terminal>,
-    terminal_error: Option<String>,
+    terminals: Vec<Result<Terminal, String>>,
+    active_terminal: usize,
+    new_terminal_error: Option<String>,
     bottom_tab: logs::Tab,
     logs: logs::Logs,
     dev_container: crate::dev_container::DevContainer,
@@ -137,14 +138,7 @@ impl EditorApp {
             .clone()
             .map(crate::dev_container::DevContainer::attached)
             .unwrap_or_default();
-        let terminal = match dev_container.runtime() {
-            Some(runtime) => Terminal::spawn_with_runtime("", cwd, Some(runtime), ctx.clone()),
-            None => Terminal::spawn("", cwd, ctx.clone()),
-        };
-        let (top, terminal_error) = match terminal {
-            Ok(terminal) => (Some(terminal), None),
-            Err(error) => (None, Some(format!("Terminal failed to start: {error}"))),
-        };
+        let terminal = Self::spawn_terminal(ctx, "", cwd, dev_container.runtime());
         theme::apply(ctx, settings.appearance);
         let container_tabs = arguments.attachment.as_ref().and_then(|attachment| {
             container_attach::session_path(attachment)
@@ -199,8 +193,9 @@ impl EditorApp {
             column_drag: None,
             source_history: Default::default(),
             dirty: false,
-            top,
-            terminal_error,
+            terminals: vec![terminal],
+            active_terminal: 0,
+            new_terminal_error: None,
             bottom_tab: Default::default(),
             logs: Default::default(),
             dev_container,
@@ -282,7 +277,7 @@ impl EditorApp {
             .sync_workspace(self.settings.workspace.as_deref());
         if self.dev_container.tick() {
             let cwd = self.settings.workspace.clone();
-            self.restart_terminal(
+            self.reset_terminals(
                 ctx,
                 cwd.as_deref(),
                 self.dev_container.runtime().cloned().as_ref(),
@@ -296,11 +291,12 @@ impl EditorApp {
         let cwd = self.settings.workspace.clone();
         let runtime = self.dev_container.runtime().cloned();
         if self
-            .top
-            .as_ref()
-            .is_some_and(|terminal| !terminal.matches_context(cwd.as_deref(), runtime.as_ref()))
+            .terminals
+            .iter()
+            .filter_map(|session| session.as_ref().ok())
+            .any(|terminal| !terminal.matches_context(cwd.as_deref(), runtime.as_ref()))
         {
-            self.restart_terminal(ctx, cwd.as_deref(), runtime.as_ref());
+            self.reset_terminals(ctx, cwd.as_deref(), runtime.as_ref());
         }
         let save_path = if self.document_active()
             && !self.terminal_focused(ctx)
@@ -315,7 +311,11 @@ impl EditorApp {
         self.updates.tick(ctx);
         self.update_window_title(ctx);
         // Hidden panels still own live processes and asynchronous work.
-        if let Some(terminal) = self.top.as_mut() {
+        for terminal in self
+            .terminals
+            .iter_mut()
+            .filter_map(|session| session.as_mut().ok())
+        {
             terminal.poll();
         }
         self.git_ui

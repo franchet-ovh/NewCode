@@ -9,6 +9,19 @@ pub(super) fn focused(ctx: &egui::Context) -> bool {
     ctx.data(|data| data.get_temp::<egui::Id>(terminal_id().with("widget")))
         .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
 }
+pub(super) fn release_focus(ctx: &egui::Context) {
+    let id = terminal_id();
+    let widget = ctx.data_mut(|data| {
+        let widget = data.get_temp::<egui::Id>(id.with("widget"));
+        data.remove::<egui::Id>(id.with("widget"));
+        data.remove::<egui::Rect>(id.with("rect"));
+        widget
+    });
+    if let Some(widget) = widget {
+        ctx.memory_mut(|memory| memory.surrender_focus(widget));
+    }
+}
+
 impl EditorApp {
     pub(crate) fn terminal_focused(&self, ctx: &egui::Context) -> bool {
         self.bottom_tab == super::logs::Tab::Terminal && focused(ctx)
@@ -21,11 +34,17 @@ impl EditorApp {
         let id = terminal_id();
         let rect = ctx.data(|data| data.get_temp::<egui::Rect>(id.with("rect")));
         let widget_id = ctx.data(|data| data.get_temp::<egui::Id>(id.with("widget")));
+        // A dropdown or dialog can cover part of the terminal surface.
+        let widget_layer =
+            widget_id.and_then(|id| ctx.read_response(id).map(|response| response.layer_id));
+        let hits_terminal = |pos| {
+            rect.is_some_and(|rect| rect.contains(pos)) && ctx.layer_id_at(pos) == widget_layer
+        };
         // Take focus on press so egui's focus filter is established before the first Tab.
         if raw.events.iter().any(|event| {
             matches!(event,
             Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. }
-            if rect.is_some_and(|rect| rect.contains(*pos)))
+            if hits_terminal(*pos))
         }) {
             if let Some(id) = widget_id {
                 ctx.memory_mut(|memory| memory.request_focus(id));
@@ -34,7 +53,7 @@ impl EditorApp {
         if !focused(ctx) {
             return;
         }
-        let Some(terminal) = self.top.as_mut() else {
+        let Some(Ok(terminal)) = self.terminals.get_mut(self.active_terminal) else {
             return;
         };
         let is_mac = ctx.os().is_mac();
@@ -51,7 +70,7 @@ impl EditorApp {
             match event {
                 Event::PointerButton {
                     pos, pressed: true, ..
-                } if !rect.is_some_and(|rect| rect.contains(*pos)) => owned = false,
+                } if !hits_terminal(*pos) => owned = false,
                 Event::WindowFocused(false) => owned = false,
                 _ => {}
             }

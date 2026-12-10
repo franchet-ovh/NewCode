@@ -244,7 +244,7 @@ fn hidden_terminal_keeps_processing_output_without_being_restarted() {
         crate::terminal::Terminal::spawn("exec /bin/cat", None, ctx.clone()).unwrap();
     let output = terminal.capture_output(Box::new(std::io::sink()));
     let pid = terminal.process_id();
-    app.top = Some(terminal);
+    app.terminals.push(Ok(terminal));
     for (panel, text) in [
         (MobilePanel::Editor, "hidden output"),
         (MobilePanel::Logs, "more output"),
@@ -252,13 +252,13 @@ fn hidden_terminal_keeps_processing_output_without_being_restarted() {
         app.select_mobile_panel(panel, &ctx);
         output.send(text.as_bytes().to_vec()).unwrap();
         frame(&mut app, &ctx, egui::vec2(390.0, 844.0), vec![]);
-        let terminal = app.top.as_mut().unwrap();
+        let terminal = app.terminals[0].as_mut().unwrap();
         assert_eq!(terminal.process_id(), pid);
         assert!(terminal.view.visible_text().unwrap().contains(text));
     }
 }
 
-fn text_position(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+pub(super) fn text_position(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
     output.shapes.iter().find_map(|clipped| {
         if let egui::Shape::Text(shape) = &clipped.shape {
             let pos = shape.pos + shape.galley.size() * 0.5;
