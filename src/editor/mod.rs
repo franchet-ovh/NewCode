@@ -4,7 +4,7 @@ use creation::NewEntry;
 use deletion::Deletion;
 use eframe::egui;
 use persistence::restore_open_files;
-use search::FileMatches;
+use search::WorkspaceSearch;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -92,7 +92,7 @@ pub(crate) struct EditorApp {
     addons: crate::addons::Addons,
     updates: crate::updates::Updates,
     search_query: String,
-    search_results: Vec<FileMatches>,
+    workspace_search: WorkspaceSearch,
     pending_editor_cursor: Option<usize>,
     find_open: bool,
     find_query: String,
@@ -210,7 +210,7 @@ impl EditorApp {
             addons,
             updates: crate::updates::Updates::new(),
             search_query: String::new(),
-            search_results: Vec::new(),
+            workspace_search: Default::default(),
             pending_editor_cursor: None,
             find_open: false,
             find_query: String::new(),
@@ -273,6 +273,7 @@ impl EditorApp {
             }
         }
         self.poll_attachment(ctx);
+        self.poll_workspace_search(ctx);
         self.dev_container
             .sync_workspace(self.settings.workspace.as_deref());
         if self.dev_container.tick() {

@@ -55,7 +55,7 @@ pub(super) fn test_app() -> EditorApp {
         addons: crate::addons::Addons::default(),
         updates: Default::default(),
         search_query: String::new(),
-        search_results: Vec::new(),
+        workspace_search: Default::default(),
         pending_editor_cursor: None,
         find_open: false,
         find_query: String::new(),
