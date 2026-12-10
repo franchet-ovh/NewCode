@@ -153,7 +153,7 @@ impl App {
             };
             let repo = self.repo()?;
             let number = value["number"].as_u64().ok_or("Invalid issue number")?;
-            let mut metadata = serde_json::json!({"repo":repo,"number":number,"title":string(value,"title"),"base":action.text("base"),"url":string(value,"html_url"),"queued":action.checked("queued"),"phase":if action.checked("queued") {"implementation"} else {"manual"}});
+            let mut metadata = serde_json::json!({"repo":repo,"number":number,"title":string(value,"title"),"state":string(value,"state"),"base":action.text("base"),"url":string(value,"html_url"),"queued":action.checked("queued"),"phase":if action.checked("queued") {"implementation"} else {"manual"}});
             let launcher = self.issue_launcher(
                 host,
                 &repo,

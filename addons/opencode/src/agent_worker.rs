@@ -129,7 +129,7 @@ fn session_options(input: &AgentWorkerInput, cwd: &std::path::Path) -> Value {
             permission.push(json!({"permission":tool,"pattern":"*","action":"deny"}));
         }
     }
-    json!({"title":"Focus background agent","permission":permission})
+    json!({"title":input.session_name.as_deref().unwrap_or("Focus background agent"),"permission":permission})
 }
 pub fn run() -> Result<(), String> {
     match run_inner() {
@@ -310,6 +310,7 @@ mod tests {
     #[test]
     fn adapter_uses_shared_schema_and_maps_provider_choices() {
         let input = AgentWorkerInput {
+            session_name: None,
             settings: Value::Null,
             resume: None,
             directory: "/tmp/job".into(),
@@ -357,6 +358,7 @@ mod planning_tests {
     #[test]
     fn planning_uses_the_shared_schema_and_denies_writing_tools() {
         let input = AgentWorkerInput {
+            session_name: Some("#164 [open] Agents addon".into()),
             settings: Value::Null,
             resume: None,
             directory: "/tmp/job".into(),
@@ -380,6 +382,7 @@ mod planning_tests {
                 .contains("Do not edit files")
         );
         let options = session_options(&input, std::path::Path::new("/repo"));
+        assert_eq!(options["title"], "#164 [open] Agents addon");
         for tool in ["edit", "write", "bash", "task"] {
             assert!(
                 options["permission"]

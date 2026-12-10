@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     process::{Command, Stdio},
+    time::Duration,
 };
 
 use crate::app_server::{AppServer, LaunchSecurity};
@@ -20,41 +21,17 @@ pub fn delete_sessions(input: focus_addon_sdk::AgentSessionDeletion) -> Result<(
 }
 
 fn delete_session_threads(server: &mut AppServer, sessions: Vec<String>) -> Result<(), String> {
-    fn wait(server: &AppServer, id: u64) -> Result<(), String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        loop {
-            for event in server.drain() {
-                if event.get("_closed").is_some() || event.get("_error").is_some() {
-                    return Err("Codex disconnected during session deletion".into());
-                }
-                if event["id"].as_u64() == Some(id) {
-                    if let Some(error) = event["error"]["message"].as_str() {
-                        return Err(error.into());
-                    }
-                    return if event.get("result").is_some() {
-                        Ok(())
-                    } else {
-                        Err("Codex returned an invalid session deletion response".into())
-                    };
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err("Codex session deletion timed out".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-    }
     let initialize = server.request(
         "initialize",
         json!({
             "clientInfo": {"name": "focus-agent-cleanup", "version": env!("CARGO_PKG_VERSION")}
         }),
     )?;
-    wait(server, initialize)?;
+    server.wait_for_response(initialize, Duration::from_secs(20))?;
     server.notify("initialized", json!({}))?;
     for session in sessions {
         let id = server.request("thread/delete", json!({"threadId": session}))?;
-        wait(server, id)
+        server.wait_for_response(id, Duration::from_secs(20))
             .map_err(|error| format!("Codex could not delete session {session}. Check that your Codex CLI supports thread/delete. {error}"))?;
     }
     Ok(())
@@ -79,6 +56,34 @@ fn capture_stderr(mut stream: impl Read) -> String {
         tail.drain(..excess);
     }
     String::from_utf8_lossy(&tail).into_owned()
+}
+
+fn set_session_name(server: &mut AppServer, thread_id: &str, name: &str) -> Result<(), String> {
+    let request = server.request("thread/name/set", json!({"threadId":thread_id,"name":name}))?;
+    server.wait_for_response(request, Duration::from_secs(5))
+}
+
+fn name_implementation_session(thread_id: &str, name: &str) -> Result<(), String> {
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    let mut server = AppServer::spawn(
+        Some(&cwd),
+        egui::Context::default(),
+        LaunchSecurity::UseConfig,
+    )?;
+    let initialize = server.request(
+        "initialize",
+        json!({"clientInfo":{"name":"focus-issue-worker","version":env!("CARGO_PKG_VERSION")}}),
+    )?;
+    server.wait_for_response(initialize, Duration::from_secs(5))?;
+    server.notify("initialized", json!({}))?;
+    set_session_name(&mut server, thread_id, name)
+}
+
+fn naming_diagnostic() -> AgentWorkerEvent {
+    AgentWorkerEvent {
+        diagnostic: Some("Codex could not set the issue session name".into()),
+        ..Default::default()
+    }
 }
 
 fn plan_turn(input: &AgentWorkerInput, thread: &str) -> Value {
@@ -144,6 +149,12 @@ fn plan_session(
                     session_id: Some(id.to_owned()),
                     ..Default::default()
                 })?;
+                if input.resume.is_none()
+                    && let Some(name) = &input.session_name
+                    && set_session_name(server, id, name).is_err()
+                {
+                    emit(naming_diagnostic())?;
+                }
                 server.request("turn/start", plan_turn(input, id))?;
             } else if event["params"]["threadId"].as_str() == thread_id.as_deref()
                 && thread_id.is_some()
@@ -296,6 +307,12 @@ pub fn run() -> Result<(), String> {
     let prompt_write = stdin.write_all(prompt.as_bytes());
     drop(stdin);
     let stdout = child.stdout.take().ok_or("Codex output unavailable")?;
+    let mut pending_name = None;
+    let new_name = if input.resume.is_none() {
+        input.session_name.as_deref()
+    } else {
+        None
+    };
     let mut reported_error = None;
     let mut command_error = None;
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -304,10 +321,18 @@ pub fn run() -> Result<(), String> {
         };
         let kind = value["type"].as_str().unwrap_or("");
         let event = match kind {
-            "thread.started" => AgentWorkerEvent {
-                session_id: value["thread_id"].as_str().map(str::to_owned),
-                ..Default::default()
-            },
+            "thread.started" => {
+                let session_id = value["thread_id"].as_str();
+                if let (Some(id), Some(name)) = (session_id, new_name)
+                    && name_implementation_session(id, name).is_err()
+                {
+                    pending_name = Some((id.to_owned(), name));
+                }
+                AgentWorkerEvent {
+                    session_id: session_id.map(str::to_owned),
+                    ..Default::default()
+                }
+            }
             "turn.started" => AgentWorkerEvent {
                 message: Some("Codex is implementing and validating the issue".into()),
                 ..Default::default()
@@ -337,6 +362,12 @@ pub fn run() -> Result<(), String> {
         emit(event)?;
     }
     let status = child.wait().map_err(|e| e.to_string())?;
+    // Retry once after exec flushes its saved thread.
+    if let Some((id, name)) = pending_name
+        && name_implementation_session(&id, name).is_err()
+    {
+        emit(naming_diagnostic())?;
+    }
     let stderr = captured_stderr
         .recv_timeout(std::time::Duration::from_secs(1))
         .unwrap_or_default();
@@ -389,8 +420,22 @@ mod tests {
     }
 
     #[test]
+    fn session_naming_sends_the_literal_name_to_codex() {
+        let (mut server, requests) = AppServer::capture_requests();
+        server.scripted_events(vec![json!({"id":1,"result":{}})]);
+        set_session_name(&mut server, "thread-42", "#164 [open] Édition…").unwrap();
+        let request = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(request["method"], "thread/name/set");
+        assert_eq!(
+            request["params"],
+            json!({"threadId":"thread-42","name":"#164 [open] Édition…"})
+        );
+    }
+
+    #[test]
     fn unattended_permissions_are_scoped_to_the_worker_invocation() {
         let input = AgentWorkerInput {
+            session_name: None,
             settings: Value::Null,
             resume: None,
             directory: "/tmp/job".into(),
@@ -463,6 +508,7 @@ mod tests {
     #[test]
     fn planner_uses_native_plan_mode_and_read_only_policy() {
         let input = AgentWorkerInput {
+            session_name: None,
             settings: json!({"launch_security": "full-access"}),
             resume: None,
             directory: "/tmp/job".into(),
@@ -504,6 +550,7 @@ mod tests {
     fn planning_transport_initializes_a_read_only_thread_and_collects_the_result() {
         for resume in [None, Some("plan-thread".to_owned())] {
             let input = AgentWorkerInput {
+                session_name: resume.as_ref().map(|_| "#164 [closed] New title".into()),
                 settings: Value::Null,
                 resume,
                 directory: "/tmp/job".into(),
@@ -566,6 +613,7 @@ mod tests {
     #[test]
     fn unattended_planning_turns_questions_into_a_needs_input_result() {
         let input = AgentWorkerInput {
+            session_name: None,
             settings: Value::Null,
             resume: None,
             directory: "/tmp/job".into(),

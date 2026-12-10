@@ -298,6 +298,35 @@ impl AppServer {
         Ok(())
     }
 
+    pub(crate) fn wait_for_response(
+        &self,
+        id: u64,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
+        use std::time::Instant;
+
+        let deadline = Instant::now() + timeout;
+        while let Ok(event) = self
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            if event.get("_closed").is_some() || event.get("_error").is_some() {
+                return Err("Codex transport closed".into());
+            }
+            if event["id"].as_u64() == Some(id) {
+                if let Some(error) = event["error"]["message"].as_str() {
+                    return Err(error.into());
+                }
+                return if event.get("result").is_some() {
+                    Ok(())
+                } else {
+                    Err("Codex returned an invalid response".into())
+                };
+            }
+        }
+        Err("Timed out waiting for Codex".into())
+    }
+
     pub(crate) fn drain(&self) -> Vec<Value> {
         self.events.try_iter().collect()
     }
