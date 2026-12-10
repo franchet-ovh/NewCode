@@ -226,6 +226,47 @@ fn enter_and_smart_backspace_follow_separate_tab_and_indent_widths() {
 }
 
 #[test]
+fn backspace_at_line_start_removes_the_line_break_and_restores_caret_with_history() {
+    for smart_backspace in [true, false] {
+        for newline in ["\n", "\r\n"] {
+            for suffix in ["beta", ""] {
+                let original = format!("é{newline}{suffix}");
+                let joined = format!("é{suffix}");
+                let line_start = 1 + newline.len();
+                let mut h = Harness::new(&original);
+                h.app.settings.editor.defaults.smart_backspace = Some(smart_backspace);
+                h.select(line_start, line_start);
+
+                h.frame(vec![key(Key::Backspace, Modifiers::NONE)]);
+                assert_eq!(h.app.buffer, joined);
+                assert_eq!(h.cursor().sorted_cursors().map(|c| c.index.0), [1, 1]);
+
+                h.frame(vec![undo()]);
+                assert_eq!(h.app.buffer, original);
+                assert_eq!(
+                    h.cursor().sorted_cursors().map(|c| c.index.0),
+                    [line_start, line_start]
+                );
+
+                h.frame(vec![key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT)]);
+                assert_eq!(h.app.buffer, joined);
+                assert_eq!(h.cursor().sorted_cursors().map(|c| c.index.0), [1, 1]);
+            }
+        }
+    }
+}
+
+#[test]
+fn backspace_at_document_start_leaves_text_and_caret_unchanged() {
+    let mut h = Harness::new("first\nsecond");
+    h.select(0, 0);
+    h.frame(vec![key(Key::Backspace, Modifiers::NONE)]);
+    assert_eq!(h.app.buffer, "first\nsecond");
+    assert_eq!(h.cursor().sorted_cursors().map(|c| c.index.0), [0, 0]);
+    assert!(!h.app.dirty);
+}
+
+#[test]
 fn settings_dialog_renders_with_and_without_workspace() {
     for width in [390.0, 900.0] {
         let mut app = test_app();

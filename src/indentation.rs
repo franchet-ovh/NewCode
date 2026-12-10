@@ -394,7 +394,7 @@ pub(crate) fn edit(
                 text.replace_range(byte(text, start)..byte(text, end), "");
                 *selection = CCursorRange::one(CCursor::new(start));
             } else if start > 0 {
-                if config.smart_backspace && leading_only {
+                if config.smart_backspace && !current_line.is_empty() && leading_only {
                     let width = columns(current_line, config.tab_size);
                     let target = width.saturating_sub(1) / config.indent_size * config.indent_size;
                     let replacement = whitespace(target, config);
@@ -403,8 +403,9 @@ pub(crate) fn edit(
                     *selection =
                         CCursorRange::one(CCursor::new(first + replacement.chars().count()));
                 } else {
-                    text.replace_range(byte(text, start - 1)..byte(text, start), "");
-                    *selection = CCursorRange::one(CCursor::new(start - 1));
+                    let delete_start = start - if before.ends_with("\r\n") { 2 } else { 1 };
+                    text.replace_range(byte(text, delete_start)..before.len(), "");
+                    *selection = CCursorRange::one(CCursor::new(delete_start));
                 }
             }
             return;
