@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Focus Editor WASM experiment</title>
+  <style>
+    html, body { width: 100%; height: 100%; margin: 0; }
+    body { background: #fcfdfe; color: #263746; font: 16px system-ui, sans-serif; }
+    canvas { display: block; width: 100%; height: 100%; }
+    #status { position: absolute; inset: 0 auto auto 1rem; }
+  </style>
+</head>
+<body>
+  <canvas id="editor" aria-label="Sample document editor"></canvas>
+  <p id="status" role="status">Loading the Focus Editor WASM experiment…</p>
+  <script type="module">
+    const status = document.getElementById("status");
+    try {
+      const { default: init, start } = await import("./focus_wasm.js");
+      await init();
+      await start(document.getElementById("editor"));
+      status.hidden = true;
+    } catch (error) {
+      status.textContent = "Could not start. Serve the extracted files over HTTP and use a browser with WebAssembly and WebGL 2 enabled.";
+      console.error(error);
+    }
+  </script>
+</body>
+</html>

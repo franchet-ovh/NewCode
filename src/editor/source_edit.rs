@@ -333,19 +333,13 @@ impl SourceEdit<'_, '_> {
             ui.visuals_mut().selection.bg_fill = egui::Color32::TRANSPARENT;
             ui.visuals_mut().text_cursor.stroke = egui::Stroke::NONE;
         }
-        let mut output = focus_addon_support::ui_theme::multiline(&mut app.buffer)
-            .id(id)
-            .font(egui::TextStyle::Monospace)
-            .desired_width(self.width)
-            .desired_rows(1)
-            .code_editor()
+        let mut output = crate::source_view::source_widget(&mut app.buffer, id, self.width)
             .event_filter(egui::EventFilter {
                 tab: true,
                 horizontal_arrows: true,
                 vertical_arrows: true,
                 escape: columns,
             })
-            .frame(egui::Frame::NONE)
             .layouter(self.layouter)
             .show(ui);
         // The source history owns undo across both ordinary and rectangular edits.
