@@ -514,6 +514,12 @@ pub enum Service {
         job_id: Option<String>,
     },
     /// Configured background harness; separate from foreground assistant selection.
+    AgentSession {
+        assistant: String,
+        workspace: PathBuf,
+        job: String,
+        command: AgentSessionCommand,
+    },
     AgentHarness,
     /// Restricted to the Agents addon; tokens never leave the host.
     AgentFetch {

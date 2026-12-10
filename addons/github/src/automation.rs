@@ -469,7 +469,7 @@ impl App {
                                 ),
                             },
                             skill: include_str!("../skills/plan-issue/SKILL.md").into(),
-                            metadata: json!({"repo":repo,"number":number,"title":string(issue,"title"),"phase":"plan","queued":true,"workflow_launcher":launcher}),
+                            metadata: json!({"repo":repo,"number":number,"title":string(issue,"title"),"state":string(issue,"state"),"phase":"plan","queued":true,"workflow_launcher":launcher}),
                             retry: false,
                         };
                         let job = self.start_issue_job(host, request)?;

@@ -1,5 +1,5 @@
 use egui;
-use focus_addon_sdk::Context;
+use focus_addon_sdk::{AgentSessionCommand, AgentSessionUpdate, AgentWorkerInput, Context};
 use focus_addon_support::{assistant_ui, runner::Panel, ui_theme};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -19,9 +19,19 @@ fn test_frame(
     output.textures_delta.clear();
     output
 }
+enum AgentJob {
+    Connecting {
+        cwd: PathBuf,
+        input: AgentWorkerInput,
+        started: std::time::Instant,
+    },
+    Running(agent_worker::SharedJob),
+}
+
 #[derive(Default)]
 struct App {
     current: opencode_ui::OpenCodeUi,
+    agent_jobs: HashMap<String, AgentJob>,
     cache: HashMap<PathBuf, opencode_ui::OpenCodeUi>,
     context: Context,
     sessions: BTreeMap<PathBuf, String>,
@@ -47,6 +57,108 @@ impl Panel for App {
         }
         self.current.start_issue(session)
     }
+    fn agent_session(
+        &mut self,
+        job: String,
+        command: AgentSessionCommand,
+        ctx: &egui::Context,
+    ) -> Result<AgentSessionUpdate, String> {
+        self.tick(ctx);
+        match command {
+            AgentSessionCommand::Start {
+                cwd,
+                mut input,
+                skill_text,
+            } => {
+                if self.agent_jobs.contains_key(&job) {
+                    return Err("OpenCode already has this background job".into());
+                }
+                if input
+                    .resume
+                    .as_deref()
+                    .is_some_and(|id| self.current.session_id() == Some(id))
+                {
+                    return Err(
+                        "Open another foreground OpenCode session before resuming this job".into(),
+                    );
+                }
+                focus_addon_support::agent::materialize_remote_skill(
+                    &self.context.storage,
+                    &job,
+                    &mut input,
+                    skill_text,
+                )?;
+                self.current
+                    .start(self.context.workspace.as_deref(), ctx.clone());
+                self.agent_jobs.insert(
+                    job,
+                    AgentJob::Connecting {
+                        cwd,
+                        input: *input,
+                        started: std::time::Instant::now(),
+                    },
+                );
+            }
+            AgentSessionCommand::Poll => {
+                let state = self
+                    .agent_jobs
+                    .remove(&job)
+                    .ok_or("Unknown OpenCode background job")?;
+                match state {
+                    AgentJob::Connecting {
+                        cwd,
+                        input,
+                        started,
+                    } => {
+                        if let Some(server) = self.current.agent_connection(&cwd) {
+                            self.agent_jobs.insert(
+                                job,
+                                AgentJob::Running(agent_worker::SharedJob::start(
+                                    server, cwd, input,
+                                )),
+                            );
+                        } else if started.elapsed() > std::time::Duration::from_secs(20) {
+                            return Err(
+                                "OpenCode could not connect; check the harness panel".into()
+                            );
+                        } else {
+                            self.agent_jobs.insert(
+                                job,
+                                AgentJob::Connecting {
+                                    cwd,
+                                    input,
+                                    started,
+                                },
+                            );
+                        }
+                    }
+                    AgentJob::Running(state) => {
+                        let update = state.poll();
+                        if update.finished.is_none() {
+                            self.agent_jobs.insert(job, AgentJob::Running(state));
+                        }
+                        return Ok(update);
+                    }
+                }
+            }
+            AgentSessionCommand::Cancel => match self.agent_jobs.get(&job) {
+                Some(AgentJob::Running(job)) => job.cancel(),
+                _ => {
+                    self.agent_jobs.remove(&job);
+                    return Ok(AgentSessionUpdate {
+                        finished: Some(Err("OpenCode session cancelled".into())),
+                        ..Default::default()
+                    });
+                }
+            },
+            AgentSessionCommand::Release => {
+                self.agent_jobs.remove(&job);
+            }
+            AgentSessionCommand::Reserve => (),
+        }
+        Ok(AgentSessionUpdate::default())
+    }
+
     fn context(&mut self, context: Context, ctx: &egui::Context) {
         self.current.cancel_issue_start();
         self.tick(ctx);
@@ -92,6 +204,15 @@ impl Panel for App {
         }
     }
     fn tick(&mut self, ctx: &egui::Context) {
+        self.current.set_agent_sessions(
+            self.agent_jobs
+                .values()
+                .filter_map(|job| match job {
+                    AgentJob::Connecting { input, .. } => input.resume.clone(),
+                    AgentJob::Running(job) => job.session(),
+                })
+                .collect(),
+        );
         self.current.tick(ctx);
         if let (Some(root), Some(id)) = (
             &self.context.workspace,

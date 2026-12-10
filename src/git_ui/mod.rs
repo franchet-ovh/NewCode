@@ -3,7 +3,7 @@ use crate::{
     dev_container::Runtime,
     ui_theme::{self as theme, Icon},
 };
-use actions::{Pending, RefreshReply, Reply, ReviewReply, Ticket};
+use actions::{AmendDraft, Pending, RefreshReply, Reply, ReviewReply, Ticket};
 use eframe::egui;
 pub(crate) use model::ExplorerDecoration;
 use model::Selection;
@@ -50,6 +50,7 @@ pub(crate) struct GitUi {
     notice: Option<Notice>,
     refresh_error: Option<String>,
     commit: String,
+    amend: Option<AmendDraft>,
     diff: Option<review::DiffView>,
     review_generation: u64,
     review_reload: bool,

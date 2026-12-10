@@ -75,6 +75,12 @@ impl CodexUi {
 
     pub(super) fn open_thread(&mut self, cwd: Option<&Path>, previous: Option<&str>) {
         log::info!("Codex session selection existing={}", previous.is_some());
+        if previous
+            .is_some_and(|thread| self.agent_jobs.values().any(|job| job.owns_thread(thread)))
+        {
+            self.status = "This Codex thread is running in Agents".into();
+            return;
+        }
         let mut params = json!({"cwd":self.remote_cwd(cwd)});
         if !self.model.is_empty() {
             params["model"] = json!(self.model);

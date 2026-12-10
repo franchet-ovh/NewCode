@@ -19,6 +19,7 @@ impl CodexUi {
             self.initializing_id = None;
             if let Some(error) = error {
                 log::warn!("Codex request failed; details available in panel");
+                self.server = None;
                 self.status = format!("Initialize failed: {error}");
                 return;
             }

@@ -8,8 +8,10 @@ use super::{
     repository::{Snapshot, git_with, snapshot_with},
     review::{DiffView, ReviewStatus, ReviewUpdate},
 };
+use crate::dev_container::Runtime;
 use eframe::egui;
 use std::{
+    path::{Path, PathBuf},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -63,8 +65,14 @@ pub(super) fn receive<T>(slot: &mut Option<Pending<T>>) -> Option<(Ticket, Resul
 }
 
 pub(super) enum Action {
-    Index { paths: Vec<String>, stage: bool },
-    Commit(String),
+    Index {
+        paths: Vec<String>,
+        stage: bool,
+    },
+    Commit {
+        message: String,
+        amend: Option<AmendTarget>,
+    },
     Diff(Selection),
     Patch(PatchTask),
 }
@@ -72,15 +80,97 @@ pub(super) struct RefreshReply {
     pub(super) snapshot: Result<Snapshot, String>,
     pub(super) invalidation: Option<ReviewUpdate>,
 }
-pub(super) struct Reply {
+pub(super) enum Reply {
+    OpenAmend(Result<AmendDraft, String>),
+    Mutation(MutationReply),
+}
+pub(super) struct MutationReply {
     pub(super) snapshot: Result<Snapshot, String>,
     pub(super) notice: Notice,
-    pub(super) committed: Option<String>,
+    pub(super) committed: Option<CommitOutcome>,
     pub(super) diff: Option<ReviewUpdate>,
+}
+pub(super) enum CommitOutcome {
+    Created(String),
+    Amended,
 }
 pub(super) type ReviewReply = Result<DiffView, String>;
 
+#[derive(Clone)]
+pub(super) struct AmendTarget {
+    root: PathBuf,
+    head: Vec<u8>,
+}
+pub(super) struct AmendDraft {
+    target: AmendTarget,
+    pub(super) message: String,
+}
+impl AmendDraft {
+    fn read(root: PathBuf, runtime: Option<&Runtime>) -> Result<Self, String> {
+        let head = AmendTarget::read_head(&root, runtime)?;
+        let oid = head.split(|byte| *byte == b'\n').next().unwrap_or_default();
+        let oid = std::str::from_utf8(oid).map_err(|error| error.to_string())?;
+        let message = git_with(
+            &root,
+            &[
+                "show",
+                "-s",
+                "--no-notes",
+                "--no-show-signature",
+                "--encoding=UTF-8",
+                "--format=format:%B",
+                oid,
+                "--",
+            ],
+            runtime,
+        )?;
+        let message = String::from_utf8(message).map_err(|error| error.to_string())?;
+        Ok(Self {
+            target: AmendTarget { root, head },
+            message,
+        })
+    }
+}
+impl AmendTarget {
+    fn read_head(root: &Path, runtime: Option<&Runtime>) -> Result<Vec<u8>, String> {
+        // Include the ref so a checkout at the same commit also invalidates the draft.
+        git_with(
+            root,
+            &["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"],
+            runtime,
+        )
+    }
+
+    fn is_current(&self, root: &Path, runtime: Option<&Runtime>) -> bool {
+        self.root == root && Self::read_head(root, runtime).is_ok_and(|head| head == self.head)
+    }
+}
+
 impl GitUi {
+    pub(super) fn open_amend(&mut self, ctx: &egui::Context) {
+        if self.amend.is_some() || self.amend_blocker().is_some() {
+            return;
+        }
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let root = snapshot.root.clone();
+        let runtime = self.runtime.clone();
+        self.pending = Some(Pending::spawn(self.ticket(), true, ctx, move || {
+            Reply::OpenAmend(AmendDraft::read(root, runtime.as_ref()))
+        }));
+    }
+
+    pub(super) fn submit_commit(&mut self, ctx: &egui::Context) {
+        if self.commit_blocker().is_none() {
+            let (message, amend) = self.amend.as_ref().map_or_else(
+                || (self.commit.clone(), None),
+                |draft| (draft.message.clone(), Some(draft.target.clone())),
+            );
+            self.start(Action::Commit { message, amend }, ctx);
+        }
+    }
+
     pub(crate) fn explorer_visible(&mut self, ctx: &egui::Context, reload: bool) {
         let frame = ctx.cumulative_frame_nr();
         let opened = self
@@ -206,13 +296,39 @@ impl GitUi {
                         },
                     )
                 }
-                Action::Commit(message) => {
-                    let result =
-                        git_with(&root, &["commit", "-m", &message], runtime.as_ref()).map(|_| ());
-                    if result.is_ok() {
-                        committed = Some(message);
+                Action::Commit { message, amend } => {
+                    if amend
+                        .as_ref()
+                        .is_some_and(|target| !target.is_current(&root, runtime.as_ref()))
+                    {
+                        (
+                            Err(concat!(
+                                "The repository or HEAD no longer matches the amend draft. ",
+                                "Copy any edits you want to keep, then cancel and reopen Amend Commit.",
+                            )
+                            .into()),
+                            "Commit amended",
+                            "HEAD changed. Reopen Amend Commit.",
+                        )
+                    } else {
+                        let mut args = vec!["commit"];
+                        let (success, failure) = if amend.is_some() {
+                            args.push("--amend");
+                            ("Commit amended", "Could not amend commit")
+                        } else {
+                            ("Commit created", "Could not create commit")
+                        };
+                        args.extend(["-m", &message]);
+                        let result = git_with(&root, &args, runtime.as_ref()).map(|_| ());
+                        if result.is_ok() {
+                            committed = Some(if amend.is_some() {
+                                CommitOutcome::Amended
+                            } else {
+                                CommitOutcome::Created(message)
+                            });
+                        }
+                        (result, success, failure)
                     }
-                    (result, "Commit created", "Could not create commit")
                 }
                 Action::Patch(task) => {
                     let result = match patch::apply(&root, &task, runtime.as_ref()) {
@@ -252,12 +368,12 @@ impl GitUi {
                 Ok(()) => Notice::success(success),
                 Err(error) => Notice::error(failure, error),
             };
-            Reply {
+            Reply::Mutation(MutationReply {
                 snapshot: snapshot_with(&workspace, runtime.as_ref()),
                 notice,
                 committed,
                 diff,
-            }
+            })
         }));
     }
     pub(super) fn reload_review(&mut self, ctx: &egui::Context) {
@@ -391,39 +507,55 @@ impl GitUi {
                 }
             }
         }
-        if let Some((ticket, result)) = receive(&mut self.pending) {
-            if ticket == self.ticket() {
-                match result {
-                    Ok(reply) => {
-                        self.last_discovery = Some(Instant::now());
-                        let status_error = reply.snapshot.as_ref().err().cloned();
-                        self.apply_snapshot(reply.snapshot);
-                        if reply
-                            .committed
+        if let Some((ticket, result)) = receive(&mut self.pending)
+            && ticket.repository == self.repository_generation
+        {
+            match result {
+                Ok(Reply::OpenAmend(result)) => match result {
+                    Ok(draft)
+                        if self
+                            .snapshot
                             .as_ref()
-                            .is_some_and(|message| message == &self.commit)
-                        {
-                            self.commit.clear();
-                        }
-                        let mut notice = reply.notice;
-                        if let Some(error) = status_error {
-                            notice.details = Some(format!(
-                                "{}\n\nStatus refresh failed: {error}",
-                                notice.details.unwrap_or_default()
-                            ));
-                            if !notice.error {
-                                notice.title.push_str("; status refresh failed");
-                            }
-                            notice.error = true;
-                        }
-                        self.notice = Some(notice);
-                        if let Some(update) = reply.diff {
-                            self.accept_review(update);
-                        }
+                            .is_some_and(|s| s.root == draft.target.root) =>
+                    {
+                        self.amend = Some(draft);
+                        self.notice = None;
                     }
-                    Err(error) => self.notice = Some(Notice::error("Git operation failed", error)),
-                }
+                    Ok(_) => {}
+                    Err(error) => self.notice = Some(Notice::error("Could not open amend", error)),
+                },
+                Ok(Reply::Mutation(reply)) => self.apply_mutation_reply(ticket, reply),
+                Err(error) => self.notice = Some(Notice::error("Git operation failed", error)),
             }
         }
+    }
+
+    fn apply_mutation_reply(&mut self, ticket: Ticket, reply: MutationReply) {
+        match reply.committed {
+            Some(CommitOutcome::Created(message)) if message == self.commit => self.commit.clear(),
+            Some(CommitOutcome::Amended) => self.amend = None,
+            _ => {}
+        }
+        let mut notice = reply.notice;
+        // A saved file can supersede the status read while the operation's outcome still applies.
+        if ticket == self.ticket() {
+            self.last_discovery = Some(Instant::now());
+            let status_error = reply.snapshot.as_ref().err().cloned();
+            self.apply_snapshot(reply.snapshot);
+            if let Some(error) = status_error {
+                notice.details = Some(format!(
+                    "{}\n\nStatus refresh failed: {error}",
+                    notice.details.unwrap_or_default()
+                ));
+                if !notice.error {
+                    notice.title.push_str("; status refresh failed");
+                }
+                notice.error = true;
+            }
+            if let Some(update) = reply.diff {
+                self.accept_review(update);
+            }
+        }
+        self.notice = Some(notice);
     }
 }

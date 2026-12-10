@@ -45,6 +45,7 @@ pub(super) fn execute(
         }
         Service::Assistants
         | Service::StartAssistant { .. }
+        | Service::AgentSession { .. }
         | Service::AgentHarness
         | Service::Agents
         | Service::StartAgent { .. }

@@ -45,6 +45,7 @@ pub(crate) struct Server {
     next: u64,
     cancelled: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
+    endpoint: Arc<Mutex<Option<String>>>,
 }
 impl Server {
     pub(crate) fn spawn(cwd: &Path, binary_path: String, ctx: egui::Context) -> Self {
@@ -55,6 +56,8 @@ impl Server {
         let child = Arc::new(Mutex::new(None));
         let worker_cancel = cancelled.clone();
         let worker_child = child.clone();
+        let endpoint = Arc::new(Mutex::new(None));
+        let worker_endpoint = endpoint.clone();
         let cwd = cwd.to_path_buf();
         std::thread::spawn(move || {
             worker::run(
@@ -64,6 +67,7 @@ impl Server {
                 Events { tx, ctx },
                 worker_cancel,
                 worker_child,
+                worker_endpoint,
             )
         });
         Self {
@@ -72,8 +76,38 @@ impl Server {
             next: 1,
             cancelled,
             child,
+            endpoint,
         }
     }
+    pub(crate) fn connect(&self, cwd: &Path) -> Option<Self> {
+        let url = self.endpoint.lock().unwrap().clone()?;
+        let (tx, events) = mpsc::channel();
+        let (commands, rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancelled.clone();
+        let server_cancel = self.cancelled.clone();
+        let cwd = cwd.to_path_buf();
+        std::thread::spawn(move || {
+            let events = Events {
+                tx,
+                ctx: egui::Context::default(),
+            };
+            if let Err(error) =
+                worker::connect(&url, &cwd, rx, &events, &worker_cancel, &server_cancel)
+            {
+                events.send(Event::Closed(error));
+            }
+        });
+        Some(Self {
+            commands,
+            events,
+            next: 1,
+            cancelled,
+            child: Arc::new(Mutex::new(None)),
+            endpoint: Arc::new(Mutex::new(None)),
+        })
+    }
+
     pub(crate) fn request(
         &mut self,
         method: &str,
@@ -93,6 +127,9 @@ impl Server {
             .map_err(|_| "OpenCode connection closed".to_string())?;
         Ok(id)
     }
+    pub(crate) fn next_event(&self) -> Option<Event> {
+        self.events.try_recv().ok()
+    }
     pub(crate) fn drain(&self) -> Vec<Event> {
         self.events.try_iter().collect()
     }
@@ -107,6 +144,7 @@ impl Server {
                 next: 1,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 child: Arc::new(Mutex::new(None)),
+                endpoint: Arc::new(Mutex::new(None)),
             },
             rx,
             tx,

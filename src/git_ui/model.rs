@@ -187,15 +187,33 @@ impl Snapshot {
 }
 
 impl GitUi {
+    pub(super) fn amend_blocker(&self) -> Option<&'static str> {
+        if self.busy() {
+            Some("Git operation in progress")
+        } else {
+            match &self.snapshot {
+                Some(snapshot) if snapshot.tracking.unborn => Some("No commit to amend"),
+                Some(_) => None,
+                None => Some("Repository status unavailable"),
+            }
+        }
+    }
+
     pub(super) fn commit_blocker(&self) -> Option<&'static str> {
         if self.busy() {
             Some("Git operation in progress")
         } else if let Some(snapshot) = &self.snapshot {
             if snapshot.files.iter().any(conflict) {
                 Some("Resolve conflicts before committing")
-            } else if snapshot.staged_count() == 0 {
+            } else if self.amend.is_none() && snapshot.staged_count() == 0 {
                 Some("Stage files to commit")
-            } else if self.commit.trim().is_empty() {
+            } else if self
+                .amend
+                .as_ref()
+                .map_or(&self.commit, |draft| &draft.message)
+                .trim()
+                .is_empty()
+            {
                 Some("Enter a commit message")
             } else {
                 None
