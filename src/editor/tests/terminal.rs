@@ -22,6 +22,7 @@ struct Harness {
     ctx: egui::Context,
     capture: Capture,
     output: std::sync::mpsc::Sender<Vec<u8>>,
+    size: egui::Vec2,
 }
 impl Harness {
     fn new() -> Self {
@@ -31,12 +32,13 @@ impl Harness {
         let capture = Capture::default();
         let mut terminal = Terminal::spawn("exec /bin/cat", None, ctx.clone()).unwrap();
         let output = terminal.capture_output(Box::new(capture.clone()));
-        app.top = Some(terminal);
+        app.terminals.push(Ok(terminal));
         Self {
             app,
             ctx,
             capture,
             output,
+            size: egui::vec2(1000.0, 700.0),
         }
     }
     fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
@@ -49,10 +51,7 @@ impl Harness {
             })
             .unwrap_or_default();
         let mut input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1000.0, 700.0),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
             events: std::iter::once(Event::ModifiersChanged(modifiers))
                 .chain(events)
                 .collect(),
@@ -274,7 +273,7 @@ fn logs_tab_preserves_process_drains_output_and_does_not_capture_keys() {
     let mut h = Harness::new();
     h.frame(vec![]);
     h.click(h.rect().center());
-    let process = h.app.top.as_ref().unwrap().process_id();
+    let process = h.app.terminals[0].as_ref().unwrap().process_id();
     h.app.bottom_tab = super::super::logs::Tab::Logs;
     let mut raw = egui::RawInput {
         events: vec![
@@ -289,7 +288,7 @@ fn logs_tab_preserves_process_drains_output_and_does_not_capture_keys() {
     h.output.send(b"background output".to_vec()).unwrap();
     h.frame(vec![]);
     assert!(!h.focused());
-    let terminal = h.app.top.as_mut().unwrap();
+    let terminal = h.app.terminals[0].as_mut().unwrap();
     assert_eq!(terminal.process_id(), process);
     assert!(
         terminal
@@ -314,7 +313,12 @@ fn scrollback_stays_put_when_background_output_arrives() {
         .collect();
     h.output.send(lines.into_bytes()).unwrap();
     h.frame(vec![]);
-    let latest = h.app.top.as_mut().unwrap().view.visible_text().unwrap();
+    let latest = h.app.terminals[0]
+        .as_mut()
+        .unwrap()
+        .view
+        .visible_text()
+        .unwrap();
     h.frame(vec![
         Event::PointerMoved(h.rect().center()),
         Event::MouseWheel {
@@ -328,37 +332,156 @@ fn scrollback_stays_put_when_background_output_arrives() {
     for _ in 0..20 {
         h.frame(vec![]);
     }
-    let scrolled = h.app.top.as_mut().unwrap().view.visible_text().unwrap();
+    let scrolled = h.app.terminals[0]
+        .as_mut()
+        .unwrap()
+        .view
+        .visible_text()
+        .unwrap();
     assert_ne!(scrolled.lines().next(), latest.lines().next());
     h.output
         .send(b"more background output\r\n".to_vec())
         .unwrap();
     h.frame(vec![]);
-    let after = h.app.top.as_mut().unwrap().view.visible_text().unwrap();
+    let after = h.app.terminals[0]
+        .as_mut()
+        .unwrap()
+        .view
+        .visible_text()
+        .unwrap();
     assert_eq!(after.lines().next(), scrolled.lines().next());
 }
 
 #[test]
-fn restarting_and_switching_workspace_replace_the_owned_session() {
+fn terminal_dropdown_switches_sessions_in_desktop_and_compact_layouts() {
+    use super::mobile::text_position;
+
+    for width in [1000.0, 390.0] {
+        let mut h = Harness::new();
+        h.size.x = width;
+        h.app
+            .select_mobile_panel(super::super::mobile::MobilePanel::Terminal, &h.ctx);
+        let frame = h.frame(vec![]);
+        let new_button = text_position(&frame, "New terminal").unwrap();
+        h.click(new_button);
+        assert_eq!(h.app.terminals.len(), 2);
+        assert_eq!(h.app.active_terminal, 1);
+        let frame = h.frame(vec![]);
+        let dropdown = text_position(&frame, "Terminal 2").unwrap();
+        h.click(dropdown);
+        let frame = h.frame(vec![]);
+        let first = text_position(&frame, "Terminal 1").unwrap();
+        h.click(first);
+        assert_eq!(h.app.active_terminal, 0);
+    }
+}
+
+#[test]
+fn terminal_sessions_drain_background_output_and_route_input_and_restart_to_active() {
+    use super::super::terminal_input::terminal_id;
+    use super::mobile::text_position;
+
     let mut h = Harness::new();
     h.frame(vec![]);
-    let old = h.app.top.as_ref().unwrap().process_id().unwrap();
-    h.app.top.as_mut().unwrap().command = "exec /bin/cat".into();
-    h.app.restart_terminal(&h.ctx, None, None);
-    assert_ne!(h.app.top.as_ref().unwrap().process_id(), Some(old));
-    crate::terminal::wait_reaped(old);
-    let restarted = h.app.top.as_ref().unwrap().process_id().unwrap();
-    h.app.settings.workspace = Some(std::env::temp_dir());
-    h.frame(vec![]);
-    assert_ne!(h.app.top.as_ref().unwrap().process_id(), Some(restarted));
-    crate::terminal::wait_reaped(restarted);
+    let widget = |ctx: &egui::Context| {
+        ctx.data(|data| data.get_temp::<egui::Id>(terminal_id().with("widget")))
+    };
+    let first_widget = widget(&h.ctx).unwrap();
+    let first_pid = h.app.terminals[0].as_ref().unwrap().process_id();
+    h.click(h.rect().center());
+    h.frame(vec![Event::Text("first input".into())]);
+    h.app.new_terminal(&h.ctx, None, None);
+    assert!(!h.focused());
+    assert_eq!(widget(&h.ctx), None);
+    let second = h.app.terminals[1].as_mut().unwrap();
+    second.command = "exec /bin/cat".into();
+    let second_pid = second.process_id().unwrap();
+    let second_capture = Capture::default();
+    let _output = second.capture_output(Box::new(second_capture.clone()));
+    h.output.send(b"background output".to_vec()).unwrap();
+    h.frame(vec![Event::Paste("unfocused".into())]);
+    let second_widget = widget(&h.ctx).unwrap();
+    assert_ne!(second_widget, first_widget);
+    assert!(second_capture.0.lock().unwrap().is_empty());
     assert!(
-        h.app
-            .top
+        h.app.terminals[0]
+            .as_mut()
+            .unwrap()
+            .view
+            .visible_text()
+            .unwrap()
+            .contains("background output")
+    );
+    h.click(h.rect().center());
+    h.frame(vec![Event::Paste("second input".into())]);
+    assert_eq!(*h.capture.0.lock().unwrap(), b"first input");
+    assert_eq!(*second_capture.0.lock().unwrap(), b"second input");
+
+    h.app.restart_terminal(&h.ctx, None, None);
+    assert!(!h.focused());
+    assert_eq!(widget(&h.ctx), None);
+    assert_eq!(h.app.active_terminal, 1);
+    assert_eq!(h.app.terminals[0].as_ref().unwrap().process_id(), first_pid);
+    assert_ne!(
+        h.app.terminals[1].as_ref().unwrap().process_id(),
+        Some(second_pid)
+    );
+    crate::terminal::wait_reaped(second_pid);
+
+    let frame = h.frame(vec![]);
+    assert_ne!(widget(&h.ctx).unwrap(), second_widget);
+    h.click(text_position(&frame, "Terminal 2").unwrap());
+    let frame = h.frame(vec![]);
+    h.click(text_position(&frame, "Terminal 1").unwrap());
+    assert_eq!(widget(&h.ctx), Some(first_widget));
+    h.click(h.rect().center());
+    h.frame(vec![Event::Text(" again".into())]);
+    assert_eq!(*h.capture.0.lock().unwrap(), b"first input again");
+}
+
+#[test]
+fn terminal_launch_failure_keeps_the_current_session() {
+    let mut h = Harness::new();
+    h.app.new_terminal(&h.ctx, None, None);
+    let pid = h.app.terminals[1].as_ref().unwrap().process_id();
+    let directory = tempfile::tempdir().unwrap();
+    h.app
+        .new_terminal(&h.ctx, Some(&directory.path().join("missing")), None);
+    assert_eq!(h.app.terminals.len(), 2);
+    assert_eq!(h.app.active_terminal, 1);
+    assert_eq!(h.app.terminals[1].as_ref().unwrap().process_id(), pid);
+    let frame = h.frame(vec![]);
+    assert!(super::mobile::text_position(&frame, "Terminal failed to start").is_some());
+}
+
+#[test]
+fn switching_workspace_replaces_all_owned_terminal_sessions() {
+    let mut h = Harness::new();
+    h.app.new_terminal(&h.ctx, None, None);
+    let pids: Vec<_> = h
+        .app
+        .terminals
+        .iter()
+        .map(|session| session.as_ref().unwrap().process_id().unwrap())
+        .collect();
+    h.frame(vec![]);
+    h.click(h.rect().center());
+    assert!(h.focused());
+    let workspace = tempfile::tempdir().unwrap();
+    h.app.settings.workspace = Some(workspace.path().to_path_buf());
+    h.frame(vec![]);
+    assert!(!h.focused());
+    assert_eq!(h.app.active_terminal, 0);
+    assert_eq!(h.app.terminals.len(), 1);
+    assert!(
+        h.app.terminals[0]
             .as_ref()
             .unwrap()
-            .matches_context(h.app.settings.workspace.as_deref(), None)
+            .matches_context(Some(workspace.path()), None)
     );
+    for pid in pids {
+        crate::terminal::wait_reaped(pid);
+    }
 }
 
 #[test]
@@ -377,8 +500,7 @@ fn selecting_text_copies_with_shift_and_ctrl_c_still_interrupts() {
     h.frame(vec![Event::PointerMoved(end)]);
     h.frame(vec![pointer(end, false)]);
     assert_eq!(
-        h.app
-            .top
+        h.app.terminals[0]
             .as_ref()
             .unwrap()
             .view

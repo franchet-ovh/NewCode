@@ -92,11 +92,7 @@ impl EditorApp {
             && (!compact
                 || (!self.mobile.drawer_open && self.mobile.panel == Some(MobilePanel::Terminal)));
         if !terminal_visible {
-            let id = terminal_input::terminal_id();
-            if let Some(widget) = ctx.data(|data| data.get_temp::<egui::Id>(id.with("widget"))) {
-                ctx.memory_mut(|memory| memory.surrender_focus(widget));
-            }
-            ctx.data_mut(|data| data.remove::<egui::Rect>(id.with("rect")));
+            terminal_input::release_focus(ctx);
         }
         if changed_layout || (compact && self.mobile.drawer_open) {
             self.addons.hide_surfaces_except(&[]);

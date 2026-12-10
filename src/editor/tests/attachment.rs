@@ -67,6 +67,13 @@ fn in_process_attachment_saves_files_and_restores_independent_sessions() {
         .resolve()
         .unwrap()
     };
+    app.new_terminal(&ctx, Some(&workspace), None);
+    assert_eq!(app.active_terminal, 1);
+    let local_pids: Vec<_> = app
+        .terminals
+        .iter()
+        .map(|session| session.as_ref().unwrap().process_id().unwrap())
+        .collect();
     let pid = std::process::id();
     assert!(app.attach_resolved(resolve(), &ctx));
     assert_eq!(std::process::id(), pid);
@@ -75,18 +82,41 @@ fn in_process_attachment_saves_files_and_restores_independent_sessions() {
         "saved before attach"
     );
     assert!(app.open_files.is_empty());
+    assert_eq!(app.terminals.len(), 1);
+    assert_eq!(app.active_terminal, 0);
+    for pid in local_pids {
+        crate::terminal::wait_reaped(pid);
+    }
     let runtime = app.dev_container.runtime().unwrap().clone();
     assert!(
-        app.top
+        app.terminals[0]
             .as_ref()
             .unwrap()
             .matches_context(Some(&runtime.host_workspace), Some(&runtime))
     );
+    app.new_terminal(&ctx, Some(&workspace), Some(&runtime));
+    assert_eq!(app.active_terminal, 1);
+    assert!(
+        app.terminals[1]
+            .as_ref()
+            .unwrap()
+            .matches_context(Some(&workspace), Some(&runtime))
+    );
+    let container_pids: Vec<_> = app
+        .terminals
+        .iter()
+        .map(|session| session.as_ref().unwrap().process_id().unwrap())
+        .collect();
     app.open_file(container_file.clone());
     app.buffer = "saved before detach".into();
     app.dirty = true;
     click(&mut app, &ctx, "Detach");
     assert!(app.dev_container.runtime().is_none());
+    assert_eq!(app.terminals.len(), 1);
+    assert_eq!(app.active_terminal, 0);
+    for pid in container_pids {
+        crate::terminal::wait_reaped(pid);
+    }
     assert_eq!(
         fs::read_to_string(&container_file).unwrap(),
         "saved before detach"
@@ -205,7 +235,7 @@ fn attachment_starts_in_container_and_offers_logs_and_detach() {
     );
     assert!(app.window_title().contains("Devcontainer"));
     assert!(
-        app.top
+        app.terminals[0]
             .as_ref()
             .unwrap()
             .matches_context(Some(&original.host_workspace), Some(&original))
