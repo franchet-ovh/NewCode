@@ -440,6 +440,106 @@ fn terminal_sessions_drain_background_output_and_route_input_and_restart_to_acti
 }
 
 #[test]
+fn terminal_uses_exact_theme_colors_without_replacing_the_session() {
+    use ui_theme::Appearance;
+
+    let mut h = Harness::new();
+    h.frame(vec![]);
+    let pid = h.app.terminals[0].as_ref().unwrap().process_id().unwrap();
+    let lines = "history marker\r\n".to_owned() + &"another line\r\n".repeat(100);
+    h.output.send(lines.into_bytes()).unwrap();
+    // Disable cursor blinking and draw an inverse cell, a truecolor cell and an ANSI cell.
+    h.output
+        .send(b"\x1b[2 q\x1b[7mI\x1b[0;48;2;1;2;3mT\x1b[0;41mA\x1b[0m".to_vec())
+        .unwrap();
+
+    let presets = [
+        (Appearance::Light, [0x314756, 0xe9eff3, 0x436d94]),
+        (Appearance::Glacier, [0x334155, 0xf6f8fb, 0x2876c7]),
+        (Appearance::Dark, [0xe0e8ef, 0x26323f, 0x91b9dc]),
+        (Appearance::Glacier, [0x334155, 0xf6f8fb, 0x2876c7]),
+        (Appearance::Linen, [0x42423d, 0xf6f3ed, 0x287e75]),
+    ];
+    let rgb =
+        |value: u32| egui::Color32::from_rgb((value >> 16) as u8, (value >> 8) as u8, value as u8);
+    let check_frame =
+        |h: &mut Harness, [foreground, background, cursor]: [egui::Color32; 3], ansi| {
+            let frame = h.frame(vec![]);
+            let rect = h.rect();
+            let terminal = h.app.terminals[0].as_mut().unwrap();
+            assert_eq!(terminal.process_id(), Some(pid));
+            assert_eq!(
+                terminal.view.drawn_colors().unwrap(),
+                (foreground, background)
+            );
+
+            let mut fills = Vec::new();
+            let mut panel_fill = None;
+            let mut cursor_drawn = false;
+            let mut inverse_ink_drawn = false;
+            for shape in frame.shapes {
+                match shape.shape {
+                    egui::Shape::Rect(shape) if rect.contains_rect(shape.rect) => {
+                        fills.push(shape.fill);
+                        cursor_drawn |= shape.stroke.color == cursor;
+                    }
+                    egui::Shape::Rect(shape)
+                        if shape.rect.contains_rect(rect)
+                            && shape.rect.width() > rect.width()
+                            && shape.fill != egui::Color32::TRANSPARENT =>
+                    {
+                        panel_fill = Some(shape.fill);
+                    }
+                    egui::Shape::Text(shape) if rect.contains(shape.pos) => {
+                        inverse_ink_drawn |= shape.galley.job.sections.iter().any(|section| {
+                            section.format.color == background
+                                && &shape.galley.job.text
+                                    [section.byte_range.start.0..section.byte_range.end.0]
+                                    == "I"
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(panel_fill, Some(background));
+            assert_eq!(fills.first(), Some(&background));
+            assert!(fills.contains(&foreground), "inverse cell background");
+            assert!(inverse_ink_drawn, "inverse cell foreground");
+            assert!(fills.contains(&rgb(0x010203)), "truecolor cell");
+            assert!(fills.contains(&ansi), "ANSI red uses {ansi:?}");
+            assert!(cursor_drawn, "cursor uses {cursor:?}");
+        };
+
+    for (appearance, colors) in presets {
+        ui_theme::apply(&h.ctx, appearance);
+        let ansi_red = if appearance == Appearance::Dark {
+            0xcc6666
+        } else {
+            0xa12d22
+        };
+        check_frame(&mut h, colors.map(rgb), rgb(ansi_red));
+    }
+
+    h.output
+        .send(
+            b"\x1b]10;#102030\x07\x1b]11;#405060\x07\x1b]12;#708090\x07\x1b]4;1;#a0b0c0\x07"
+                .to_vec(),
+        )
+        .unwrap();
+    let overrides = [0x102030, 0x405060, 0x708090].map(rgb);
+    check_frame(&mut h, overrides, rgb(0xa0b0c0));
+    ui_theme::apply(&h.ctx, Appearance::Dark);
+    check_frame(&mut h, overrides, rgb(0xa0b0c0));
+    h.output
+        .send(b"\x1b]110\x07\x1b]111\x07\x1b]112\x07\x1b]104;1\x07".to_vec())
+        .unwrap();
+    check_frame(&mut h, presets[2].1.map(rgb), rgb(0xcc6666));
+    let view = &mut h.app.terminals[0].as_mut().unwrap().view;
+    assert!(!view.visible_text().unwrap().contains("history marker"));
+    assert_eq!(view.find("history marker", 0), 1);
+}
+
+#[test]
 fn terminal_launch_failure_keeps_the_current_session() {
     let mut h = Harness::new();
     h.app.new_terminal(&h.ctx, None, None);

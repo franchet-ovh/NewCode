@@ -9,7 +9,7 @@ The following capabilities remain separate work:
 - [x] [#25](https://github.com/nfranchet/NewCode/issues/25) — Expand the status bar with branch/sync state, diagnostics, cursor position, indentation, encoding, and language information, backed by real application state.
 - [ ] [#26](https://github.com/nfranchet/NewCode/issues/26) — Highlight the cursor's current line without obscuring selections or find matches.
 - [ ] [#27](https://github.com/nfranchet/NewCode/issues/27) — Add a Settings activity entry and settings UI.
-- [ ] [#28](https://github.com/nfranchet/NewCode/issues/28) — Support exact terminal colors from the active theme. `egui_tty` 0.2 exposes only Light/Dark emulator palettes; the active appearance selects the supported Light/Dark palette with themed panel chrome and cursor.
+- [x] [#28](https://github.com/franchet-ovh/NewCode/issues/28) — Use the active theme’s exact terminal foreground, background, and cursor colors.
 
 Native window decorations remain managed by the operating system; the mock's
 traffic lights and browser showcase controls are not application controls.
