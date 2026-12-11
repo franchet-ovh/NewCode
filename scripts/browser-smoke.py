@@ -148,8 +148,24 @@ def mobile_panels(dev, source, screenshot, addons):
             tap(bounds["x"], bounds["y"])
             assert dev.evaluate("document.activeElement.id === 'input'"), "Keyboard button did not focus text input"
             dev.text("mobile input")
-            tap(285, 26)  # Save in the compact header.
-            wait_until(lambda: "mobile input" in source.read_text())
+            # Tap Save with a signed DOM pointer ID. Synthetic events have no
+            # active browser pointer to capture.
+            dev.evaluate("""(() => {
+                const canvas = document.querySelector('#editor');
+                const options = {pointerId: -42, pointerType: 'touch', isPrimary: true,
+                    clientX: 285, clientY: 26, button: 0, cancelable: true};
+                canvas.setPointerCapture = () => {};
+                try {
+                    canvas.dispatchEvent(new PointerEvent('pointerdown', {...options, buttons: 1}));
+                    canvas.dispatchEvent(new PointerEvent('pointerup', options));
+                } finally {
+                    delete canvas.setPointerCapture;
+                }
+            })()""")
+            wait_until(lambda: "mobile input" in source.read_text()
+                       or dev.evaluate("!document.querySelector('#notice').hidden"))
+            assert dev.evaluate("document.querySelector('#notice').hidden"), "Signed touch ID triggered a reconnect"
+            assert "mobile input" in source.read_text(), "Signed tap did not save the document"
             dev.evaluate("document.querySelector('#input').blur()")
         mobile_screenshot = screenshot.with_name(f"{screenshot.stem}-mobile-{width}.png")
         mobile_screenshot.write_bytes(base64.b64decode(dev.send("Page.captureScreenshot", {"format": "png"})["data"]))
