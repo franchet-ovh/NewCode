@@ -275,7 +275,13 @@ impl EditorApp {
         self.close_confirmation = None;
         self.close_queue.clear();
         self.open_file_filter.clear();
-        self.sidebar_mode = super::SidebarMode::Explorer;
+        self.sidebar_mode = if self.mobile.was_compact
+            && self.mobile.panel == Some(super::mobile::MobilePanel::Settings)
+        {
+            super::SidebarMode::Settings
+        } else {
+            super::SidebarMode::Explorer
+        };
         self.bottom_tab = Default::default();
         self.logs = Default::default();
         self.reveal_active_tab = true;

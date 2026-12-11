@@ -118,6 +118,7 @@ fn reusable_diff_tab_preserves_dirty_document_and_keyboard_close_targets_diff() 
     let draft = app.buffer.clone();
     let file = app.active_file.clone().unwrap();
     open_diff(&mut app, &ctx, repo.path(), "first.txt");
+    app.sidebar_mode = crate::editor::SidebarMode::Settings;
     let output = frame(&mut app, &ctx, vec![]);
     let text: Vec<_> = output
         .shapes

@@ -39,6 +39,7 @@ fn every_mobile_panel_fits_portrait_landscape_and_keyboard_height() {
             MobilePanel::Terminal,
             MobilePanel::Logs,
             MobilePanel::Manager,
+            MobilePanel::Settings,
         ] {
             app.select_mobile_panel(panel.clone(), &ctx);
             for _ in 0..3 {
@@ -115,11 +116,20 @@ fn desktop_and_compact_layouts_open_addon_management_on_a_panel_request() {
 }
 
 fn click(app: &mut super::EditorApp, ctx: &egui::Context, pos: egui::Pos2) {
+    click_at_size(app, ctx, egui::vec2(390.0, 844.0), pos);
+}
+
+fn click_at_size(
+    app: &mut super::EditorApp,
+    ctx: &egui::Context,
+    size: egui::Vec2,
+    pos: egui::Pos2,
+) {
     for pressed in [true, false] {
         frame(
             app,
             ctx,
-            egui::vec2(390.0, 844.0),
+            size,
             vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
@@ -484,4 +494,89 @@ fn compact_more_menu_uses_submenu_rows_and_preserves_edit_actions_in_both_themes
         assert!(position(&output, "Edit").is_none());
         assert!(position(&output, "Copy").is_none());
     }
+}
+
+#[test]
+fn settings_activity_survives_resizing_and_keeps_the_unsaved_document() {
+    use crate::{editor::SidebarMode, ui_theme as theme};
+    let ctx = egui::Context::default();
+    theme::apply(&ctx, theme::Appearance::Light);
+    let mut app = test_app();
+    app.settings.explorer_width = 150.0;
+    let tabs = app.open_files.clone();
+    let buffer = app.buffer.clone();
+    let desktop = egui::vec2(1280.0, 800.0);
+    let compact = egui::vec2(390.0, 844.0);
+    frame(&mut app, &ctx, desktop, vec![]);
+    let width = theme::current(&ctx).metrics.activity_width;
+    let rail = |row: f32| {
+        egui::pos2(
+            width / 2.0,
+            theme::current(&ctx).metrics.toolbar_height + width * (row + 0.5),
+        )
+    };
+    click_at_size(&mut app, &ctx, desktop, rail(4.0));
+    assert!(app.sidebar_mode == SidebarMode::Settings);
+    let output = frame(&mut app, &ctx, desktop, vec![]);
+    assert!(text_position(&output, "Nord Light").is_some());
+    assert!(text_position(&output, "println!").is_some());
+    assert!(app.settings.explorer_width <= 151.0);
+
+    let output = frame(&mut app, &ctx, compact, vec![]);
+    assert_eq!(app.mobile.panel, Some(MobilePanel::Settings));
+    assert!(text_position(&output, "Nord Light").is_some());
+    assert!(text_position(&output, "println!").is_none());
+    let compact_focus = egui::Id::new("compact_settings_focus");
+    ctx.memory_mut(|memory| memory.request_focus(compact_focus));
+    let output = frame(&mut app, &ctx, desktop, vec![]);
+    assert!(!ctx.memory(|memory| memory.has_focus(compact_focus)));
+    assert!(app.sidebar_mode == SidebarMode::Settings);
+    assert!(text_position(&output, "println!").is_some());
+
+    click_at_size(&mut app, &ctx, desktop, rail(0.0));
+    let output = frame(&mut app, &ctx, compact, vec![]);
+    assert_eq!(app.mobile.panel, Some(MobilePanel::Editor));
+    click(&mut app, &ctx, text_position(&output, "Panels").unwrap());
+    frame(&mut app, &ctx, compact, vec![]);
+    let output = frame(&mut app, &ctx, compact, vec![]);
+    click(&mut app, &ctx, text_position(&output, "Settings").unwrap());
+    assert_eq!(app.mobile.panel, Some(MobilePanel::Settings));
+    assert!(!app.mobile.drawer_open);
+    let output = frame(&mut app, &ctx, compact, vec![]);
+    click(
+        &mut app,
+        &ctx,
+        text_position(&output, "Indentation settings…").unwrap(),
+    );
+    frame(&mut app, &ctx, compact, vec![]);
+    let output = frame(&mut app, &ctx, compact, vec![]);
+    assert!(text_position(&output, "Indentation Settings").is_some());
+    assert_eq!(app.open_files, tabs);
+    assert_eq!(app.buffer, buffer);
+    assert!(app.dirty);
+}
+
+#[test]
+fn settings_appearance_persists_and_reports_write_failure() {
+    use crate::ui_theme as theme;
+    let directory = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    theme::apply(&ctx, theme::Appearance::Light);
+    let size = egui::vec2(390.0, 844.0);
+    let mut app = test_app();
+    app.settings.workspace = Some(directory.path().to_path_buf());
+    app.settings_path = directory.path().join("settings.toml");
+    app.select_mobile_panel(MobilePanel::Settings, &ctx);
+    let output = frame(&mut app, &ctx, size, vec![]);
+    click(&mut app, &ctx, text_position(&output, "Glacier").unwrap());
+    assert_eq!(app.settings.appearance, theme::Appearance::Glacier);
+    let reopened: crate::settings::Settings =
+        toml::from_str(&std::fs::read_to_string(&app.settings_path).unwrap()).unwrap();
+    assert_eq!(reopened.appearance, theme::Appearance::Glacier);
+
+    app.settings_path = directory.path().to_path_buf();
+    let output = frame(&mut app, &ctx, size, vec![]);
+    click(&mut app, &ctx, text_position(&output, "Linen").unwrap());
+    assert_eq!(app.settings.appearance, theme::Appearance::Linen);
+    assert!(app.status.starts_with("Could not save appearance"));
 }

@@ -198,12 +198,17 @@ impl EditorApp {
         ctx.request_repaint();
         true
     }
+    pub(super) fn open_indentation_settings(&mut self, ctx: &egui::Context) {
+        self.indentation.open = true;
+        ctx.request_repaint();
+    }
+
     pub(super) fn indentation_menu(&mut self, ui: &mut egui::Ui) {
         if ui
             .add(crate::ui_theme::menu_item("Indentation Settings…"))
             .clicked()
         {
-            self.indentation.open = true;
+            self.open_indentation_settings(ui.ctx());
             ui.close();
         }
         for (label, spaces) in [
