@@ -34,6 +34,7 @@ impl EditorApp {
         self.document_ids.retain(|p, id| {
             if affected(p) {
                 self.source_history.remove(id);
+                self.document_previews.forget(*id);
                 false
             } else {
                 true

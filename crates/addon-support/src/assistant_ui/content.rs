@@ -59,12 +59,17 @@ pub fn markdown(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
         .id_salt("markdown_width")
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            // Let the viewer wrap paragraphs, while table cells use their natural width.
-            ui.style_mut().wrap_mode = None;
             ui.set_width(width);
-            egui_commonmark::CommonMarkViewer::new().show(ui, cache, text);
+            markdown_body(ui, cache, text);
         });
 }
+
+pub fn markdown_body(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
+    // Let the viewer wrap paragraphs, while table cells use their natural width.
+    ui.style_mut().wrap_mode = None;
+    egui_commonmark::CommonMarkViewer::new().show(ui, cache, text);
+}
+
 pub fn reasoning(
     ui: &mut egui::Ui,
     cache: &mut CommonMarkCache,

@@ -250,6 +250,7 @@ impl EditorApp {
         self.dirty = false;
         self.unsaved_files.clear();
         self.document_ids.clear();
+        self.document_previews.clear();
         self.source_history.clear();
         self.clear_columns();
         for path in &self.open_files {

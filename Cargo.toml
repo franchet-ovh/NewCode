@@ -31,6 +31,8 @@ eframe = { version = "0.36.2", default-features = false, features = ["persistenc
 egui_commonmark = { version = "=0.25.0", default-features = false, features = ["pulldown_cmark", "better_syntax_highlighting", "load-images"] }
 portable-pty = "0.9"
 egui_tty = "=0.2.0"
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "raster-images"] }
+imagesize = "0.15"
 # Keep the widget on the verified Ghostty bindings and static-linking default.
 libghostty-vt = "=0.2.2"
 fontdb = "0.24"

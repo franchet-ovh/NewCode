@@ -21,6 +21,7 @@ mod creation;
 mod deletion;
 mod disk_changes;
 mod document_paths;
+mod document_preview;
 mod documents;
 mod explorer;
 mod indentation;
@@ -71,6 +72,7 @@ pub(crate) struct EditorApp {
     unsaved_files: HashMap<PathBuf, String>,
     document_ids: HashMap<PathBuf, egui::Id>,
     next_document_id: u64,
+    document_previews: document_preview::Previews,
     buffer: String,
     columns: Option<column_selection::ColumnSelection>,
     column_drag: Option<egui::Vec2>,
@@ -189,6 +191,7 @@ impl EditorApp {
             unsaved_files: HashMap::new(),
             document_ids,
             next_document_id,
+            document_previews: Default::default(),
             buffer,
             columns: None,
             column_drag: None,
