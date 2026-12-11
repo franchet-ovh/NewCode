@@ -133,23 +133,6 @@ impl Server {
     pub(crate) fn drain(&self) -> Vec<Event> {
         self.events.try_iter().collect()
     }
-    #[cfg(test)]
-    pub(crate) fn capture() -> (Self, Receiver<Request>, Sender<Event>) {
-        let (tx, events) = mpsc::channel();
-        let (commands, rx) = mpsc::channel();
-        (
-            Self {
-                commands,
-                events,
-                next: 1,
-                cancelled: Arc::new(AtomicBool::new(false)),
-                child: Arc::new(Mutex::new(None)),
-                endpoint: Arc::new(Mutex::new(None)),
-            },
-            rx,
-            tx,
-        )
-    }
 }
 impl Drop for Server {
     fn drop(&mut self) {

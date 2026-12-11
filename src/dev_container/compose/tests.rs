@@ -282,3 +282,15 @@ fn bundled_image_build_succeeds_through_launcher() {
         .unwrap();
     start(&configuration, ["build", configuration.service.as_str()]).unwrap();
 }
+
+pub(in crate::dev_container) fn start<I, S>(
+    configuration: &Configuration,
+    args: I,
+) -> Result<Vec<u8>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let override_config = start_override(configuration)?;
+    execute(configuration, args, Some(&override_config))
+}

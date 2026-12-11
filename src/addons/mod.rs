@@ -11,8 +11,6 @@ mod packages;
 mod persistence;
 mod process;
 mod ui;
-#[cfg(test)]
-use installation::load_manifest;
 pub(crate) fn inspect_addon_directory(directory: &Path) -> Result<Manifest, String> {
     installation::load_package_manifest(&packages::active_payload(directory)?, None)
 }

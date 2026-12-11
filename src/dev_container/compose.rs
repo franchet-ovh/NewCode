@@ -18,14 +18,7 @@ where
 mod tests;
 
 #[cfg(test)]
-pub(super) fn start<I, S>(configuration: &Configuration, args: I) -> Result<Vec<u8>, String>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let override_config = start_override(configuration)?;
-    execute(configuration, args, Some(&override_config))
-}
+pub(super) use tests::start;
 
 pub(super) fn start_override(configuration: &Configuration) -> Result<Value, String> {
     // Compose normally resolves build contexts from the first Compose file.
