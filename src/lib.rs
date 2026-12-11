@@ -25,9 +25,6 @@ mod ui_theme;
 mod updates;
 mod workspaces;
 
-#[cfg(test)]
-use eframe::egui;
-
 fn display_version() -> std::borrow::Cow<'static, str> {
     focus_addon_sdk::version_with_local_build(
         env!("CARGO_PKG_VERSION"),
@@ -130,17 +127,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-// Headless frames have no renderer to apply texture uploads to.
 #[cfg(test)]
-fn test_frame(
-    ctx: &egui::Context,
-    input: egui::RawInput,
-    render: impl FnMut(&mut egui::Ui),
-) -> egui::FullOutput {
-    let mut output = ctx.run_ui(input, render);
-    output.textures_delta.clear();
-    output
-}
+mod test_helpers;
+#[cfg(test)]
+use test_helpers::test_frame;
 
 /// Start the manually managed browser gateway.
 pub fn server_main() -> Result<(), Box<dyn std::error::Error>> {

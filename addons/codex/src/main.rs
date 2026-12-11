@@ -10,15 +10,9 @@ mod app_server;
 mod codex_ui;
 mod logging;
 #[cfg(test)]
-fn test_frame(
-    ctx: &egui::Context,
-    input: egui::RawInput,
-    render: impl FnMut(&mut egui::Ui),
-) -> egui::FullOutput {
-    let mut output = ctx.run_ui(input, render);
-    output.textures_delta.clear();
-    output
-}
+mod test_helpers;
+#[cfg(test)]
+use test_helpers::test_frame;
 #[derive(Default)]
 struct App {
     current: codex_ui::CodexUi,

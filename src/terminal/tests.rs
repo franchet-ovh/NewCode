@@ -325,3 +325,58 @@ fn zsh_widget_completion_history_editing_and_interrupt() {
     drop(session);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+pub(crate) fn wait_reaped(pid: u32) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        // Darwin may return EPERM for an exiting/zombie child. Only ESRCH
+        // confirms that the shutdown worker finished reaping this process.
+        if unsafe { libc::kill(pid as i32, 0) } < 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Terminal child {pid} was not reaped"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+impl Terminal {
+    pub(crate) fn spawn(
+        command: &str,
+        cwd: Option<&Path>,
+        ctx: eframe::egui::Context,
+    ) -> Result<Self, String> {
+        Self::spawn_with_runtime(command, cwd, None, ctx)
+    }
+
+    pub(crate) fn send(&self, bytes: &[u8]) {
+        if self.view.send(bytes).is_err() {
+            log::warn!("Terminal input write failed");
+        }
+    }
+
+    pub(crate) fn capture_output(&mut self, input: Box<dyn Write + Send>) -> mpsc::Sender<Vec<u8>> {
+        *self.pty.input.lock().unwrap() = input;
+        let (tx, output) = mpsc::channel();
+        self.view = egui_tty::Terminal::new(egui_tty::TtyStream {
+            output,
+            tty: self.pty.clone(),
+        })
+        .unwrap();
+        tx
+    }
+
+    pub(crate) fn process_id(&self) -> Option<u32> {
+        self.pty
+            .child
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|child| child.process_id())
+    }
+}

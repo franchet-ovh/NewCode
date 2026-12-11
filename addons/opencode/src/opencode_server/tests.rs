@@ -204,3 +204,22 @@ fn installed_server_catalog_smoke() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+impl Server {
+    pub(crate) fn capture() -> (Self, Receiver<Request>, Sender<Event>) {
+        let (tx, events) = mpsc::channel();
+        let (commands, rx) = mpsc::channel();
+        (
+            Self {
+                commands,
+                events,
+                next: 1,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                child: Arc::new(Mutex::new(None)),
+                endpoint: Arc::new(Mutex::new(None)),
+            },
+            rx,
+            tx,
+        )
+    }
+}
