@@ -1318,8 +1318,6 @@ dependencies = [
 [[package]]
 name = "egui_tty"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "474aa968879d5828a1bc8c45c982fc7f0a050af43e0b738b01526d6a6a4bab6d"
 dependencies = [
  "egui",
  "libghostty-vt",

@@ -201,6 +201,7 @@ pub enum Icon {
     Search,
     Git,
     Addons,
+    Settings,
     Save,
     Copy,
     Paste,

@@ -92,7 +92,7 @@ Branches with an open PR run the PR checks; their push run only routes the event
 | Shared build/workflow configuration | All projects and tooling |
 | Documentation only | No Rust compilation |
 
-Selected projects test and publish in four independent groups: Linux amd64, Linux arm64, macOS Intel, and macOS Apple Silicon. Each publication job depends only on its architecture tests, applicable container smoke checks, and shared tooling checks. Workspace addons publish native and musl packages together within their Linux architecture group. `CI summary` remains an aggregate PR check and does not gate publication. Feature branches never build or publish release artifacts; main pushes without version increases stop after testing.
+Selected projects test and publish in four independent groups: Linux amd64, Linux arm64, macOS Intel, and macOS Apple Silicon. Each publication job depends only on its architecture tests, applicable container smoke checks, and shared tooling checks. Workspace addons publish native and musl packages together within their Linux architecture group. `CI summary` remains an aggregate PR check and does not gate publication. Feature branches never build or publish release artifacts; main pushes without version increases stop after testing. A non-release main push can reuse passing tests from a same-repository PR when the PR was based on the previous main tip and its tested tree and Linux image match. Main still selects changes and validates index history.
 
 macOS checks use Rust **1.99.1**, cache the pinned Zig toolchain, and save Cargo dependency caches after test failures. Test compilation, test execution, and optimized compilation have separate deadlines of 20, 5, and 40 minutes; failures print immediately. Timed-out phases terminate their process trees and upload process listings and macOS stack samples as `macos-diagnostics-*` artifacts. Optimized editor builds also upload Cargo timing reports. Platform jobs have a 90-minute limit; publication has a 15-minute limit. Runner queues and environment approvals add elapsed time.
 
@@ -165,7 +165,7 @@ The command previews by default. After checking the preview and letting publicat
 
 Install Rust 1.95 or newer and the system libraries required by eframe/winit for your Linux distribution, or Xcode Command Line Tools on macOS. Git must be installed for Source Control. The Codex panel requires an installed, authenticated `codex` executable on your `PATH`. OpenCode requires an installed `opencode` executable with a configured provider; it is disabled by default.
 
-The terminal uses the existing `egui_tty` widget and Ghostty VT engine. Building requires **Zig 0.15.2** on `PATH`; the development container and release workflow install it automatically. To install it into a dedicated build directory:
+The terminal uses a vendored `egui_tty` 0.2.0 widget and the Ghostty VT engine. Building requires **Zig 0.15.2** on `PATH`; the development container and release workflow install it automatically. To install it into a dedicated build directory:
 
 ```sh
 python3 scripts/install-zig.py /tmp/focus-zig
@@ -492,7 +492,7 @@ Explorer shows a Git status letter on changed file rows, such as **M** for modif
 - The optional right pane contains Codex and/or OpenCode. Its header keeps status visible alongside horizontally scrollable session controls; **Usage / status** has its own section below.
 - Drag the dividers to resize the sidebar, terminal, and assistant pane. Their sizes are saved.
 
-The UI follows the approved [interactive design](ui-mocks/ui-upgrade.html). Shared buttons, labeled fields, multiline editors, navigation rows, cards, notices, and dialogs use semantic theme roles throughout the editor and bundled addons. Controls have comfortable spacing, rounded corners, visible focus states, and distinct primary and destructive actions. **Appearance** selects Nord Light (default), Nord Dark, Glacier, or Linen and saves the choice per workspace. With no workspace open, the selection lasts until a workspace opens or the editor exits. Switching appearance preserves drafts, tabs, and running processes. GitHub offers selected Issues/PR navigation, live filtering of loaded items, grouped forms, and in-memory drafts scoped to repository and form. Addon management retains release selection, updates, local installation, restart, credentials, and uninstall. Bundled surface addons receive the resolved host theme. The terminal selects the supported light/dark emulator palette; native decorations remain managed by the operating system.
+The UI follows the approved [interactive design](ui-mocks/ui-upgrade.html). Shared buttons, labeled fields, multiline editors, navigation rows, cards, notices, and dialogs use semantic theme roles throughout the editor and bundled addons. Controls have comfortable spacing, rounded corners, visible focus states, and distinct primary and destructive actions. **Appearance** selects Nord Light (default), Nord Dark, Glacier, or Linen and saves the choice per workspace. With no workspace open, the selection lasts until a workspace opens or the editor exits. Switching appearance preserves drafts, tabs, and running processes. GitHub offers selected Issues/PR navigation, live filtering of loaded items, grouped forms, and in-memory drafts scoped to repository and form. Addon management retains release selection, updates, local installation, restart, credentials, and uninstall. Bundled surface addons receive the resolved host theme. The terminal uses the active appearance’s exact default foreground, background, and cursor colors. Native decorations remain managed by the operating system.
 
 ## Explorer and editing
 
@@ -559,7 +559,7 @@ Returning to Explorer or Search shows the active editor buffer without reloading
 
 ## Terminal
 
-The bottom panel embeds `egui_tty`, backed by Ghostty’s VT engine, with 10,000 lines of scrollback. Drag to select text, double-click for a word, and triple-click for a line. The mouse wheel scrolls history or goes to a full-screen program when it requests mouse reporting. Resize the panel normally; full-screen programs use their own alternate screen and restore the shell on exit.
+The bottom panel embeds `egui_tty`, backed by Ghostty’s VT engine, with 10,000 lines of scrollback. Appearance changes apply to running sessions and preserve scrollback. ANSI colors use the widget’s light or dark palette, and applications can still use truecolor and override terminal colors with OSC sequences. Drag to select text, double-click for a word, and triple-click for a line. The mouse wheel scrolls history or goes to a full-screen program when it requests mouse reporting. Resize the panel normally; full-screen programs use their own alternate screen and restore the shell on exit.
 
 The terminal uses an installed monospace font with Nerd/symbol fallbacks, independently of other panels. Prompt symbols such as `✗` use the installed font coverage.
 

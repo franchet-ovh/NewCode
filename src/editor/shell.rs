@@ -8,8 +8,18 @@ use crate::{
 use eframe::egui;
 use std::path::Path;
 
+pub(super) fn terminal_color_scheme(ctx: &egui::Context) -> egui_tty::ColorScheme {
+    let colors = theme::palette(ctx);
+    egui_tty::ColorScheme::Custom {
+        foreground: colors.terminal_text,
+        background: colors.terminal,
+        cursor: colors.accent,
+        light_palette: ctx.theme() == egui::Theme::Light,
+    }
+}
+
 impl EditorApp {
-    fn terminal_ui(&mut self, ui: &mut egui::Ui) {
+    fn terminal_ui(&mut self, ui: &mut egui::Ui) -> Option<egui::Color32> {
         if let Some(error) = &self.new_terminal_error {
             ui.colored_label(theme::colors(ui).error, error);
         }
@@ -17,17 +27,13 @@ impl EditorApp {
         if let Some(Ok(terminal)) = session {
             let style = egui_tty::TerminalStyle {
                 font: crate::terminal_fonts::font_id(),
+                scheme: terminal_color_scheme(ui.ctx()),
                 ..egui_tty::TerminalStyle::from_visuals(ui.visuals())
             };
-            terminal.view.set_color_scheme(style.scheme);
-            if let Ok((_, background)) = terminal.view.drawn_colors() {
-                ui.painter()
-                    .rect_filled(ui.available_rect_before_wrap(), 0.0, background);
-            }
             let id = terminal_input::terminal_id();
-            let response = ui
+            let (response, background) = ui
                 .scope_builder(egui::UiBuilder::new().id(terminal.widget_id), |ui| {
-                    terminal.view.ui(ui, &style)
+                    terminal.view.ui_with_background(ui, &style)
                 })
                 .inner;
             ui.ctx().data_mut(|data| {
@@ -50,6 +56,7 @@ impl EditorApp {
                     })
                 });
             }
+            background
         } else {
             ui.colored_label(
                 theme::colors(ui).error,
@@ -58,6 +65,7 @@ impl EditorApp {
                     _ => "Terminal failed to start",
                 },
             );
+            None
         }
     }
     pub(super) fn spawn_terminal(
@@ -141,19 +149,27 @@ impl EditorApp {
         runtime: Option<&crate::dev_container::Runtime>,
     ) {
         let top_height = self.settings.top_height;
+        let colors = theme::colors(root);
+        // Reserve the fill below the panel contents before the widget polls for output.
+        let background_shape = root.painter().add(egui::Shape::Noop);
         let top_response = egui::Panel::bottom("top_terminal")
             .frame(
                 egui::Frame::new()
-                    .fill(theme::colors(root).terminal)
-                    .stroke(egui::Stroke::new(1.0, theme::colors(root).border_strong))
+                    .stroke(egui::Stroke::new(1.0, colors.border_strong))
                     .inner_margin(egui::Margin::symmetric(10, 4)),
             )
             .resizable(true)
             .default_size(top_height)
             .min_size(80.0)
-            .show(root, |ui| {
-                self.shell_content(ui, cwd, runtime);
-            });
+            .show(root, |ui| self.shell_content(ui, cwd, runtime));
+        root.painter().set(
+            background_shape,
+            egui::Shape::rect_filled(
+                top_response.response.rect,
+                0.0,
+                top_response.inner.unwrap_or(colors.terminal),
+            ),
+        );
         self.settings.top_height = top_response.response.rect.height().max(80.0);
     }
 
@@ -162,7 +178,7 @@ impl EditorApp {
         ui: &mut egui::Ui,
         cwd: Option<&Path>,
         runtime: Option<&crate::dev_container::Runtime>,
-    ) {
+    ) -> Option<egui::Color32> {
         let context = ui.ctx().clone();
         let ctx = &context;
         ui.horizontal_wrapped(|ui| {
@@ -211,7 +227,7 @@ impl EditorApp {
         });
         ui.separator();
         if self.bottom_tab == super::logs::Tab::Terminal {
-            self.terminal_ui(ui);
+            self.terminal_ui(ui)
         } else {
             terminal_input::release_focus(ctx);
             if self.bottom_tab == super::logs::Tab::Problems {
@@ -219,6 +235,7 @@ impl EditorApp {
             } else {
                 self.logs.ui(ui);
             }
+            None
         }
     }
 }

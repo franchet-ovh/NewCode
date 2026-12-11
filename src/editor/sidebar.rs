@@ -1,4 +1,4 @@
-//! Sidebar shell and routing between Explorer, Search, and Source Control.
+//! Sidebar shell, activity routing, and the shared Settings panel.
 
 use super::{EditorApp, SidebarMode};
 use crate::ui_theme::{self as theme, Icon};
@@ -20,6 +20,50 @@ impl EditorApp {
                 self.sidebar_content(ui);
             });
         self.settings.explorer_width = left_response.response.rect.width().max(150.0);
+    }
+
+    fn settings_panel(&mut self, ui: &mut egui::Ui) {
+        let compact = super::mobile::is_compact(ui.ctx().viewport_rect().width());
+        let control_height = if compact {
+            44.0
+        } else {
+            theme::metrics(ui).control_height
+        };
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.set_max_width(ui.available_width().min(360.0));
+            ui.spacing_mut().item_spacing.y = theme::metrics(ui).spacing;
+            if !compact {
+                ui.heading("Settings");
+            }
+            theme::card(ui, |ui| {
+                ui.label(egui::RichText::new("Appearance").strong());
+                theme::text(ui, "Saved per workspace", focus_addon_sdk::TextRole::Muted);
+                for (appearance, label) in theme::APPEARANCE_PRESETS {
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), control_height],
+                            theme::control_button(label)
+                                .selected(self.settings.appearance == appearance),
+                        )
+                        .clicked()
+                    {
+                        self.select_appearance(ui.ctx(), appearance);
+                    }
+                }
+            });
+            theme::card(ui, |ui| {
+                ui.label(egui::RichText::new("Editor").strong());
+                if ui
+                    .add_sized(
+                        [ui.available_width(), control_height],
+                        theme::control_button("Indentation settings…"),
+                    )
+                    .clicked()
+                {
+                    self.open_indentation_settings(ui.ctx());
+                }
+            });
+        });
     }
 
     pub(super) fn sidebar_content(&mut self, ui: &mut egui::Ui) {
@@ -134,6 +178,7 @@ impl EditorApp {
                         }
                         self.explorer_panel(ui);
                     }
+                    SidebarMode::Settings => self.settings_panel(ui),
                     SidebarMode::Search => {
                         self.search_panel(ui);
                     }

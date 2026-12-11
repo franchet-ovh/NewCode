@@ -53,6 +53,7 @@ enum SidebarMode {
     Git,
     Addon,
     AddonManager,
+    Settings,
 }
 
 pub(crate) struct EditorApp {
@@ -315,19 +316,28 @@ impl EditorApp {
         self.updates.tick(ctx);
         self.update_window_title(ctx);
         // Hidden panels still own live processes and asynchronous work.
+        let terminal_scheme = shell::terminal_color_scheme(ctx);
         for terminal in self
             .terminals
             .iter_mut()
             .filter_map(|session| session.as_mut().ok())
         {
+            terminal.view.set_color_scheme(terminal_scheme);
             terminal.poll();
         }
         self.git_ui
             .background_tick(self.settings.workspace.as_deref(), runtime.as_ref(), ctx);
         self.cancel_creation_for_workspace_change();
-        if mobile::is_compact(ctx.viewport_rect().width()) {
+        let compact = mobile::is_compact(ctx.viewport_rect().width());
+        if compact {
             self.mobile_layout(root, opened_find);
         } else {
+            if self.mobile.was_compact
+                && self.sidebar_mode == SidebarMode::Settings
+                && let Some(id) = ctx.memory(|memory| memory.focused())
+            {
+                ctx.memory_mut(|memory| memory.surrender_focus(id));
+            }
             self.mobile.drawer_open = false;
             self.toolbar(root);
             self.status_bar(root);
@@ -343,7 +353,7 @@ impl EditorApp {
             self.shell_panel(root, cwd.as_deref(), runtime.as_ref());
             self.document_panel(root, opened_find);
         }
-        self.mobile.was_compact = mobile::is_compact(ctx.viewport_rect().width());
+        self.mobile.was_compact = compact;
         self.prepare_panel_input(ctx, self.mobile.was_compact);
         if let Some(path) = save_path {
             self.save_document(&path);
