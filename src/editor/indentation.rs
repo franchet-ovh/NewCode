@@ -97,25 +97,42 @@ pub(super) fn editorconfig(path: &Path, fallback_tab: usize) -> Result<Overrides
 }
 
 impl EditorApp {
-    pub(super) fn indent_config(&mut self) -> Config {
+    pub(super) fn refresh_indentation(&mut self) {
         let Some(path) = &self.active_file else {
-            return Config::default();
+            return;
         };
-        let kind = indentation::file_type(path);
         let base = indentation::resolve(
-            kind,
+            indentation::file_type(path),
             &self.indentation.global,
             &Overrides::default(),
             &Preferences::default(),
         );
         self.indentation.refresh(path, base.tab_size);
+    }
+
+    pub(super) fn indent_config(&mut self) -> Config {
+        self.refresh_indentation();
+        self.cached_indent_config()
+    }
+
+    pub(super) fn cached_indent_config(&self) -> Config {
+        let Some(path) = &self.active_file else {
+            return Config::default();
+        };
+        let fallback = Overrides::default();
+        let project = if *path == self.indentation.project_path {
+            &self.indentation.project
+        } else {
+            &fallback
+        };
         indentation::resolve(
-            kind,
+            indentation::file_type(path),
             &self.indentation.global,
-            &self.indentation.project,
+            project,
             &self.settings.editor,
         )
     }
+
     pub(super) fn indent_details(&self) -> String {
         let kind = self
             .active_file

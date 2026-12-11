@@ -6,10 +6,21 @@ use eframe::egui;
 #[derive(Clone, Copy)]
 enum Action {
     Git,
+    Problems,
     Logs,
     Indentation,
 }
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Priority {
+    Cursor,
+    Message,
+    Git,
+    Problems,
+    Other,
+}
+
 struct Item {
+    priority: Priority,
     text: String,
     details: String,
     action: Option<Action>,
@@ -18,6 +29,7 @@ struct Item {
 impl Item {
     fn label(text: impl Into<String>) -> Self {
         Self {
+            priority: Priority::Other,
             text: text.into(),
             details: String::new(),
             action: None,
@@ -69,12 +81,30 @@ pub(super) fn indentation(text: &str) -> String {
 }
 
 impl EditorApp {
-    fn status_items(&mut self, ctx: &egui::Context) -> Vec<Item> {
+    fn status_items(&self, ctx: &egui::Context) -> Vec<Item> {
         let (git, git_details) = self.git_ui.status_summary();
-        let (errors, warnings) = session::diagnostic_counts();
+        let (errors, warnings) =
+            self.language_diagnostics()
+                .fold((0usize, 0usize), |(errors, warnings), d| match d.severity {
+                    1 => (errors + 1, warnings),
+                    2 => (errors, warnings + 1),
+                    _ => (errors, warnings),
+                });
         let mut items = vec![
-            Item { text: git, details: git_details, action: Some(Action::Git), max_width: 240.0 },
-            Item { text: format!("Logs: {errors} errors, {warnings} warnings"), details: "Retained application logs for this session, not compiler diagnostics. Click to view warnings and errors.".into(), action: Some(Action::Logs), max_width: 230.0 },
+            Item {
+                priority: Priority::Git,
+                text: git,
+                details: git_details,
+                action: Some(Action::Git),
+                max_width: 240.0,
+            },
+            Item {
+                priority: Priority::Problems,
+                text: format!("Problems: {errors} errors, {warnings} warnings"),
+                details: "Language diagnostics across all files. Click to open Problems.".into(),
+                action: Some(Action::Problems),
+                max_width: 260.0,
+            },
         ];
         if self.active_file.as_ref().is_some_and(|path| {
             matches!(
@@ -106,8 +136,11 @@ impl EditorApp {
                 })
                 .unwrap_or(0);
             let (line, column) = cursor_position(&self.buffer, cursor);
-            items.push(Item::label(format!("Ln {line}, Col {column}")));
-            let config = self.indent_config();
+            items.push(Item {
+                priority: Priority::Cursor,
+                ..Item::label(format!("Ln {line}, Col {column}"))
+            });
+            let config = self.cached_indent_config();
             let mut indent = Item::label(format!(
                 "{}: {} · Tab: {}",
                 if config.insert_spaces {
@@ -129,11 +162,14 @@ impl EditorApp {
                 .0,
             ));
         }
-        items.push(Item::label(if self.has_unsaved_changes() {
-            format!("Unsaved changes · {}", self.status)
-        } else {
-            self.status.clone()
-        }));
+        items.push(Item {
+            priority: Priority::Message,
+            ..Item::label(if self.has_unsaved_changes() {
+                format!("Unsaved changes · {}", self.status)
+            } else {
+                self.status.clone()
+            })
+        });
         items
     }
 
@@ -144,6 +180,13 @@ impl EditorApp {
                     self.select_mobile_panel(mobile::MobilePanel::Git, ctx);
                 } else {
                     self.sidebar_mode = SidebarMode::Git;
+                }
+            }
+            Action::Problems => {
+                if compact {
+                    self.select_mobile_panel(mobile::MobilePanel::Problems, ctx);
+                } else {
+                    self.bottom_tab = Tab::Problems;
                 }
             }
             Action::Indentation => self.open_indentation_settings(ctx),
@@ -181,20 +224,7 @@ impl EditorApp {
                     let mut remaining = (ui.available_width() - 56.0 - spacing).max(0.0);
                     let mut widths = vec![None; items.len()];
                     let mut priority: Vec<usize> = (0..items.len()).collect();
-                    let message = items.len() - 1;
-                    priority.sort_by_key(|&i| {
-                        if i == message {
-                            1
-                        } else if i == 2 && self.active_file.is_some() {
-                            0
-                        } else if i == 0 {
-                            if compact { 4 } else { 2 }
-                        } else if i == 1 {
-                            if compact { 5 } else { 3 }
-                        } else {
-                            6 + i
-                        }
-                    });
+                    priority.sort_by_key(|&i| items[i].priority);
                     for i in priority {
                         let width = ui
                             .painter()
@@ -206,7 +236,9 @@ impl EditorApp {
                             .size()
                             .x
                             .min(items[i].max_width);
-                        let width = if i == message && remaining >= 48.0 + spacing {
+                        let width = if items[i].priority == Priority::Message
+                            && remaining >= 48.0 + spacing
+                        {
                             width.min(remaining - spacing)
                         } else {
                             width
@@ -216,8 +248,12 @@ impl EditorApp {
                             remaining -= width + spacing;
                         }
                     }
-                    for (index, (item, width)) in items.iter().zip(widths).enumerate() {
-                        if index == 2 {
+                    let mut right_group = false;
+                    for (item, width) in items.iter().zip(widths) {
+                        if !right_group
+                            && !matches!(item.priority, Priority::Git | Priority::Problems)
+                        {
+                            right_group = true;
                             ui.add_space(remaining);
                         }
                         let Some(width) = width else {
@@ -238,9 +274,6 @@ impl EditorApp {
                         if response.clicked() {
                             action = item.action;
                         }
-                    }
-                    if items.len() <= 2 {
-                        ui.add_space(remaining);
                     }
                     ui.menu_button(
                         egui::RichText::new("More").small().color(colors.on_accent),
@@ -268,6 +301,22 @@ impl EditorApp {
                                             ui.add(egui::Label::new(&item.text).wrap())
                                                 .on_hover_text(&item.details);
                                         }
+                                    }
+                                    let (errors, warnings) = session::diagnostic_counts();
+                                    if ui
+                                        .add(
+                                            theme::menu_item(&format!(
+                                                "Logs: {errors} errors, {warnings} warnings"
+                                            ))
+                                            .wrap(),
+                                        )
+                                        .on_hover_text(
+                                            "Retained application logs for this session.",
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(Action::Logs);
+                                        ui.close();
                                     }
                                     ui.separator();
                                     ui.label(format!(
@@ -321,7 +370,7 @@ mod tests {
         }
     }
 
-    fn labels(app: &mut EditorApp, ctx: &egui::Context) -> Vec<String> {
+    fn labels(app: &EditorApp, ctx: &egui::Context) -> Vec<String> {
         app.status_items(ctx)
             .into_iter()
             .map(|item| item.text)
@@ -337,6 +386,11 @@ mod tests {
         let ts = root.path().join("b.ts");
         std::fs::write(&rust, "é\n    value").unwrap();
         std::fs::write(&ts, "\tvalue").unwrap();
+        std::fs::write(
+            root.path().join(".editorconfig"),
+            "root = true\n[*.ts]\nindent_style = tab\nindent_size = 8\ntab_width = 8\n",
+        )
+        .unwrap();
         app.dirty = false;
         app.open_files.clear();
         app.active_file = None;
@@ -346,25 +400,28 @@ mod tests {
         selection.primary = CCursor::new(4);
         state.cursor.set_char_range(Some(selection));
         egui::TextEdit::store_state(&ctx, app.editor_id(), state);
-        assert!(labels(&mut app, &ctx).contains(&"Ln 2, Col 3".into()));
-        assert!(labels(&mut app, &ctx).contains(&"Rust".into()));
+        assert!(labels(&app, &ctx).contains(&"Ln 2, Col 3".into()));
+        assert!(labels(&app, &ctx).contains(&"Rust".into()));
         app.pending_editor_cursor = Some(1);
-        assert!(labels(&mut app, &ctx).contains(&"Ln 1, Col 2".into()));
+        assert!(labels(&app, &ctx).contains(&"Ln 1, Col 2".into()));
         let _ = crate::test_frame(&ctx, Default::default(), |root| {
             egui::CentralPanel::default().show(root, |ui| app.text_view(ui, &ctx));
         });
-        assert!(labels(&mut app, &ctx).contains(&"Spaces: 4 · Tab: 4".into()));
+        assert!(labels(&app, &ctx).contains(&"Spaces: 4 · Tab: 4".into()));
         app.buffer = "\tunsaved".into();
         app.mark_modified();
-        assert!(labels(&mut app, &ctx).contains(&"Spaces: 4 · Tab: 4".into()));
+        assert!(labels(&app, &ctx).contains(&"Spaces: 4 · Tab: 4".into()));
         app.open_file(ts.clone());
-        assert!(labels(&mut app, &ctx).contains(&"TypeScript".into()));
+        app.refresh_indentation();
+        assert!(labels(&app, &ctx).contains(&"TypeScript".into()));
+        assert!(labels(&app, &ctx).contains(&"Tabs: 8 · Tab: 8".into()));
         app.activate_file(rust.clone());
+        app.refresh_indentation();
         assert_eq!(app.buffer, "\tunsaved");
-        assert!(labels(&mut app, &ctx).contains(&"Spaces: 4 · Tab: 4".into()));
+        assert!(labels(&app, &ctx).contains(&"Spaces: 4 · Tab: 4".into()));
         app.finish_close_file(ts);
         app.finish_close_file(rust);
-        let labels = labels(&mut app, &ctx);
+        let labels = labels(&app, &ctx);
         assert!(
             !labels
                 .iter()
@@ -372,7 +429,65 @@ mod tests {
         );
     }
 
-    fn text_rect(output: &egui::FullOutput, label: &str) -> egui::Rect {
+    #[test]
+    fn problems_counts_include_all_files_and_ignore_the_pane_filter() {
+        use crate::lsp;
+        use focus_addon_sdk::language::Start;
+
+        let ctx = egui::Context::default();
+        let mut app = super::super::tests::test_app();
+        let empty = "Problems: 0 errors, 0 warnings";
+        assert!(labels(&app, &ctx).iter().any(|label| label == empty));
+        let mut provider = lsp::Provider::new(
+            "fixture".into(),
+            1,
+            Start {
+                generation: 1,
+                session: 1,
+                language: "python".into(),
+                context: Default::default(),
+                command: None,
+                args: vec![],
+            },
+        );
+        for (path, severities) in [("a.py", [1, 2, 3]), ("b.py", [1, 4, 0])] {
+            let path = std::path::PathBuf::from(path);
+            provider.diagnostics.insert(
+                path.clone(),
+                severities
+                    .iter()
+                    .map(|&severity| lsp::Diagnostic {
+                        path: path.clone(),
+                        range: lsp::protocol::Range {
+                            start: lsp::protocol::Position {
+                                line: 0,
+                                character: 0,
+                            },
+                            end: lsp::protocol::Position {
+                                line: 0,
+                                character: 1,
+                            },
+                        },
+                        severity,
+                        source: "fixture".into(),
+                        message: "Reported problem".into(),
+                        offsets: None,
+                    })
+                    .collect(),
+            );
+        }
+        app.addons.language = Some(provider);
+        app.navigation.problems_query = "no matching diagnostics".into();
+        assert!(
+            labels(&app, &ctx)
+                .iter()
+                .any(|label| label == "Problems: 2 errors, 1 warnings")
+        );
+        app.addons.language.as_mut().unwrap().diagnostics.clear();
+        assert!(labels(&app, &ctx).iter().any(|label| label == empty));
+    }
+
+    fn text_rect(output: &egui::FullOutput, label: &str) -> Option<egui::Rect> {
         fn visit(shape: &egui::Shape, label: &str) -> Option<egui::Rect> {
             match shape {
                 egui::Shape::Text(text) if text.galley.job.text.starts_with(label) => {
@@ -387,16 +502,16 @@ mod tests {
             .iter()
             .rev()
             .find_map(|shape| visit(&shape.shape, label))
-            .unwrap_or_else(|| panic!("missing status text: {label}"))
     }
 
     #[test]
-    fn status_fits_viewports_and_overflow_opens_logs_and_git() {
+    fn status_fits_viewports_and_opens_problems_logs_and_git() {
         for width in [320.0, 600.0, 900.0, 1440.0] {
             let ctx = egui::Context::default();
             theme::apply(&ctx, crate::ui_theme::Appearance::Light);
             let mut app = super::super::tests::test_app();
             app.status = "Saved /very/long/path/".repeat(30);
+            app.active_file = Some("test.py".into());
             let mut frame = |events| {
                 crate::test_frame(
                     &ctx,
@@ -418,8 +533,6 @@ mod tests {
                     },
                 )
             };
-            let output = frame(vec![]);
-            let more = text_rect(&output, "More").center();
             let click = |pos| {
                 vec![
                     egui::Event::PointerMoved(pos),
@@ -437,16 +550,38 @@ mod tests {
                     },
                 ]
             };
-            frame(click(more));
             let output = frame(vec![]);
-            let git = text_rect(&output, "No workspace").center();
-            frame(click(git));
+            assert!(text_rect(&output, "Ln 1, Col 1").is_some());
+            let center = |output: &egui::FullOutput, label: &str| {
+                text_rect(output, label)
+                    .unwrap_or_else(|| panic!("missing status text at {width}: {label}"))
+                    .center()
+            };
+            let visible = text_rect(&output, "Problems:").is_some();
+            if width == 320.0 {
+                assert!(!visible);
+            } else if width == 1440.0 {
+                assert!(visible);
+            }
+            frame(click(center(&output, "More")));
+            let output = frame(vec![]);
+            frame(click(center(&output, "No workspace")));
+            let mut output = frame(vec![]);
+            if !visible {
+                frame(click(center(&output, "More")));
+                output = frame(vec![]);
+            }
+            frame(click(center(&output, "Problems:")));
+            assert!(
+                app.bottom_tab == Tab::Problems,
+                "Problems navigation failed at width {width}"
+            );
             assert!(
                 app.sidebar_mode == SidebarMode::Git,
                 "Git navigation failed at width {width}"
             );
             if width < mobile::BREAKPOINT {
-                assert!(app.mobile.panel == Some(mobile::MobilePanel::Git));
+                assert!(app.mobile.panel == Some(mobile::MobilePanel::Problems));
             }
         }
         // Navigation restores a useful log filter even after the viewer was filtered elsewhere.
