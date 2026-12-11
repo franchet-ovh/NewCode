@@ -328,6 +328,7 @@ impl EditorApp {
         self.git_ui
             .background_tick(self.settings.workspace.as_deref(), runtime.as_ref(), ctx);
         self.cancel_creation_for_workspace_change();
+        self.refresh_indentation();
         let compact = mobile::is_compact(ctx.viewport_rect().width());
         if compact {
             self.mobile_layout(root, opened_find);

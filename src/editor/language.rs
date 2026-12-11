@@ -436,6 +436,15 @@ impl EditorApp {
         }
     }
 
+    pub(super) fn language_diagnostics(&self) -> impl Iterator<Item = &lsp::Diagnostic> {
+        self.addons
+            .language
+            .as_ref()
+            .into_iter()
+            .flat_map(|p| p.diagnostics.values())
+            .flatten()
+    }
+
     pub(super) fn problems_ui(&mut self, ui: &mut egui::Ui) {
         ui.add(
             focus_addon_support::ui_theme::singleline(&mut self.navigation.problems_query)
@@ -443,12 +452,7 @@ impl EditorApp {
         );
         let query = self.navigation.problems_query.to_lowercase();
         let problems: Vec<&lsp::Diagnostic> = self
-            .addons
-            .language
-            .as_ref()
-            .into_iter()
-            .flat_map(|p| p.diagnostics.values())
-            .flatten()
+            .language_diagnostics()
             .filter(|d| {
                 query.is_empty()
                     || d.message.to_lowercase().contains(&query)
