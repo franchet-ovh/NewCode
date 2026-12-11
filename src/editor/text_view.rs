@@ -125,8 +125,36 @@ impl EditorApp {
                         let gutter_rect = gutter.reserve(ui, editor_id, editor_galley.size().y);
                         let source_clip = gutter.source_clip();
                         ui.set_clip_rect(source_clip);
+                        let painter = ui.painter().clone();
+                        // Reserve the background before the editor paints its text and overlays.
+                        let current_line = painter.add(egui::Shape::Noop);
                         let edit =
                             super::source_edit::source_edit(self, ui, text_width, &mut layouter);
+                        let cursor = edit.cursor_range.or_else(|| {
+                            if self.find_open {
+                                edit.state.cursor.char_range()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(cursor) = cursor {
+                            let row = edit.galley.pos_from_cursor(cursor.primary);
+                            let rect = egui::Rect::from_min_max(
+                                egui::pos2(source_clip.left(), edit.galley_pos.y + row.top()),
+                                egui::pos2(source_clip.right(), edit.galley_pos.y + row.bottom()),
+                            )
+                            .intersect(source_clip);
+                            if rect.is_positive() {
+                                painter.set(
+                                    current_line,
+                                    egui::Shape::rect_filled(
+                                        rect,
+                                        0.0,
+                                        colors.editor.lerp_to_gamma(colors.selection, 0.3),
+                                    ),
+                                );
+                            }
+                        }
                         ui.set_clip_rect(gutter.viewport_clip);
                         gutter.paint(
                             ui,
