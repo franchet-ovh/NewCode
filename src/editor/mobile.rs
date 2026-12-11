@@ -270,9 +270,15 @@ impl EditorApp {
                     MobilePanel::Terminal | MobilePanel::Logs | MobilePanel::Problems => {
                         let cwd = self.settings.workspace.clone();
                         let runtime = self.dev_container.runtime().cloned();
-                        egui::Frame::new().inner_margin(8).show(ui, |ui| {
-                            self.shell_content(ui, cwd.as_deref(), runtime.as_ref())
-                        });
+                        let mut frame = egui::Frame::new().inner_margin(8).begin(ui);
+                        if let Some(background) = self.shell_content(
+                            &mut frame.content_ui,
+                            cwd.as_deref(),
+                            runtime.as_ref(),
+                        ) {
+                            frame.frame.fill = background;
+                        }
+                        frame.end(ui);
                         self.mobile.panel = Some(match self.bottom_tab {
                             Tab::Terminal => MobilePanel::Terminal,
                             Tab::Logs => MobilePanel::Logs,
