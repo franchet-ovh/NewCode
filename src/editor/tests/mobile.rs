@@ -568,7 +568,46 @@ fn settings_appearance_persists_and_reports_write_failure() {
     app.settings_path = directory.path().join("settings.toml");
     app.select_mobile_panel(MobilePanel::Settings, &ctx);
     let output = frame(&mut app, &ctx, size, vec![]);
-    click(&mut app, &ctx, text_position(&output, "Glacier").unwrap());
+    assert!(text_position(&output, "Glacier").is_none());
+    click(
+        &mut app,
+        &ctx,
+        text_position(&output, "Nord Light").unwrap(),
+    );
+    frame(&mut app, &ctx, size, vec![]);
+    let output = frame(&mut app, &ctx, size, vec![]);
+    for (_, label) in theme::APPEARANCE_PRESETS {
+        assert!(text_position(&output, label).is_some());
+    }
+    let used = ctx.globally_used_rect();
+    assert!(used.right() <= size.x && used.bottom() <= size.y);
+    let pos = text_position(&output, "Glacier").unwrap();
+    for (phase, pressed) in [
+        (egui::TouchPhase::Start, true),
+        (egui::TouchPhase::End, false),
+    ] {
+        frame(
+            &mut app,
+            &ctx,
+            size,
+            vec![
+                egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(0),
+                    id: egui::TouchId(1),
+                    phase,
+                    pos,
+                    force: None,
+                },
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+    }
     assert_eq!(app.settings.appearance, theme::Appearance::Glacier);
     let reopened: crate::settings::Settings =
         toml::from_str(&std::fs::read_to_string(&app.settings_path).unwrap()).unwrap();
@@ -576,9 +615,44 @@ fn settings_appearance_persists_and_reports_write_failure() {
 
     app.settings_path = directory.path().to_path_buf();
     let output = frame(&mut app, &ctx, size, vec![]);
+    click(&mut app, &ctx, text_position(&output, "Glacier").unwrap());
+    frame(&mut app, &ctx, size, vec![]);
+    let output = frame(&mut app, &ctx, size, vec![]);
     click(&mut app, &ctx, text_position(&output, "Linen").unwrap());
     assert_eq!(app.settings.appearance, theme::Appearance::Linen);
     assert!(app.status.starts_with("Could not save appearance"));
+
+    let desktop = egui::vec2(1280.0, 800.0);
+    let ctx = egui::Context::default();
+    theme::apply(&ctx, reopened.appearance);
+    let mut app = test_app();
+    app.settings = reopened;
+    app.settings_path = directory.path().join("settings.toml");
+    app.select_mobile_panel(MobilePanel::Settings, &ctx);
+    let mut active_label = "Glacier";
+    for (appearance, label) in [
+        (theme::Appearance::Dark, "Nord Dark"),
+        (theme::Appearance::Light, "Nord Light"),
+    ] {
+        let output = frame(&mut app, &ctx, desktop, vec![]);
+        assert!(text_position(&output, label).is_none());
+        click_at_size(
+            &mut app,
+            &ctx,
+            desktop,
+            text_position(&output, active_label).unwrap(),
+        );
+        frame(&mut app, &ctx, desktop, vec![]);
+        let output = frame(&mut app, &ctx, desktop, vec![]);
+        click_at_size(
+            &mut app,
+            &ctx,
+            desktop,
+            text_position(&output, label).unwrap(),
+        );
+        assert_eq!(app.settings.appearance, appearance);
+        active_label = label;
+    }
 }
 
 #[test]

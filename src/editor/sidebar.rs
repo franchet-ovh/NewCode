@@ -38,17 +38,33 @@ impl EditorApp {
             theme::card(ui, |ui| {
                 ui.label(egui::RichText::new("Appearance").strong());
                 theme::text(ui, "Saved per workspace", focus_addon_sdk::TextRole::Muted);
-                for (appearance, label) in theme::APPEARANCE_PRESETS {
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), control_height],
-                            theme::control_button(label)
-                                .selected(self.settings.appearance == appearance),
-                        )
-                        .clicked()
-                    {
-                        self.select_appearance(ui.ctx(), appearance);
-                    }
+                let mut selected = self.settings.appearance;
+                let label = theme::APPEARANCE_PRESETS
+                    .iter()
+                    .find(|(appearance, _)| *appearance == selected)
+                    .map_or("", |(_, label)| *label);
+                ui.scope(|ui| {
+                    ui.spacing_mut().interact_size.y = control_height;
+                    egui::ComboBox::from_id_salt("settings_appearance")
+                        .width(ui.available_width())
+                        .truncate()
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            for (appearance, label) in theme::APPEARANCE_PRESETS {
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), control_height],
+                                        egui::Button::selectable(selected == appearance, label),
+                                    )
+                                    .clicked()
+                                {
+                                    selected = appearance;
+                                }
+                            }
+                        });
+                });
+                if selected != self.settings.appearance {
+                    self.select_appearance(ui.ctx(), selected);
                 }
             });
             theme::card(ui, |ui| {
