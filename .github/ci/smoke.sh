@@ -5,6 +5,7 @@ set -euo pipefail
 test "$(rustc --version | awk '{print $2}')" = "$FOCUS_CI_RUST_VERSION"
 cargo --version
 cargo fmt --version
+cargo clippy --version
 zig version
 python3 -c 'import sys; assert sys.version_info >= (3, 11)'
 git --version
