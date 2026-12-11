@@ -415,7 +415,8 @@ function position(event) {
   return { x: event.clientX - rect.left, y: event.clientY - rect.top };
 }
 function touch(event, phase) {
-  if (event.pointerType === "touch") queue({ Touch: { device_id: 0, id: event.pointerId, phase, pos: position(event), force: event.pressure || null } });
+  // PointerEvent IDs are signed, while egui requires an unsigned touch ID.
+  if (event.pointerType === "touch") queue({ Touch: { device_id: 0, id: event.pointerId >>> 0, phase, pos: position(event), force: event.pressure || null } });
 }
 canvas.addEventListener("pointermove", event => {
   touch(event, "Move");
