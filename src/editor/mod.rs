@@ -316,15 +316,7 @@ impl EditorApp {
         self.updates.tick(ctx);
         self.update_window_title(ctx);
         // Hidden panels still own live processes and asynchronous work.
-        let terminal_scheme = shell::terminal_color_scheme(ctx);
-        for terminal in self
-            .terminals
-            .iter_mut()
-            .filter_map(|session| session.as_mut().ok())
-        {
-            terminal.view.set_color_scheme(terminal_scheme);
-            terminal.poll();
-        }
+        self.poll_terminals(ctx);
         self.git_ui
             .background_tick(self.settings.workspace.as_deref(), runtime.as_ref(), ctx);
         self.cancel_creation_for_workspace_change();

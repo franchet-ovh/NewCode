@@ -19,6 +19,32 @@ pub(super) fn terminal_color_scheme(ctx: &egui::Context) -> egui_tty::ColorSchem
 }
 
 impl EditorApp {
+    pub(super) fn poll_terminals(&mut self, ctx: &egui::Context) {
+        let scheme = terminal_color_scheme(ctx);
+        let active = self.active_terminal;
+        let mut index = 0;
+        let mut survivors_before_active = 0;
+        self.terminals.retain_mut(|session| {
+            let keep = match session {
+                Ok(terminal) => {
+                    terminal.view.set_color_scheme(scheme);
+                    terminal.poll();
+                    !terminal.view.has_exited()
+                }
+                Err(_) => true,
+            };
+            if index < active && keep {
+                survivors_before_active += 1;
+            } else if index == active && !keep {
+                terminal_input::release_focus(ctx);
+            }
+            index += 1;
+            keep
+        });
+        // This position holds the active session or its next surviving neighbor.
+        self.active_terminal = survivors_before_active.min(self.terminals.len().saturating_sub(1));
+    }
+
     fn terminal_ui(&mut self, ui: &mut egui::Ui) -> Option<egui::Color32> {
         if let Some(error) = &self.new_terminal_error {
             ui.colored_label(theme::colors(ui).error, error);
@@ -58,13 +84,11 @@ impl EditorApp {
             }
             background
         } else {
-            ui.colored_label(
-                theme::colors(ui).error,
-                match session {
-                    Some(Err(error)) => error.as_str(),
-                    _ => "Terminal failed to start",
-                },
-            );
+            if let Some(Err(error)) = session {
+                ui.colored_label(theme::colors(ui).error, error);
+            } else {
+                ui.label("No active terminals");
+            }
             None
         }
     }
@@ -195,20 +219,22 @@ impl EditorApp {
                 format!("Problems ({count})"),
             );
             if self.bottom_tab == super::logs::Tab::Terminal {
-                let mut selected = self.active_terminal;
-                egui::ComboBox::from_id_salt("terminal_sessions")
-                    .selected_text(format!("Terminal {}", selected + 1))
-                    .width(84.0)
-                    .show_ui(ui, |ui| {
-                        for session in 0..self.terminals.len() {
-                            ui.selectable_value(
-                                &mut selected,
-                                session,
-                                format!("Terminal {}", session + 1),
-                            );
-                        }
-                    });
-                self.select_terminal(ctx, selected);
+                if !self.terminals.is_empty() {
+                    let mut selected = self.active_terminal;
+                    egui::ComboBox::from_id_salt("terminal_sessions")
+                        .selected_text(format!("Terminal {}", selected + 1))
+                        .width(84.0)
+                        .show_ui(ui, |ui| {
+                            for session in 0..self.terminals.len() {
+                                ui.selectable_value(
+                                    &mut selected,
+                                    session,
+                                    format!("Terminal {}", session + 1),
+                                );
+                            }
+                        });
+                    self.select_terminal(ctx, selected);
+                }
                 if ui.button("New terminal").clicked() {
                     self.new_terminal(ctx, cwd, runtime);
                 }

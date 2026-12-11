@@ -440,6 +440,68 @@ fn terminal_sessions_drain_background_output_and_route_input_and_restart_to_acti
 }
 
 #[test]
+fn exited_terminals_are_removed_and_the_empty_panel_can_open_a_session() {
+    use super::mobile::text_position;
+    use crate::editor::logs::Tab;
+    use std::time::{Duration, Instant};
+
+    let mut h = Harness::new();
+    h.app.terminals = (0..4)
+        .map(|_| Terminal::spawn("read -r line", None, h.ctx.clone()))
+        .collect();
+    h.app.active_terminal = 2;
+    let active = h.app.terminals[2].as_ref().unwrap().widget_id;
+    let next = h.app.terminals[3].as_ref().unwrap().widget_id;
+    let previous = h.app.terminals[1].as_ref().unwrap().widget_id;
+    let exit_session = |h: &mut Harness, index: usize| {
+        let remaining = h.app.terminals.len() - 1;
+        let terminal = h.app.terminals[index].as_ref().unwrap();
+        let pid = terminal.process_id().unwrap();
+        terminal.send(b"\n");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h.app.terminals.len() > remaining {
+            h.frame(vec![]);
+            assert!(Instant::now() < deadline, "Terminal {pid} was not removed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        crate::terminal::wait_reaped(pid);
+    };
+
+    h.frame(vec![]);
+    h.click(h.rect().center());
+    assert!(h.focused());
+    let active_widget = h.ctx.memory(|memory| memory.focused()).unwrap();
+    exit_session(&mut h, 0);
+    assert_eq!(h.app.active_terminal, 1);
+    assert_eq!(h.app.terminals[1].as_ref().unwrap().widget_id, active);
+    assert!(h.focused());
+
+    exit_session(&mut h, 1);
+    assert_eq!(h.app.active_terminal, 1);
+    assert_eq!(h.app.terminals[1].as_ref().unwrap().widget_id, next);
+    assert!(!h.focused());
+    assert!(!h.ctx.memory(|memory| memory.has_focus(active_widget)));
+
+    exit_session(&mut h, 1);
+    assert_eq!(h.app.active_terminal, 0);
+    assert_eq!(h.app.terminals[0].as_ref().unwrap().widget_id, previous);
+
+    h.app.bottom_tab = Tab::Logs;
+    h.frame(vec![]);
+    exit_session(&mut h, 0);
+    assert!(h.app.terminals.is_empty());
+    assert!(h.app.bottom_tab == Tab::Logs);
+    h.app.bottom_tab = Tab::Terminal;
+    let frame = h.frame(vec![]);
+    assert!(text_position(&frame, "No active terminals").is_some());
+    assert!(text_position(&frame, "Terminal 1").is_none());
+    h.click(text_position(&frame, "New terminal").unwrap());
+    assert_eq!(h.app.terminals.len(), 1);
+    assert_eq!(h.app.active_terminal, 0);
+    assert!(h.app.terminals[0].is_ok());
+}
+
+#[test]
 fn terminal_uses_exact_theme_colors_without_replacing_the_session() {
     use ui_theme::Appearance;
 
