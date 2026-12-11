@@ -337,7 +337,7 @@ impl App {
         Err("Too many issue events to identify who queued this job".into())
     }
 
-    fn checkpoint(
+    pub(crate) fn checkpoint(
         &self,
         host: &mut impl Host,
         job: &AgentRecord,

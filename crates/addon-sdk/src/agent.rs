@@ -26,10 +26,22 @@ pub struct GithubQueuePage {
     pub next: Option<u16>,
 }
 
-/// Checkpoints for publishing a question and accepting a GitHub reply.
+pub const AGENT_REBASE_CONFLICT: &str = "agent_rebase_conflict";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRebaseConflict {
+    pub original_head: String,
+    pub base_commit: String,
+}
+
+/// Checkpoints for GitHub issue workflow transitions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum AgentCheckpoint {
+    RebaseConflict {
+        attempt: u64,
+        conflict: AgentRebaseConflict,
+    },
     ClaimQuestion {
         attempt: u64,
     },

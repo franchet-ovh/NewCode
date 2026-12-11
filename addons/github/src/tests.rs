@@ -884,6 +884,100 @@ fn failed_rebased_publication_blocks_without_creating_a_pr() {
 }
 
 #[test]
+fn publication_conflict_is_checkpointed_and_queued_until_an_agent_is_available() {
+    let mut app = app();
+    app.stored.automation.insert(repo().slug(), false);
+    let mut record = agent_record("completed");
+    let conflict = focus_addon_sdk::AgentRebaseConflict {
+        original_head: "1".repeat(40),
+        base_commit: "2".repeat(40),
+    };
+    let mut host = Fake::from(vec![
+        ok(json!([record])),
+        text("claimed"),
+        ok(queued_issue()),
+        text("https://github.com/owner/project.git"),
+        ok(json!([])),
+        text("publishing"),
+        text("committed"),
+        ServiceReply::error(
+            focus_addon_sdk::AGENT_REBASE_CONFLICT,
+            serde_json::to_string(&conflict).unwrap(),
+        ),
+        text("checkpointed"),
+    ]);
+    app.automation_tick(&mut host).unwrap();
+    assert!(matches!(
+        host.requests.last(),
+        Some(Service::AgentUpdate {
+            status,
+            checkpoint: Some(AgentCheckpoint::RebaseConflict { conflict: saved, .. }),
+            ..
+        }) if status == "completed" && *saved == conflict
+    ));
+
+    record.request.metadata["rebase_repair_pending"] = json!(true);
+    record.request.metadata["rebase_conflict"] = json!(conflict);
+    let mut busy = Fake::from(vec![
+        ok(json!([record])),
+        ServiceReply::error(
+            "agent",
+            "Maximum parallel tasks reached; waiting for a worker slot",
+        ),
+    ]);
+    app.automation_checked = None;
+    app.automation_tick(&mut busy).unwrap();
+    assert!(matches!(
+        busy.requests.as_slice(),
+        [Service::Agents, Service::StartAgent { request }] if request.retry
+    ));
+
+    let mut running = record.clone();
+    running.status = "preparing".into();
+    let mut available = Fake::from(vec![
+        ok(json!([record])),
+        ok(json!(running)),
+        ok(json!({})),
+        ok(json!([])),
+    ]);
+    app.automation_checked = None;
+    app.automation_tick(&mut available).unwrap();
+    assert!(matches!(
+        available.requests.get(1),
+        Some(Service::StartAgent { request })
+            if request.retry && request.metadata["rebase_conflict"] == json!(conflict)
+    ));
+    assert!(
+        !available
+            .requests
+            .iter()
+            .any(|r| matches!(r, Service::AgentGit { .. }))
+    );
+
+    record.request.metadata["rebase_repair_pending"] = Value::Null;
+    let mut recovered = Fake::from(vec![
+        ok(json!([record])),
+        text("claimed"),
+        ok(queued_issue()),
+        text("https://github.com/owner/project.git"),
+        ok(json!([])),
+        text("publishing"),
+        text("clean"),
+        text("pushed"),
+        ok(json!({"html_url":"https://github.com/owner/project/pull/43"})),
+        text("published"),
+    ]);
+    app.automation_checked = None;
+    app.automation_tick(&mut recovered).unwrap();
+    assert!(matches!(
+        recovered.requests.as_slice(),
+        [.., Service::AgentGit { operation: GitOperation::PublishRebased { .. }, .. },
+         Service::Run { input: Some(body), .. }, Service::AgentUpdate { status, pr_url: Some(_), .. }]
+            if status == "published" && body.contains("\"draft\":false")
+    ));
+}
+
+#[test]
 fn publication_recovery_finds_existing_pr_without_committing_or_pushing_again() {
     let mut app = app();
     app.stored.automation.insert(repo().slug(), false);

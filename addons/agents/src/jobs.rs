@@ -530,6 +530,18 @@ impl Manager {
                 {
                     return Err("Retry cannot change the job's assistant, remote or branch".into());
                 }
+                if request.metadata["rebase_repair_pending"] == true {
+                    if fresh.request.metadata["rebase_repair_pending"] != true
+                        || fresh.request.metadata["workflow_attempt"]
+                            != request.metadata["workflow_attempt"]
+                        || fresh.request.metadata["rebase_conflict"]
+                            != request.metadata["rebase_conflict"]
+                    {
+                        return Ok(fresh);
+                    }
+                } else if fresh.request.metadata["rebase_repair_pending"] == true {
+                    return Ok(fresh);
+                }
                 if let Some(attempt) = request.metadata["auto_resume_attempt"].as_u64() {
                     let current_attempt = fresh.request.metadata["workflow_attempt"]
                         .as_u64()
@@ -611,6 +623,7 @@ impl Manager {
             }
         }
         let planning = request.session.selection.mode == "plan";
+        let rebase_repair = request.metadata["rebase_repair_pending"] == true;
         let record = AgentRecord {
             id: id.clone(),
             owner,
@@ -624,6 +637,8 @@ impl Manager {
             status: "preparing".into(),
             message: if planning {
                 "Preparing read-only plan"
+            } else if rebase_repair {
+                "Preparing publication conflict resolution"
             } else {
                 "Preparing isolated worktree"
             }
@@ -679,6 +694,14 @@ impl Manager {
                 settings,
             );
             if let Err(error) = result {
+                if job.request.metadata["rebase_repair_pending"] == true
+                    && job
+                        .result
+                        .as_ref()
+                        .is_some_and(|result| result.status == "ready")
+                {
+                    job.result = None;
+                }
                 job.status = if cancelled.load(Ordering::SeqCst) {
                     "cancelled"
                 } else {
@@ -824,6 +847,36 @@ impl Manager {
             return Err("Another editor has already claimed or published this job".into());
         }
         match checkpoint {
+            Some(AgentCheckpoint::RebaseConflict { attempt, conflict })
+                if owner == "github"
+                    && self.publishing.contains_key(id)
+                    && record.status == "publishing"
+                    && status == "completed"
+                    && record.request.metadata["repair"] != true
+                    && record.request.metadata["rebase_repair_pending"] != true
+                    && record.request.metadata["workflow_attempt"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        == attempt
+                    && record
+                        .result
+                        .as_ref()
+                        .is_some_and(|result| result.status == "ready") =>
+            {
+                let fingerprint = record
+                    .tree_fingerprint
+                    .as_ref()
+                    .ok_or("Conflict recovery requires a validated worktree")?;
+                let metadata = &mut record.request.metadata;
+                let attempts = metadata["rebase_repair_attempts"].as_u64().unwrap_or(0);
+                if attempts >= 3 {
+                    return Err("Automatic rebase recovery attempts exhausted".into());
+                }
+                metadata["rebase_repair_attempts"] = serde_json::json!(attempts + 1);
+                metadata["rebase_repair_pending"] = serde_json::json!(true);
+                metadata["rebase_conflict"] = serde_json::json!(conflict);
+                metadata["rebase_repair_fingerprint"] = serde_json::json!(fingerprint);
+            }
             Some(checkpoint)
                 if owner == "github"
                     && record
@@ -1087,11 +1140,32 @@ fn apply_worker_event(record: &mut AgentRecord, event: AgentWorkerEvent) -> Resu
     Ok(())
 }
 
-fn finish_job(record: &mut AgentRecord, planning: bool) -> Result<(), String> {
+fn finish_job(
+    record: &mut AgentRecord,
+    planning: bool,
+    git: &impl Fn(&Path, &[&str]) -> Result<String, String>,
+) -> Result<(), String> {
     let result = record
         .result
         .as_ref()
         .ok_or("Assistant did not return a structured result")?;
+    if result.status == "ready" && record.request.metadata["rebase_repair_pending"] == true {
+        let conflict = rebase_conflict(record)?;
+        let git = |args: &[&str]| git(&record.worktree, args);
+        check_rebase_worktree(&record.worktree, &record.request.branch, &git)?;
+        git(&["merge-base", "--is-ancestor", &conflict.base_commit, "HEAD"])
+            .map_err(|_| "The resolved branch must contain the fetched PR base")?;
+        record.tree_fingerprint = Some(worktree_fingerprint(&record.worktree)?);
+        let metadata = record.request.metadata.as_object_mut().unwrap();
+        for key in [
+            "rebase_repair_pending",
+            "rebase_conflict",
+            "rebase_repair_fingerprint",
+            "rebase_repair_started",
+        ] {
+            metadata.remove(key);
+        }
+    }
     record.status = match result.status.as_str() {
         "ready" => "completed",
         "needs_input" => "needs_input",
@@ -1099,8 +1173,59 @@ fn finish_job(record: &mut AgentRecord, planning: bool) -> Result<(), String> {
     }
     .into();
     record.message = services::scrub(&result.summary, None);
-    if record.status == "completed" && !planning {
+    if record.status == "completed" && !planning && record.tree_fingerprint.is_none() {
         record.tree_fingerprint = Some(worktree_fingerprint(&record.worktree)?);
+    }
+    Ok(())
+}
+
+fn rebase_conflict(record: &AgentRecord) -> Result<focus_addon_sdk::AgentRebaseConflict, String> {
+    let conflict: focus_addon_sdk::AgentRebaseConflict =
+        serde_json::from_value(record.request.metadata["rebase_conflict"].clone())
+            .map_err(|error| error.to_string())?;
+    for oid in [&conflict.original_head, &conflict.base_commit] {
+        if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("Invalid commit for rebase recovery".into());
+        }
+    }
+    Ok(conflict)
+}
+
+fn check_rebase_worktree(
+    worktree: &Path,
+    branch: &str,
+    git: &impl Fn(&[&str]) -> Result<String, String>,
+) -> Result<(), String> {
+    for marker in [
+        "rebase-merge",
+        "rebase-apply",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "sequencer",
+        "BISECT_START",
+    ] {
+        let path = worktree.join(git(&["rev-parse", "--git-path", marker])?);
+        match fs::symlink_metadata(path) {
+            Ok(_) => {
+                return Err(format!(
+                    "Git operation still in progress ({marker}); worktree retained"
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    if git(&["branch", "--show-current"])? != branch
+        || !git(&[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ])?
+        .is_empty()
+    {
+        return Err("Rebase recovery requires the original branch and a clean worktree".into());
     }
     Ok(())
 }
@@ -1170,6 +1295,43 @@ fn container_worktree(
     Ok(path)
 }
 
+fn prepare_publication_rebase(
+    root: &Path,
+    record: &mut AgentRecord,
+    git: &impl Fn(&Path, &[&str]) -> Result<String, String>,
+) -> Result<(), String> {
+    let conflict = rebase_conflict(record)?;
+    let worktree_git = |args: &[&str]| git(&record.worktree, args);
+    check_rebase_worktree(&record.worktree, &record.request.branch, &worktree_git)?;
+    let head = worktree_git(&["rev-parse", "HEAD"])?;
+    if head == conflict.original_head {
+        let expected = record.request.metadata["rebase_repair_fingerprint"]
+            .as_str()
+            .ok_or("Missing fingerprint for rebase recovery")?;
+        if worktree_fingerprint(&record.worktree)? != expected {
+            return Err("The worktree changed before conflict resolution".into());
+        }
+        record.request.metadata["rebase_repair_started"] = serde_json::json!(true);
+        save(root, record)?;
+        if let Err(error) = worktree_git(&[
+            "-c",
+            "rebase.updateRefs=false",
+            "rebase",
+            "--no-autostash",
+            &conflict.base_commit,
+        ]) {
+            if worktree_git(&["ls-files", "--unmerged"])?.is_empty() {
+                return Err(format!("Could not prepare conflict resolution: {error}"));
+            }
+        }
+    } else if record.request.metadata["rebase_repair_started"] != true
+        || worktree_git(&["merge-base", "--is-ancestor", &conflict.base_commit, "HEAD"]).is_err()
+    {
+        return Err("The branch tip changed before conflict resolution; worktree retained".into());
+    }
+    Ok(())
+}
+
 fn run(
     root: &Path,
     record: &mut AgentRecord,
@@ -1230,7 +1392,11 @@ fn run(
         }
     }
     let branch = record.request.branch.clone();
-    if !planning {
+    let rebase_repair = record.request.metadata["rebase_repair_pending"] == true;
+    'prepare: {
+        if planning {
+            break 'prepare;
+        }
         // Fetches and worktree setup can update shared Git refs.
         let _repository = loop {
             if cancel.load(Ordering::SeqCst) {
@@ -1262,6 +1428,15 @@ fn run(
                 save(root, record)?;
                 update(record);
             }
+        }
+        if rebase_repair {
+            if runtime.is_some() || !record.worktree.is_dir() {
+                return Err(
+                    "Reconnect the original worktree to resolve the rebase conflicts".into(),
+                );
+            }
+            prepare_publication_rebase(root, record, &git)?;
+            break 'prepare;
         }
         if let Some(base) = record.request.metadata["base"].as_str() {
             fetch(host, manifest, record, base, cancel)?;
@@ -1354,7 +1529,15 @@ fn run(
     let skill_dir = directory.join("skills/solve-issue");
     fs::create_dir_all(&skill_dir).map_err(|e| e.to_string())?;
     let skill = skill_dir.join("SKILL.md");
-    fs::write(&skill, &record.request.skill).map_err(|e| e.to_string())?;
+    let skill_text = if rebase_repair {
+        format!(
+            "{}\n\nDuring publication conflict recovery, staging resolutions and running `git rebase --continue` for the prepared rebase is permitted.\n",
+            record.request.skill
+        )
+    } else {
+        record.request.skill.clone()
+    };
+    fs::write(&skill, &skill_text).map_err(|e| e.to_string())?;
     let common = git(
         working_directory,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -1392,6 +1575,11 @@ fn run(
         skill,
         session: record.request.session.clone(),
     };
+    if rebase_repair {
+        input.session.prompt.push_str(
+            "\n\nResume publication by resolving the prepared rebase in this worktree. Preserve both the base changes and the issue implementation. Inspect Git status, resolve and stage the conflicted paths, then run `GIT_EDITOR=true git -c rebase.updateRefs=false rebase --continue`. Repeat for each conflicting commit. Do not skip commits, abort, push, or create a pull request. Once the original issue branch is checked out again, run relevant validation and return the normal structured result only after the rebase is complete and the worktree is clean. If Git status shows the rebase already finished, validate the current branch.",
+        );
+    }
     if let Some(session) = shared.as_mut() {
         let (cwd, skill_text) = if let Some(runtime) = &runtime {
             input.writable_roots = input
@@ -1399,10 +1587,7 @@ fn run(
                 .iter()
                 .filter_map(|path| runtime.container_path(path).ok())
                 .collect();
-            (
-                runtime.container_path(working_directory)?,
-                Some(record.request.skill.clone()),
-            )
+            (runtime.container_path(working_directory)?, Some(skill_text))
         } else {
             (working_directory.clone(), None)
         };
@@ -1428,6 +1613,8 @@ fn run(
         eprintln!("INFO Job {} session started", record.request.key);
         record.message = if planning {
             "Planning issue in read-only mode"
+        } else if rebase_repair {
+            "Resolving and validating publication rebase"
         } else {
             "Coding and testing in isolated worktree"
         }
@@ -1448,7 +1635,7 @@ fn run(
                 if let Some(result) = reply.finished {
                     session.finished = true;
                     result?;
-                    return finish_job(record, planning);
+                    return finish_job(record, planning, &git);
                 }
                 thread::sleep(Duration::from_millis(250));
             }
@@ -1488,6 +1675,8 @@ fn run(
     eprintln!("INFO Job {} worker started", record.request.key);
     record.message = if planning {
         "Planning issue in read-only mode"
+    } else if rebase_repair {
+        "Resolving and validating publication rebase"
     } else {
         "Coding and testing in isolated worktree"
     }
@@ -1530,7 +1719,7 @@ fn run(
                     "Assistant worker exited with {status}; inspect the retained worktree and session"
                 ));
             }
-            return finish_job(record, planning);
+            return finish_job(record, planning, &git);
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -1606,6 +1795,133 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
     }
+
+    #[test]
+    fn publication_rebase_checkpoint_resumes_the_original_session() {
+        let (_temp, repo, worker, mut manager, manifest, request) = fixture();
+        let root = manager.root.clone().unwrap();
+        let ctx = egui::Context::default();
+        for file in ["first", "second"] {
+            fs::write(repo.join(file), "original").unwrap();
+        }
+        command(&repo, &["add", "."]).unwrap();
+        command(&repo, &["commit", "-m", "original files"]).unwrap();
+        command(&repo, &["push", "origin", "main:refs/heads/ai/issue-1"]).unwrap();
+        let job = manager
+            .start(
+                "github".into(),
+                repo.clone(),
+                manifest.clone(),
+                worker.clone(),
+                request,
+                ctx.clone(),
+            )
+            .unwrap();
+        let mut job = wait(&mut manager, &job.id);
+        assert_eq!(job.status, "completed");
+        for file in ["first", "second"] {
+            fs::write(job.worktree.join(file), "agent").unwrap();
+            command(&job.worktree, &["add", file]).unwrap();
+            command(&job.worktree, &["commit", "-m", file]).unwrap();
+            fs::write(repo.join(file), "base").unwrap();
+        }
+        command(&repo, &["add", "."]).unwrap();
+        command(&repo, &["commit", "-m", "advance base"]).unwrap();
+        let conflict = focus_addon_sdk::AgentRebaseConflict {
+            original_head: command(&job.worktree, &["rev-parse", "HEAD"]).unwrap(),
+            base_commit: command(&repo, &["rev-parse", "HEAD"]).unwrap(),
+        };
+        job.tree_fingerprint = Some(worktree_fingerprint(&job.worktree).unwrap());
+        save(&root, &job).unwrap();
+        manager.records.insert(job.id.clone(), job.clone());
+        manager
+            .update(
+                "github",
+                &job.id,
+                "publishing".into(),
+                "Publishing".into(),
+                None,
+                None,
+            )
+            .unwrap();
+        manager
+            .update(
+                "github",
+                &job.id,
+                "completed".into(),
+                "Waiting for Agents to resolve rebase conflicts".into(),
+                None,
+                Some(AgentCheckpoint::RebaseConflict {
+                    attempt: job.request.metadata["workflow_attempt"].as_u64().unwrap(),
+                    conflict: conflict.clone(),
+                }),
+            )
+            .unwrap();
+        let mut pending = manager.records[&job.id].clone();
+        assert!(!manager.publishing.contains_key(&job.id));
+        assert_eq!(pending.request.metadata["rebase_repair_attempts"], 1);
+        drop(manager);
+        let mut manager = Manager::default();
+        manager.load_from(root).unwrap();
+        fs::write(
+            &worker,
+            r#"#!/bin/sh
+set -eu
+case "$(cat)" in
+    *session-1*) ;;
+    *) exit 1 ;;
+esac
+test "$(git diff --name-only --diff-filter=U)" = first
+printf 'base and agent' >first
+git add first
+GIT_EDITOR=true git rebase --continue || test "$(git diff --name-only --diff-filter=U)" = second
+printf 'base and agent' >second
+git add second
+GIT_EDITOR=true git rebase --continue
+printf '%s\n' '{"result":{"status":"ready","summary":"Resolved and validated","tests":[],"title":"Fix","body":"Done"}}'
+"#,
+        ).unwrap();
+        pending.request.retry = true;
+        manager
+            .start(
+                "github".into(),
+                repo.clone(),
+                manifest.clone(),
+                worker.clone(),
+                pending.request.clone(),
+                ctx.clone(),
+            )
+            .unwrap();
+        let done = wait(&mut manager, &job.id);
+        assert_eq!(done.status, "completed", "{}", done.message);
+        assert!(done.request.metadata["rebase_repair_pending"].is_null());
+        assert_eq!(
+            done.tree_fingerprint,
+            Some(worktree_fingerprint(&done.worktree).unwrap())
+        );
+        for file in ["first", "second"] {
+            assert_eq!(
+                fs::read_to_string(done.worktree.join(file)).unwrap(),
+                "base and agent"
+            );
+        }
+        assert_eq!(
+            command(&done.worktree, &["rev-parse", "HEAD~2"]).unwrap(),
+            conflict.base_commit
+        );
+        let stale = manager
+            .start(
+                "github".into(),
+                repo,
+                manifest,
+                worker,
+                pending.request,
+                ctx,
+            )
+            .unwrap();
+        assert_eq!(stale.status, "completed");
+    }
+
     #[test]
     fn blocked_planning_retains_sanitized_diagnostic_and_retry_clears_it() {
         let (_temp, repo, worker, mut manager, manifest, mut request) = fixture();
