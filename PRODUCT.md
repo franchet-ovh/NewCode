@@ -12,6 +12,16 @@ The approved design in `ui-mocks/ui-upgrade.html` uses shared semantic component
 
 Editor dropdowns and context menus use flat, full-width rows with aligned labels and shortcut hints, checkmarks for current choices, disabled unavailable actions, and separators between action groups. Menus support keyboard focus/navigation and activation, Escape, and outside-click dismissal. Long labels truncate with full-text tooltips; narrow viewports retain touch-sized rows and scrolling menus. Toolbar and dialog buttons retain their existing presentation.
 
+## Opt-in workspace panels
+
+Launch with `focus-editor --panels [WORKSPACE]` or `focus-editor --browser --panels [WORKSPACE]` to try the workspace panels for one launch. Ordinary launches use the existing desktop and compact layouts.
+
+The persistent left icon rail opens one full workspace view at a time. It includes Editor, Explorer, Search, Source Control, Bottom Panel, IA Harness, Addon Manager, Settings, and enabled addons with a visible panel. IA Harness opens the workspace's configured harness and links to Addon Manager when it is unavailable. Bottom Panel opens its most recent Terminal, Logs, or Problems tab. Dev Container Show logs selects Logs and its source. Source Control opens comparisons within its view.
+
+Editor retains the open file tabs, shows the active file's save and Git status, and provides a collapsible symbol outline using the existing document-symbol provider. Explorer shows file type and Git decorations, with details in the file tooltip. Resizing keeps the selected view. Switching panels preserves documents and running terminal and addon sessions, while hidden panels release keyboard input. If an active addon becomes unavailable, return to Editor or Explorer.
+
+See the [interactive preview](ui-mocks/workspace-navigation.html).
+
 ## Explorer and documents
 
 - Single-click Explorer files to open one replaceable preview tab. Double-click an Explorer file or its tab to keep it permanently; editing also pins it. Use italic preview labels with an explanatory tooltip. Selecting a permanent file activates its existing tab. An optional launch directory selects the workspace.

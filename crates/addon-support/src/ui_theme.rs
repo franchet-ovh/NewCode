@@ -196,6 +196,7 @@ pub enum Icon {
     Plus,
     Preview,
     Source,
+    Terminal,
     Folder,
     File,
     Search,
@@ -259,6 +260,11 @@ pub fn paint_icon(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
                 (1., 10.),
             ]);
             painter.circle_stroke(p(10., 10.), rect.width() * 0.13, stroke);
+        }
+        Icon::Terminal => {
+            box_at(2., 4., 16., 12.);
+            line(&[(5., 7.), (8., 10.), (5., 13.)]);
+            line(&[(10., 13.), (15., 13.)]);
         }
         Icon::Source => {
             line(&[(6., 6.), (2., 10.), (6., 14.)]);
@@ -494,7 +500,20 @@ pub fn image_nav_button(
     selected: bool,
     label: &str,
 ) -> Response {
+    image_nav_button_with_backing(ui, image, selected, label, None)
+}
+
+pub fn image_nav_button_with_backing(
+    ui: &mut Ui,
+    image: &egui::TextureHandle,
+    selected: bool,
+    label: &str,
+    backing: Option<Color32>,
+) -> Response {
     navigation(ui, selected, label, |ui, rect, _| {
+        if let Some(backing) = backing {
+            ui.painter().rect_filled(rect.expand(3.0), 5.0, backing);
+        }
         ui.painter().image(
             image.id(),
             rect,

@@ -52,6 +52,7 @@ pub(super) fn test_app() -> EditorApp {
         status: "Ready".into(),
         sidebar_mode: SidebarMode::Explorer,
         mobile: Default::default(),
+        panels: false,
         git_ui: crate::git_ui::GitUi::default(),
         addons: crate::addons::Addons::default(),
         updates: Default::default(),

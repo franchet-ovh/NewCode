@@ -221,7 +221,23 @@ impl EditorApp {
         } else {
             8.0
         };
-        let text_right = (rect.right() - right_padding).max(rect.left());
+        let file_type = (expanded.is_none() && self.panels).then(|| {
+            crate::syntax::language(path.extension().and_then(|ext| ext.to_str()).unwrap_or("")).0
+        });
+        let mut text_right = (rect.right() - right_padding).max(rect.left());
+        if let Some(file_type) = file_type.filter(|_| rect.width() >= 230.0) {
+            let galley = painter.layout_no_wrap(
+                file_type.to_owned(),
+                egui::FontId::proportional(11.0),
+                colors.muted,
+            );
+            text_right -= galley.size().x + 8.0;
+            painter.galley(
+                egui::pos2(text_right + 4.0, rect.center().y - galley.size().y / 2.0),
+                galley,
+                colors.muted,
+            );
+        }
         let painter = painter.with_clip_rect(egui::Rect::from_min_max(
             rect.min,
             egui::pos2(text_right, rect.bottom()),
@@ -292,7 +308,11 @@ impl EditorApp {
         } else {
             path.display().to_string()
         };
-        response.on_hover_text(tooltip)
+        response.on_hover_text(if let Some(file_type) = file_type {
+            format!("{tooltip}\n{file_type}")
+        } else {
+            tooltip
+        })
     }
 
     pub(super) fn file_menu(&mut self, ui: &mut egui::Ui, path: &Path) {
@@ -469,7 +489,7 @@ impl EditorApp {
         }
     }
 
-    fn explorer_outline(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn explorer_outline(&mut self, ui: &mut egui::Ui) {
         let active = self.active_file.as_deref();
         let output = active.and_then(|path| self.addons.document_outline(path, &self.buffer));
         let scroll = egui::ScrollArea::vertical()

@@ -349,3 +349,20 @@ fn explicit_window_modes_conflict_but_headless_overrides_native_default() {
             .help
     );
 }
+
+#[test]
+fn panels_is_an_opt_in_independent_of_window_mode() {
+    assert!(!Arguments::parse(["project".into()]).unwrap().panels);
+    for mode in ["--ui", "--browser", "--headless"] {
+        let options = Arguments::parse([mode.into(), "--panels".into(), "project".into()]).unwrap();
+        assert!(options.panels);
+        assert_eq!(options.ui, mode == "--ui");
+        assert_eq!(options.headless, mode == "--headless");
+    }
+    assert_eq!(
+        Arguments::parse(["--".into(), "--panels".into()])
+            .unwrap()
+            .workspace,
+        Some("--panels".into())
+    );
+}

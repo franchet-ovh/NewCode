@@ -485,6 +485,8 @@ Explorer shows a Git status letter on changed file rows, such as **M** for modif
 
 ## Layout and appearance
 
+Use `focus-editor --panels [WORKSPACE]` or `focus-editor --browser --panels [WORKSPACE]` to try the single-view workspace with a persistent icon rail. Omit `--panels` to use the standard layout.
+
 - The left activity bar switches between **Explorer**, **Search**, and **Source Control**.
 - The center contains file tabs, the editor, and Git diff previews.
 - The bottom of the center column contains an interactive terminal and Logs, with a Restart action.

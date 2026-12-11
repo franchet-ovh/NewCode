@@ -9,7 +9,9 @@ impl EditorApp {
             self.addons.detail = false;
             self.addons.dismiss_manager_detail();
             self.reveal_active_tab = true;
-            self.mobile_document_opened();
+            if !self.panels {
+                self.mobile_document_opened();
+            }
         }
     }
 
@@ -69,6 +71,15 @@ impl EditorApp {
                                                     if is_diff { " (diff)" } else { "" },
                                                     if dirty { " •" } else { "" }
                                                 );
+                                                let label = if self.panels
+                                                    && !is_diff
+                                                    && let Some(git) =
+                                                        self.git_ui.explorer_decoration(p)
+                                                {
+                                                    format!("{label} · {}", git.letter)
+                                                } else {
+                                                    label
+                                                };
                                                 let font = FontId::proportional(11.0);
                                                 let color = if dirty {
                                                     theme::colors(ui).warning
@@ -386,6 +397,9 @@ impl EditorApp {
             }
             if switch_diff {
                 self.git_ui.activate_diff();
+                if self.panels {
+                    self.select_mobile_panel(super::mobile::MobilePanel::Git, ctx);
+                }
                 self.addons.detail = false;
                 self.addons.dismiss_manager_detail();
                 self.reveal_active_tab = true;

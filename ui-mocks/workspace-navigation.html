@@ -1,0 +1,1190 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Focus Editor · Workspace navigation preview</title>
+<style>
+  :root {
+    color-scheme: light;
+    font: 15px/1.5 system-ui, sans-serif;
+    --surface: #fff;
+    --ink: #263746;
+    --muted: #526879;
+    --line: #cfdae2;
+    --chrome: #edf2f5;
+    --paper: #fcfdfe;
+    --active: #e3edf5;
+    --accent: #305e87;
+    --mono: ui-monospace, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; color: var(--ink); background: #dce4ea; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button, input, select { min-height: 36px; }
+  button, input, select, textarea { border: 1px solid var(--line); border-radius: 6px; background: var(--surface); padding: 5px 10px; }
+  button { cursor: pointer; }
+  button:hover, [aria-current="true"], [aria-selected="true"] { background: var(--active); color: var(--accent); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: 15px; }
+  h2 { font-size: 14px; }
+  small, .muted { color: var(--muted); }
+  .preview { margin: auto; max-width: 1440px; padding: 18px 24px; }
+  .preview strong { display: block; }
+  .app { display: grid; grid-template: auto minmax(0, 1fr) auto / 57px minmax(0, 1fr); height: calc(100dvh - 106px); min-height: 360px; border: 1px solid #b6c6d3; border-radius: 10px; background: var(--paper); box-shadow: 0 16px 40px #26374618; overflow: hidden; }
+  .top, .status { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; padding: 8px 14px; background: var(--chrome); }
+  .top { border-bottom: 1px solid var(--line); }
+  .status { border-top: 1px solid var(--line); justify-content: space-between; font-size: 12px; color: var(--muted); }
+  svg { width: 21px; height: 21px; vertical-align: middle; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  .rail { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px 0; overflow-y: auto; scrollbar-width: thin; background: var(--chrome); border-right: 1px solid var(--line); }
+  .rail button { position: relative; flex: none; display: grid; place-items: center; width: 40px; height: 40px; padding: 0; border-color: transparent; background: transparent; color: var(--muted); }
+  .rail button:hover, .rail button[aria-current="true"] { background: var(--active); color: var(--accent); }
+  .rail button[aria-current="true"]::before { content: ""; position: absolute; inset: 9px auto 9px 0; width: 3px; border-radius: 2px; background: var(--accent); }
+  .rail button:focus-visible { outline-offset: -2px; }
+  .rail hr { flex: none; width: 24px; border: 0; border-top: 1px solid var(--line); margin: 3px 0; }
+  main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .heading, .bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 16px; border-bottom: 1px solid var(--line); }
+  .heading { min-height: 53px; justify-content: space-between; }
+  .view { flex: 1; display: flex; flex-direction: column; overflow: auto; min-height: 0; }
+  .body { display: grid; align-content: start; gap: 12px; padding: 18px; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .list { margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .list li { padding: 10px 14px; background: var(--surface); }
+  .list li + li { border-top: 1px solid var(--line); }
+  .file { padding: 0; min-height: 30px; border: 0; text-align: left; }
+  .editor, .syntax, .console { font: 13px/1.7 var(--mono); }
+  .editor { flex: 1; min-height: 180px; width: 100%; border: 0; border-radius: 0; resize: none; padding: 18px; background: var(--paper); }
+  .editor:focus-visible { outline-offset: -2px; }
+  .console { background: #263746; color: #ebf2f7; flex: 1; padding: 16px; overflow-wrap: anywhere; }
+  .console pre { font: inherit; white-space: pre-wrap; margin: 0 0 10px; }
+  .console input { background: #324859; color: inherit; width: min(380px, 100%); }
+  .console input::placeholder { color: #ccdae4; }
+  .draft { width: 100%; min-height: 100px; resize: vertical; }
+  [data-theme="dark"] { color-scheme: dark; --surface:#303e4c; --paper:#222d38; --chrome:#293644; --ink:#e0e8ef; --muted:#a4b5c5; --line:#48596a; --active:#354b60; --accent:#a9cbea; }
+  [data-theme="glacier"] { --paper:#f2fbff; --chrome:#e2f2f8; --active:#d2eaf5; }
+  [data-theme="linen"] { --paper:#fffbf2; --chrome:#f4ead9; --active:#efe0c8; }
+  .top { flex-wrap: wrap; }
+  #workspace-label { margin-right: auto; }
+  .top button, .top summary { font-size: 13px; }
+  .top details { position: relative; }
+  .top details > div { position: absolute; z-index: 3; right: 0; min-width: 190px; }
+  .popup, .card, dialog { color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
+  dialog { width: min(460px, calc(100% - 24px)); }
+  dialog::backdrop { background: #182c4366; }
+  dialog form { display: grid; gap: 12px; }
+  summary { cursor: pointer; }
+  .status { flex-wrap: wrap; }
+  .tab-strip { display: flex; overflow: auto; flex: none; background: var(--chrome); }
+  .file-tab { display: flex; align-items: center; flex: none; border-right: 1px solid var(--line); }
+  .file-tab button { border: 0; border-radius: 0; background: transparent; }
+  .file-tab.active { background: var(--paper); box-shadow: inset 0 2px var(--accent); }
+  .file-tab .preview-file { font-style: italic; }
+  .breadcrumb { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+  .breadcrumb button { border: 0; background: transparent; padding-inline: 5px; }
+  .file-status { background: var(--chrome); justify-content: space-between; font-size: 12px; }
+  .workbench { display: flex; flex: 1 0 auto; min-height: 235px; }
+  .code-pane { display: flex; flex: 1; min-width: 0; min-height: 235px; }
+  .gutter { flex: none; width: 35px; margin: 0; padding: 18px 6px; overflow: hidden; background: var(--chrome); color: var(--muted); text-align: right; user-select: none; font: 13px/1.7 var(--mono); }
+  .code-buffer { position: relative; display: flex; flex: 1; min-width: 0; }
+  .syntax { position: absolute; inset: 0; margin: 0; padding: 18px; overflow: hidden; white-space: pre; pointer-events: none; }
+  .syntax .keyword { color: #854c92; }
+  .syntax .literal { color: #276f58; }
+  .syntax .comment { color: var(--muted); }
+  [data-theme="dark"] .syntax .keyword { color: #d3b2e8; }
+  [data-theme="dark"] .syntax .literal { color: #8bc5ad; }
+  .editor { min-width: 0; white-space: pre; background: transparent; color: transparent; caret-color: var(--ink); }
+  .editor::selection { color: var(--ink); background: var(--active); }
+  .review-notes { margin-top: 12px; color: var(--muted); font-size: 13px; padding: 0 12px; }
+  .review-notes ul { padding-left: 20px; }
+  #outline { width: clamp(140px, 30%, 260px); padding: 12px; border-left: 1px solid var(--line); background: var(--chrome); }
+  #symbols button { width: 100%; text-align: left; }
+  .tag { background: var(--active); border-radius: 4px; padding: 2px 6px; font-size: 12px; color: var(--accent); white-space: nowrap; }
+  .tree { overflow-x: auto; }
+  .tree details { margin-left: 14px; }
+  .tree-row { display: grid; grid-template-columns: minmax(100px, 1fr) minmax(68px, .4fr) minmax(78px, .4fr); gap: 6px; align-items: center; padding: 4px; border-bottom: 1px solid var(--line); min-width: 260px; }
+  .tree-row .file { overflow-wrap: anywhere; }
+  .split { display: grid; grid-template-columns: minmax(220px, .9fr) minmax(0, 1.1fr); gap: 14px; align-items: start; }
+  .stack { display: grid; gap: 10px; align-content: start; }
+  .diff { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+  .diff pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px; background: var(--chrome); margin: 0; }
+  .plus { color: #327864; }
+  .minus { color: #a63e52; }
+  .notice { padding: 8px 12px; background: var(--active); color: var(--accent); border-radius: 5px; }
+  .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 8px; }
+  .form-grid label { display: grid; gap: 4px; }
+  input:not([type="checkbox"]), select { max-width: 100%; }
+  @media (max-width: 899px) {
+    .preview { padding: 0; }
+    .preview > header { padding: 10px 12px; }
+    .app { height: calc(100dvh - 75px); grid-template-columns: 54px minmax(0, 1fr); border-radius: 0; }
+    button, input, select { min-height: 44px; }
+    .rail button { width: 44px; height: 44px; }
+    .heading, .bar, .body { padding-inline: 10px; }
+    .top { position: relative; }
+    .top details { position: static; }
+    .top details > div { right: 8px; top: 100%; }
+    .split { grid-template-columns: minmax(0, 1fr); }
+    .workbench { flex-direction: column-reverse; }
+    #outline { width: auto; border-left: 0; border-bottom: 1px solid var(--line); }
+    .status { gap: 5px; padding-inline: 8px; }
+  }
+</style>
+<div class="preview">
+  <header><strong>Workspace navigation preview</strong><small>Issue #150 · Sample workspace · Alt+M focuses the icon rail</small></header>
+  <div class="app">
+    <header class="top">
+      <strong>Focus</strong><span id="workspace-label">NewCode</span>
+      <details><summary>Workspace</summary><div class="popup stack"><button data-dialog="Open workspace">Open folder…</button><button data-dialog="Open file">Open file…</button><button data-demo="Workspace tabs restored">Restore tabs</button></div></details>
+      <details><summary>Edit</summary><div class="popup stack"><button data-editor="save">Save</button><button data-editor="find">Find in file</button><button data-editor="undo">Undo</button><button data-editor="redo">Redo</button><button data-editor="cut">Cut</button><button data-editor="copy">Copy</button><button data-editor="paste">Paste</button><button data-editor="selectAll">Select all</button><button data-open="settings">Indentation settings</button></div></details>
+      <details><summary>Updates</summary><div class="popup stack"><span id="update-status">Updates have not been checked</span><button id="check-updates">Check for editor updates</button><button data-demo="Sample release download selected">Download a published release</button></div></details>
+      <details><summary>Dev Container</summary><div class="popup stack"><span class="tag" id="container-status">Local workspace</span><button data-container="Connected">Connect / Reconnect</button><button data-container="Rebuilt">Rebuild</button><button data-container="Rebuilt without cache">Rebuild without cache</button><button data-container="Stopped">Stop</button><button data-container="Detached">Detach</button><button data-open="bottom" data-log>Show logs</button></div></details>
+    </header>
+    <nav class="rail" id="destinations" aria-label="Workspace destinations"></nav>
+    <main>
+      <header class="heading"><h1 id="active" tabindex="-1">Editor</h1><button data-open="editor" id="back" hidden>Back to Editor</button></header>
+      <section id="editor" class="view" aria-label="Editor">
+        <div class="tab-strip" id="file-tabs" aria-label="Open files"></div>
+        <div class="bar">
+          <button data-editor="save">Save</button><button data-editor="find">Find</button>
+          <button id="pin-tab" hidden>Pin preview</button><button id="outline-toggle" aria-controls="outline" aria-expanded="true">Hide outline</button>
+          <details id="open-files"><summary>Open files</summary><label>Filter tabs <input id="tab-filter" type="search"></label><div id="tab-results"></div></details>
+          <details><summary>Code actions</summary><div class="row"><button data-editor="format">Format document</button><button data-editor="complete">Completion</button><button data-editor="definition">Go to definition</button><button data-editor="references">Find references</button><button data-editor="type">Go to type definition</button><button data-editor="external">Review external file changes</button></div></details>
+        </div>
+        <div class="bar"><div id="filename" class="breadcrumb" aria-label="File breadcrumbs"></div><small id="dirty" class="tag" role="status"></small><small id="file-git" class="tag"></small></div>
+        <form class="bar" id="find-form" hidden><label>Find <input id="find-query" type="search"></label><button>Next</button><button type="button" id="find-prev">Previous</button><span id="find-count"></span><button type="button" id="find-close">Close</button></form>
+        <div class="workbench" id="editor-workbench">
+          <div class="code-pane"><pre id="gutter" class="gutter" aria-hidden="true"></pre><div class="code-buffer"><pre id="syntax" class="syntax" aria-hidden="true"></pre><textarea class="editor" id="source" aria-label="File contents" spellcheck="false" wrap="off"></textarea></div></div>
+          <aside id="outline" class="stack" aria-label="File outline"><h2>File outline</h2><label>Find symbol <input id="symbol-query" type="search"></label><div id="symbols" class="stack"></div></aside>
+        </div>
+        <div class="bar file-status"><span id="file-type"></span><span id="caret"></span><button data-open="settings" id="indent-status">Spaces: 4</button></div>
+      </section>
+      <section id="explorer" class="view body" aria-label="Explorer" hidden>
+        <div class="row"><h2>NewCode files</h2><button data-demo="Explorer refreshed">Reload</button><button data-create="file">New file</button><button data-create="folder">New folder</button></div>
+        <form id="create-form" class="row" hidden><label><span id="create-label">New file</span> <input id="create-name" required></label><button>Create</button><button type="button" id="cancel-create">Cancel</button></form>
+        <div class="card tree" id="file-tree">
+          <div class="tree-row"><strong>Name</strong><strong>File type</strong><strong>Git status</strong></div>
+          <div id="tree-root"></div>
+        </div>
+        <p class="muted">Click a file to preview it. Pin it from the editor or edit the buffer. Use File actions or right-click to rename, move, or delete.</p>
+        <div class="row"><label>File actions <select id="tree-target"></select></label><button data-tree="Rename">Rename…</button><button data-tree="Move">Move to…</button><button data-tree="Delete">Delete…</button></div>
+      </section>
+      <section id="search" class="view body" aria-label="Search" hidden>
+        <label>Find in files <input id="query" type="search" value="workspace"></label>
+        <ul class="list" id="matches"></ul>
+      </section>
+      <section id="git" class="view body" aria-label="Source Control" hidden>
+        <div class="row"><h2>NewCode · main</h2><button data-demo="Git status refreshed">Refresh</button></div>
+        <form id="commit-form" class="row"><label>Commit message <input id="commit-message" required></label><button>Commit staged</button><small id="commit-status"></small></form>
+        <div class="split">
+          <div class="stack" id="git-groups"></div>
+          <section class="card stack" aria-label="Diff review">
+            <div class="row"><h2 id="diff-title">src/main.rs</h2><button id="reload-diff">Reload diff</button><button id="stage-hunk">Stage hunk</button><button id="diff-open">Open file</button></div>
+            <p id="diff-note" class="muted"></p><div class="diff"><pre id="diff-before"></pre><pre id="diff-after"></pre></div>
+          </section>
+        </div>
+      </section>
+      <section id="manager" class="view body" aria-label="Addon Manager" hidden>
+        <div class="row"><label>Find addon <input id="addon-query" type="search"></label><label>Catalog <select id="addon-catalog"><option>Installed</option><option>Available</option></select></label><button data-demo="Sample catalog refreshed">Refresh / check updates</button><button data-demo="Installed addons rescanned">Rescan installed</button><button data-dialog="Install local addon">Install local…</button></div>
+        <div class="split">
+          <ul class="list" id="addon-list"></ul>
+          <section class="card stack" aria-label="Addon details">
+            <h2 id="addon-title">GitHub</h2><p id="addon-description"></p>
+            <div class="row"><label><input id="github-enabled" type="checkbox" checked> GitHub enabled</label><label><input id="agents-enabled" type="checkbox" checked> Agents enabled</label><label id="other-addon-enable" hidden><input id="addon-enabled" type="checkbox"> Enabled</label></div>
+            <div class="row"><label>Release <select><option>Current release</option><option>Latest compatible</option><option>Explicit release tag</option></select></label><button data-addon-action="Install">Install</button><button data-addon-action="Update">Update</button><button data-addon-action="Restart">Restart</button><button data-dialog="Addon credentials">Credentials…</button><button data-demo="Sample credential forgotten">Forget credential</button><button data-addon-action="Uninstall">Uninstall…</button></div>
+            <div class="form-grid"><label>Workspace IA Harness <select id="harness-selection"><option>Codex</option><option>OpenCode</option><option>None</option></select></label><label>Maximum parallel tasks <input type="number" min="1" value="1"></label><label>Codex launch security <select><option>Workspace sandbox</option><option>Full access</option></select></label></div>
+          </section>
+        </div>
+      </section>
+      <section id="github" class="view body" aria-label="GitHub" hidden>
+        <div class="row"><label>Repository <select id="repo"><option>franchet-ovh/NewCode</option><option>franchet-ovh/test-workspace</option></select></label><button id="issues-view">Issues</button><button id="pulls-view">Pull requests</button><button data-demo="GitHub list refreshed">Refresh</button><button data-dialog="New GitHub item">New…</button></div>
+        <div class="split">
+          <div class="stack"><label>Filter <input id="issue-query" type="search"></label><ul class="list"><li id="issue"><button class="file" id="github-item">#150 Redefine UI</button></li></ul><button id="load-github">Load more</button></div>
+          <article class="card stack" id="github-detail"><h2 id="github-title">#150 Redefine UI</h2><div class="row"><span class="tag" id="github-state">Open</span><span class="tag">enhancement</span></div><p id="github-description">One workspace view per destination, with quick access from the left rail.</p><div class="row"><button data-dialog="Edit GitHub item">Edit</button><button id="toggle-github-state">Close / Reopen</button></div>
+          <details><summary>Issue and PR actions</summary><div class="row"><button data-dialog="Create issue branch and checkout">Branch and checkout…</button><button data-dialog="Create branch and start AI">Branch and start AI…</button><button data-demo="Sample unattended job queued">Run in isolated worktree</button><button data-dialog="Push and create PR">Push and create PR…</button><button data-dialog="Auto-merge (squash)">Auto-merge…</button></div><label><input type="checkbox"> Delete branches after merge</label></details><form id="github-comment" class="stack"><label>Comment <textarea id="github-draft" class="draft"></textarea></label><button>Add sample comment</button></form><ul class="list" id="comments" hidden></ul></article>
+        </div>
+      </section>
+      <section id="agents" class="view body" aria-label="Agents" hidden>
+        <div class="row"><label>Repository <select><option>franchet-ovh/NewCode</option></select></label><button data-demo="Agent queue refreshed">Refresh</button><button data-open="manager">Configure IA Harness</button><label><input id="show-finished" type="checkbox"> Show finished jobs</label><label><input id="pause-jobs" type="checkbox"> Pause issue queue</label></div>
+        <div class="split"><ul class="list"><li><strong>#150 Redefine UI</strong><small id="job-state">Awaiting design review</small></li><li><strong>#148 Restore a workspace</strong><small>Queued · Plan</small></li><li id="finished-job" hidden><strong>#147 Add activity badges</strong><small>Merged</small></li></ul>
+          <section class="card stack" aria-label="Agent job details"><h2>#150 · Implementation</h2><p>Stage: Design review · Harness: Codex</p><p><code>worktrees/issue-150</code></p><details><summary>Result and session</summary><p>Awaiting approval of the workspace navigation mockup.</p></details><div class="row"><button data-job="Stopped">Stop</button><button data-job="Retry queued">Retry</button><button data-job="Resumed">Resume</button><button data-dialog="Delete local issue job">Delete issue…</button><button data-dialog="Open agent worktree">Open worktree</button><button data-copy="worktrees/issue-150">Copy worktree path</button><button data-demo="No sample pull request for this job">Pull request</button></div></section></div>
+      </section>
+      <section id="harness" class="view body" aria-label="IA Harness" hidden>
+        <h2 id="harness-name">Codex · Workspace session</h2>
+        <p id="no-harness" hidden>Choose a workspace harness in <button data-open="manager">Addon Manager</button>.</p>
+        <div id="composer" class="stack">
+          <div class="row"><span class="tag" id="assistant-state">Ready</span><button id="assistant-connection">Stop</button><label>Session <select id="session"><option>Workspace navigation</option><option>Previous session</option></select></label><button id="new-session">New session</button></div>
+          <details class="card"><summary>Usage / status</summary><p id="usage">Context and account limits · sample usage</p><button data-demo="Sample usage refreshed">Refresh limits</button></details>
+          <div class="card stack"><p><strong id="session-title">Workspace navigation</strong></p><details open><summary>Proposed plan</summary><ol><li>Review the navigation mockup.</li><li>Reuse editor and addon renderers.</li><li>Verify focus and session preservation.</li></ol></details><details><summary>Reasoning and command details</summary><pre>git status --short</pre></details><details><summary>Approval and user questions</summary><p>Allow the sample read-only workspace check?</p><div class="row"><button data-demo="Sample approval accepted">Approve</button><button data-demo="Sample approval declined">Decline</button></div><label>Response <input></label><button data-demo="Sample response recorded">Respond</button></details><ul class="list" id="messages" hidden></ul></div>
+          <form id="assistant-form" class="stack"><label>Message <textarea class="draft" id="assistant-draft" placeholder="Ask about this workspace"></textarea></label>
+            <div class="row"><label>Model <select id="assistant-model"><option>Workspace default</option><option>Sample fast model</option></select></label><label>Thinking <select><option>Medium</option><option>High</option><option>Low</option></select></label><label>Mode <select id="assistant-mode"><option>Plan</option><option>Default</option></select></label><button>Send</button><button type="button" id="assistant-interrupt">Interrupt</button><button type="button" id="assistant-go">Go</button></div>
+          </form>
+        </div>
+      </section>
+      <section id="settings" class="view body" aria-label="Settings" hidden>
+        <div class="card stack"><h2>Appearance</h2><label>Workspace theme <select id="appearance"><option value="light">Nord Light</option><option value="dark">Nord Dark</option><option value="glacier">Glacier</option><option value="linen">Linen</option></select></label></div>
+        <div class="card stack"><h2>Indentation settings</h2>
+          <div class="form-grid"><label>Scope <select id="indent-scope"><option>Workspace</option><option>Global</option></select></label><label>File type <select id="indent-type"><option>All file types</option><option>Rust</option><option>Python</option><option>Markdown</option><option>Makefile</option></select></label><label>Tab width <input id="tab-width" type="number" min="1" max="256" value="4"></label><label>Indent width <input id="indent-width" type="number" min="1" max="256" value="4"></label></div>
+          <div class="row"><label><input id="insert-spaces" type="checkbox" checked> Insert spaces</label><label><input id="auto-indent" type="checkbox" checked> Auto-indent</label><label><input id="smart-backspace" type="checkbox" checked> Smart Backspace</label><label><input id="smart-tabs" type="checkbox"> Smart tabs</label></div>
+          <div class="row"><button id="reset-indent">Reset to inherited</button><button data-editor="spaces">Convert buffer to spaces</button><button data-editor="tabs">Convert buffer to tabs</button></div>
+        </div>
+      </section>
+      <section id="bottom" class="view" aria-label="Bottom Panel" hidden>
+        <div class="bar" role="tablist" aria-label="Bottom Panel tabs">
+          <button role="tab" id="terminal-tab" aria-selected="true" aria-controls="terminal">Terminal</button>
+          <button role="tab" id="logs-tab" aria-selected="false" aria-controls="logs" tabindex="-1">Logs</button>
+          <button role="tab" id="problems-tab" aria-selected="false" aria-controls="problems" tabindex="-1">Problems</button>
+        </div>
+        <div id="terminal" class="console" role="tabpanel" aria-labelledby="terminal-tab">
+          <div class="row"><button id="restart-terminal">Restart terminal</button><span>Local shell</span></div>
+          <pre id="transcript">~/NewCode $ git status --short
+ M src/main.rs</pre>
+          <form id="terminal-form"><label>~/NewCode $ <input id="command" placeholder="Simulated command" autocomplete="off"></label></form>
+        </div>
+        <div id="logs" class="body" role="tabpanel" aria-labelledby="logs-tab" tabindex="0" hidden>
+          <div class="row"><label>Component <select id="component"><option>All</option><option>Editor</option><option>Git</option><option>Codex</option><option>OpenCode</option><option>Dev Container</option><option>Docker Compose</option><option>Terminal</option><option>Addons</option></select></label><label>Severity <select id="log-level"><option>All</option><option>Error</option><option>Warn</option><option>Info</option><option>Debug</option></select></label><label>Search <input id="log-query" type="search"></label><label><input id="follow-logs" type="checkbox" checked> Follow latest</label><button id="copy-logs">Copy visible logs</button><button id="clear-logs">Clear source</button></div>
+          <ul class="list" id="log-records"></ul>
+        </div>
+        <div id="problems" class="body" role="tabpanel" aria-labelledby="problems-tab" tabindex="0" hidden>
+          <label>Filter diagnostics <input id="problem-query" type="search"></label>
+          <ul class="list"><li id="problem"><button class="file" data-file="src/main.rs" data-line="2"><span class="tag">Warning</span> Sample diagnostic · rust-analyzer · src/main.rs:2:5</button></li></ul>
+        </div>
+      </section>
+    </main>
+    <footer class="status"><span id="workspace-status">main · Local workspace</span><span id="feedback" aria-live="polite">Ready</span><button data-open="bottom" data-tab="problems">1 warning</button></footer>
+  </div>
+  <details class="review-notes">
+    <summary>Review scenarios</summary>
+    <ul>
+      <li>Edit one tab, switch to another, collapse the outline, then return to the unsaved tab. The Editor status distinguishes buffer state from Git state.</li>
+      <li>Preview a file from Explorer, pin it, open a search match, or jump from Problems. File actions and unsaved-close dialogs work on sample buffers.</li>
+      <li>Stage a sample file, reload the diff, switch to Terminal, then open Dev Container → Show logs.</li>
+      <li>Switch between Codex, OpenCode, and the workspace IA Harness. Disable a provider from Addon Manager to see its icon disappear. Background language addons have settings and diagnostics without rail icons.</li>
+      <li>The preview models editor-facing controls with sample data. Native dialogs, remote session hosting, filesystem and Git operations, real terminals, language servers, container actions, backend permissions, and persistence across launches require validation in the editor.</li>
+    </ul>
+  </details>
+</div>
+<dialog id="action-dialog" aria-labelledby="dialog-title">
+  <form method="dialog">
+    <h2 id="dialog-title"></h2><p id="dialog-details"></p>
+    <label id="dialog-field" hidden><span id="dialog-label">Name</span> <input id="dialog-value"></label>
+    <div class="row" id="dialog-buttons"></div>
+  </form>
+</dialog>
+<script>
+  const $ = id => document.getElementById(id);
+  const destinations = [
+    ['editor', 'Editor', 'm8 6-5 6 5 6m8-12 5 6-5 6m-2-14-4 16'],
+    ['explorer', 'Explorer', 'M3 6h7l2 3h9v11H3Z'],
+    ['search', 'Search', 'M15 15l6 6M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z'],
+    ['git', 'Source Control', 'M6 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0 4v10m0 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0-3c0-4 10-1 10-7m0 0a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z'],
+    ['manager', 'Addon Manager', 'M3 3h7v7H3Zm11 0h7v7h-7ZM3 14h7v7H3Zm11 0h7v7h-7Z'],
+    ['github', 'GitHub', 'M8 20c-4 1-4-2-6-2m15 4v-3a4 4 0 0 0-1-3c3 0 5-2 5-5a5 5 0 0 0-1-3c0-1 0-3-1-4l-4 2a11 11 0 0 0-6 0L5 4c-1 1-1 3-1 4a5 5 0 0 0-1 3c0 3 2 5 5 5a4 4 0 0 0-1 3v3'],
+    ['agents', 'Agents', 'M3 5h18v14H3Zm4 5h3m-3 4h7m3-4h1'],
+    ['codex', 'Codex', 'M6 4h12l4 8-4 8H6l-4-8Zm3 4-2 4 2 4m6-8 2 4-2 4'],
+    ['opencode', 'OpenCode', 'M4 4h16v16H4Zm5 5h6v6H9Z'],
+    ['harness', 'IA Harness', 'm12 2 3 7 7 3-7 3-3 7-3-7-7-3 7-3Z'],
+    ['settings', 'Settings', 'M4 6h16M4 12h16M4 18h16M8 3v6m8 0v6m-6 0v6'],
+    ['bottom', 'Bottom Panel', 'M3 4h18v16H3Zm0 11h18m-14-8 3 3-3 3m6 0h4']
+  ];
+  const rail = $('destinations');
+  const source = $('source');
+  const documents = new Map([
+    ['src/main.rs', { saved: 'mod editor;\n\nfn main() {\n    println!("Open workspace");\n}\n', before: 'fn main() {}\n', git: 'M' }],
+    ['src/editor/mobile.rs', { saved: '// Workspace navigation\npub const BREAKPOINT: f32 = 900.0;\n\npub fn is_compact(width: f32) -> bool {\n    width < BREAKPOINT\n}\n', before: 'pub const BREAKPOINT: f32 = 800.0;\n', git: 'M', staged: true }],
+    ['README.md', { saved: '# Focus Editor\n\nOpen a local workspace to get started.\n\n## Navigation\nSelect a panel from the left rail.\n', git: '' }],
+    ['notes.md', { saved: '# Design review\n', git: 'N' }],
+    ['Cargo.toml', { saved: '[package]\nname = "focus-editor"\n', git: 'U' }]
+  ]);
+  const folders = new Set(['src', 'src/editor']);
+  const gitStatus = { M: 'Modified', U: 'Conflict', N: 'Untracked', A: 'Added', '': 'Clean' };
+  const names = { rs: 'Rust', md: 'Markdown', toml: 'TOML', py: 'Python', json: 'JSON', html: 'HTML' };
+  const basename = path => path.split('/').at(-1);
+  const fileType = path => names[path.split('.').at(-1)] || 'Text';
+  const dirty = file => file.text !== file.saved;
+  const tabs = [...document.querySelectorAll('[role="tab"]')];
+  let open = ['src/main.rs', 'src/editor/mobile.rs', 'README.md'];
+  let activeFile = open[0];
+  let gitFile = activeFile;
+  let staleDiff = false;
+  let current = 'editor';
+  let createKind;
+  let dialogAction;
+  let clipboard = '';
+  let undoing = false;
+  const assistantViews = new Set(['harness', 'codex', 'opencode']);
+  const assistantState = new Map();
+  const collapsedFolders = new Set();
+  let provider = 'Codex';
+  let connection = true;
+  let githubMode = 'Issues';
+  let activeAddon = 'GitHub';
+  const drafts = new Map();
+  const assistantMessages = new Map();
+  const indentDefaults = { 'tab-width': '4', 'indent-width': '4', 'insert-spaces': true, 'auto-indent': true, 'smart-backspace': true, 'smart-tabs': false };
+  const indent = new Map();
+  const addons = new Map([
+    ['GitHub', { installed: true, enabled: true, text: 'Issues, pull requests, authentication, and repository selection.' }],
+    ['Agents', { installed: true, enabled: true, text: 'Background jobs, workspace harness selection, and execution limits.' }],
+    ['Codex', { installed: true, enabled: true, text: 'Codex App Server sessions and background workers.' }],
+    ['OpenCode', { installed: true, enabled: true, text: 'OpenCode server sessions with provider and model selection.' }],
+    ['Rust language support', { installed: true, enabled: true, text: 'Background language server · completion, diagnostics, formatting, and symbols.' }],
+    ['Python language support', { installed: false, enabled: false, text: 'Background Pyright server · completion, diagnostics, formatting, and symbols.' }]
+  ]);
+  let logs = [
+    ['09:41:05', 'Info', 'Editor', 'Workspace opened'],
+    ['09:41:06', 'Debug', 'Git', 'Refreshed working tree'],
+    ['09:41:07', 'Warn', 'Terminal', 'Sample shell restarted'],
+    ['09:41:08', 'Info', 'Dev Container', 'Connection established'],
+    ['09:41:09', 'Error', 'Docker Compose', 'Sample build failed']
+  ];
+
+  for (const file of documents.values()) Object.assign(file, { text: file.saved, undo: [], redo: [], cursor: 0 });
+
+  function element(tag, text, props = {}) {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    Object.assign(node, props);
+    return node;
+  }
+
+  function button(text, action, value, title = text) {
+    const node = element('button', text, { type: 'button', title });
+    node.dataset[action] = value;
+    return node;
+  }
+
+  function notify(message) { $('feedback').textContent = message; }
+
+  function show(id, fromRail = false) {
+    const panel = key => assistantViews.has(key) ? 'harness' : key;
+    if (current !== id) {
+      $(panel(current)).hidden = true;
+      $('create-form').hidden = true;
+    }
+    current = id;
+    $(panel(id)).hidden = false;
+    if (assistantViews.has(id)) updateHarness();
+    $('active').textContent = destinations.find(([key]) => key === id)[1];
+    $('back').hidden = id === 'editor';
+    updateRailSelection();
+    if (fromRail) rail.querySelector('[aria-current="true"]').focus();
+    else if (id === 'editor' && activeFile) source.focus();
+    else $('active').focus();
+  }
+
+  function updateRailSelection() {
+    for (const item of rail.querySelectorAll('button')) {
+      if (item.dataset.open === current) item.setAttribute('aria-current', 'true');
+      else item.removeAttribute('aria-current');
+    }
+  }
+
+  function renderRail() {
+    rail.innerHTML = destinations.filter(([id, label]) => addons.get(label)?.enabled !== false)
+      .map(([id, label, path]) => `${id === 'manager' || id === 'harness' ? '<hr>' : ''}
+        <button data-open="${id}" aria-label="${label}" title="${label}" aria-controls="${assistantViews.has(id) ? 'harness' : id}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="${path}"/></svg>
+        </button>`).join('');
+    if (!rail.querySelector(`[data-open="${current}"]`)) show('editor');
+    else updateRailSelection();
+  }
+
+  function renderFileTabs() {
+    $('file-tabs').replaceChildren(...open.map(path => {
+      const file = documents.get(path);
+      const item = element('div', '', { className: 'file-tab' + (path === activeFile ? ' active' : '') });
+      const select = button(basename(path) + (dirty(file) ? ' ●' : '') + (file.git ? ' · ' + file.git : ''), 'activateFile', path, path + (file.preview ? ' · Preview, double-click to pin' : ''));
+      if (path === activeFile) select.setAttribute('aria-current', 'true');
+      if (file.preview) select.className = 'preview-file';
+      item.append(select, button('×', 'closeFile', path, 'Close ' + basename(path)));
+      item.lastElementChild.setAttribute('aria-label', 'Close ' + basename(path));
+      return item;
+    }));
+    $('tab-results').replaceChildren(...open.filter(path => path.toLowerCase().includes($('tab-filter').value.toLowerCase()))
+      .map(path => button(path, 'activateFile', path)));
+  }
+
+  function updateCaret() {
+    const lines = source.value.slice(0, source.selectionStart).split('\n');
+    $('caret').textContent = activeFile ? `Ln ${lines.length}, Col ${lines.at(-1).length + 1} · UTF-8 · LF` : '';
+  }
+
+  function renderSymbols() {
+    const matches = [...source.value.matchAll(/^(?:\s*(?:pub\s+)?(?:fn|struct|enum|trait|const|mod)\s+(\w+)|#{1,6}\s+(.+)|\[([^\]]+)\])/gm)]
+      .map(match => [match[1] || match[2] || match[3], match.index]);
+    const query = $('symbol-query').value.toLowerCase();
+    $('symbols').replaceChildren(...matches.filter(([name]) => name.toLowerCase().includes(query))
+      .map(([name, index]) => button(name, 'symbol', index)));
+    if (!$('symbols').childElementCount) $('symbols').textContent = 'No matching symbols';
+  }
+
+  function syncSourceScroll() {
+    $('gutter').scrollTop = source.scrollTop;
+    $('syntax').scrollTop = source.scrollTop;
+    $('syntax').scrollLeft = source.scrollLeft;
+  }
+
+  function renderSyntax() {
+    const tokens = /(^#{1,6} .+$|^\[[^\]]+\]$|\b(?:pub|const|fn|let|mod|struct|enum|trait|impl|use|return|match)\b|\b\d+(?:\.\d+)?\b|"(?:[^"\\]|\\.)*"|\/\/[^\n]*$)/gm;
+    const syntax = $('syntax');
+    syntax.replaceChildren();
+    let offset = 0;
+    for (const match of source.value.matchAll(tokens)) {
+      const token = match[0];
+      syntax.append(source.value.slice(offset, match.index));
+      const kind = token.startsWith('//') ? 'comment' : /^["0-9]/.test(token) ? 'literal' : 'keyword';
+      syntax.append(element('span', token, { className: kind }));
+      offset = match.index + token.length;
+    }
+    syntax.append(source.value.slice(offset), '\n');
+    syncSourceScroll();
+  }
+
+  function renderFileStatus() {
+    const file = documents.get(activeFile);
+    const segments = activeFile?.split('/') || [];
+    $('filename').replaceChildren(...segments.flatMap((segment, index) => {
+      const parent = segments.slice(0, index + 1).join('/');
+      return index === segments.length - 1 ? [button(segment, 'showSymbols', '')]
+        : [button(segment, 'browse', parent), element('span', '/')];
+    }));
+    if (!activeFile) $('filename').textContent = 'No open file';
+    $('pin-tab').hidden = !file?.preview;
+    $('gutter').textContent = Array.from({ length: source.value.split('\n').length }, (_, index) => index + 1).join('\n');
+    renderSyntax();
+    $('dirty').textContent = !file ? '' : dirty(file) ? 'Unsaved changes' : file.preview ? 'Preview · Saved' : 'Saved';
+    $('file-git').textContent = file ? `Git · ${gitStatus[file.git]}${file.staged ? ' · Staged' : ''}` : '';
+    $('file-type').textContent = activeFile ? fileType(activeFile) + (fileType(activeFile) === 'Rust' ? ' · rust-analyzer ready' : '') : '';
+    renderFileTabs();
+    renderSymbols();
+    updateCaret();
+  }
+
+  function selectFile(path) {
+    activeFile = path;
+    const file = documents.get(path);
+    source.disabled = !file;
+    source.value = file?.text || '';
+    source.setSelectionRange(file?.cursor || 0, file?.cursor || 0);
+    renderFileStatus();
+  }
+
+  function openFile(path, preview = false, line = 0) {
+    const file = documents.get(path);
+    if (!file) return;
+    if (!open.includes(path)) {
+      const slot = preview && open.findIndex(name => documents.get(name).preview);
+      file.preview = preview;
+      if (preview && slot >= 0) open.splice(slot, 1, path);
+      else open.push(path);
+    } else if (!preview) file.preview = false;
+    selectFile(path);
+    show('editor');
+    if (line) {
+      const start = source.value.split('\n').slice(0, line - 1).join('\n').length + (line > 1 ? 1 : 0);
+      focusOffset(start);
+    }
+  }
+
+  function focusOffset(index) {
+    source.focus();
+    source.setSelectionRange(index, index);
+    source.scrollTop = Math.max(0, source.value.slice(0, index).split('\n').length - 4) * 22;
+    updateCaret();
+  }
+
+  function closeFiles(paths) {
+    const [path, ...rest] = paths;
+    if (!path) return;
+    const file = documents.get(path);
+    const finish = choice => {
+      if (choice === 'Save') saveFile(path);
+      else file.text = file.saved;
+      file.undo = [];
+      file.redo = [];
+      const index = open.indexOf(path);
+      open = open.filter(name => name !== path);
+      if (activeFile === path) selectFile(open[Math.min(index, open.length - 1)]);
+      else renderFileTabs();
+      closeFiles(rest);
+    };
+    if (dirty(file)) promptAction('Close ' + basename(path), 'This file has unsaved changes.', ['Cancel', 'Discard', 'Save'], finish);
+    else finish('Discard');
+  }
+
+  function saveFile(path = activeFile) {
+    const file = documents.get(path);
+    if (!file) return;
+    if (dirty(file)) {
+      file.saved = file.text;
+      if (!file.git) file.git = 'M';
+      staleDiff ||= gitFile === path;
+    }
+    renderFileStatus();
+    renderTree();
+    renderGit();
+    searchFiles();
+    notify('Saved ' + path + ' in the preview');
+  }
+
+  function renderTree() {
+    const tree = $('tree-root');
+    tree.replaceChildren();
+    const branches = new Map([['', tree]]);
+    const parentOf = path => path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+    for (const path of [...folders].sort()) {
+      const branch = element('details', '', { open: !collapsedFolders.has(path) });
+      const caption = element('summary', basename(path));
+      caption.dataset.folder = path;
+      branch.append(caption);
+      branch.addEventListener('toggle', () => branch.open ? collapsedFolders.delete(path) : collapsedFolders.add(path));
+      (branches.get(parentOf(path)) || tree).append(branch);
+      branches.set(path, branch);
+    }
+    for (const [path, file] of documents) {
+      const row = element('div', '', { className: 'tree-row' });
+      const entry = button(basename(path), 'file', path, path);
+      entry.className = 'file';
+      entry.dataset.preview = '';
+      row.append(entry, element('small', fileType(path)), element('span', gitStatus[file.git] + (file.staged ? ' · staged' : ''), { className: 'tag' }));
+      (branches.get(parentOf(path)) || tree).append(row);
+    }
+    const selected = $('tree-target').value;
+    $('tree-target').replaceChildren(...[...folders, ...documents.keys()].map(path => element('option', path)));
+    if (folders.has(selected) || documents.has(selected)) $('tree-target').value = selected;
+  }
+
+  function searchFiles() {
+    const query = $('query').value.trim().toLowerCase();
+    $('matches').replaceChildren();
+    for (const [path, file] of documents) {
+      const lines = file.saved.split('\n').map((text, index) => [text, index + 1])
+        .filter(([text]) => query && text.toLowerCase().includes(query));
+      if (!lines.length) continue;
+      const item = element('li', '');
+      item.append(element('strong', path));
+      for (const [text, line] of lines) {
+        const match = button(`${line}  ${text.trim()}`, 'file', path);
+        match.dataset.line = line;
+        item.append(match);
+      }
+      $('matches').append(item);
+    }
+    if (!$('matches').childElementCount) $('matches').append(element('li', query ? 'No matching lines.' : 'Enter a search term.'));
+  }
+
+  function promptAction(title, details, choices, action, field = '', value = '') {
+    const dialog = $('action-dialog');
+    $('dialog-title').textContent = title;
+    $('dialog-details').textContent = details;
+    $('dialog-field').hidden = !field;
+    $('dialog-label').textContent = field;
+    $('dialog-value').value = value;
+    $('dialog-buttons').replaceChildren(...choices.map(choice => element('button', choice, { value: choice })));
+    dialogAction = action;
+    dialog.returnValue = 'Cancel';
+    dialog.showModal();
+  }
+
+  function treeAction(action) {
+    const target = $('tree-target').value;
+    if (!target) return;
+    if (action === 'Delete') {
+      promptAction('Delete ' + target, 'This removes the sample entry and any open tabs. Folders include their contents. Unsaved changes in affected files will be discarded.', ['Cancel', 'Delete'], () => {
+        for (const path of [...documents.keys(), ...folders]) {
+          if (path !== target && !path.startsWith(target + '/')) continue;
+          documents.delete(path);
+          folders.delete(path);
+          open = open.filter(name => name !== path);
+        }
+        selectFile(open.includes(activeFile) ? activeFile : open[0]);
+        renderTree();
+        searchFiles();
+        renderGit();
+      });
+      return;
+    }
+    promptAction(action + ' ' + target, 'Change the sample workspace path and retain any open buffers.', ['Cancel', action], (_, value) => {
+      const next = action === 'Move' ? value.trim() : target.slice(0, target.length - basename(target).length) + value.trim();
+      if (!next || folders.has(next) || documents.has(next) || next.startsWith(target + '/')) return notify('Choose an unused destination');
+      for (const path of [...documents.keys(), ...folders]) {
+        if (path !== target && !path.startsWith(target + '/')) continue;
+        const updated = next + path.slice(target.length);
+        if (documents.has(path)) {
+          documents.set(updated, documents.get(path));
+          documents.delete(path);
+        }
+        if (folders.delete(path)) folders.add(updated);
+        open = open.map(name => name === path ? updated : name);
+        if (activeFile === path) activeFile = updated;
+        if (gitFile === path) gitFile = updated;
+      }
+      selectFile(activeFile);
+      renderTree();
+      searchFiles();
+      renderGit();
+    }, action === 'Move' ? 'Destination path' : 'New name', action === 'Rename' ? basename(target) : '');
+  }
+
+  function renderGit() {
+    $('git-groups').replaceChildren();
+    const groups = [
+      ['Conflicts', file => file.git === 'U'],
+      ['Staged Changes', file => file.staged],
+      ['Changes', file => file.git === 'M' && !file.staged],
+      ['Untracked', file => file.git === 'N' && !file.staged]
+    ];
+    for (const [label, matches] of groups) {
+      const paths = [...documents].filter(([, file]) => matches(file));
+      if (!paths.length) continue;
+      const group = element('details', '', { open: true, className: 'card stack' });
+      group.append(element('summary', label));
+      if (label !== 'Conflicts') group.append(button(label === 'Staged Changes' ? 'Unstage group' : 'Stage group', 'stageGroup', label));
+      const list = element('ul', '', { className: 'list' });
+      for (const [path, file] of paths) {
+        const row = element('li', '', { className: 'row' });
+        const status = file.git === 'N' && file.staged ? 'A' : file.git;
+        const counts = `+${file.saved.trimEnd().split('\n').length}  -${file.before ? file.before.trimEnd().split('\n').length : 0}`;
+        row.append(element('span', status, { className: 'tag', title: gitStatus[status] }), button(path, 'diff', path), element('span', counts, { className: 'plus' }));
+        if (file.git !== 'U') row.append(button(file.staged ? 'Unstage' : 'Stage', 'stage', path));
+        list.append(row);
+      }
+      group.append(list);
+      $('git-groups').append(group);
+    }
+    if (!$('git-groups').childElementCount) $('git-groups').textContent = 'Working tree clean';
+    const file = documents.get(gitFile);
+    $('diff-title').textContent = file ? gitFile : 'Select a file to compare';
+    $('diff-before').textContent = 'Before\n' + (file?.before || '—');
+    $('diff-after').textContent = 'After\n' + (file?.saved || '—');
+    $('diff-note').textContent = staleDiff ? 'Review is stale. Reload diff to change hunks.' : file?.staged ? 'Staged' : 'Working-tree snapshot';
+    $('stage-hunk').textContent = file?.staged ? 'Unstage hunk' : 'Stage hunk';
+    $('stage-hunk').disabled = staleDiff || !file?.before || file.git !== 'M';
+    const values = [...documents.values()];
+    $('commit-status').textContent = values.some(file => file.git === 'U') ? 'Resolve conflicts before committing.' :
+      values.some(file => file.staged) ? 'Only staged content will be committed.' : 'Stage files to commit.';
+  }
+
+  function stage(path, wholeFile = true) {
+    const file = documents.get(path);
+    if (!file || file.git === 'U') return;
+    file.staged = !file.staged;
+    staleDiff ||= gitFile === path && wholeFile;
+    renderGit();
+    renderTree();
+    renderFileStatus();
+  }
+
+  function renderAddons() {
+    const query = $('addon-query').value.toLowerCase();
+    const installed = $('addon-catalog').value === 'Installed';
+    const items = [...addons].filter(([name, addon]) => addon.installed === installed && name.toLowerCase().includes(query));
+    $('addon-list').replaceChildren(...items.map(([name, addon]) => {
+      const item = element('li', '', { className: 'row' });
+      item.append(button(name, 'addon', name), element('small', addon.installed ? addon.enabled ? 'Enabled' : 'Disabled' : 'Available'));
+      return item;
+    }));
+    if (!items.length) $('addon-list').append(element('li', 'No matching addons'));
+    const addon = addons.get(activeAddon);
+    $('addon-title').textContent = activeAddon;
+    $('addon-description').textContent = addon.text;
+    $('other-addon-enable').hidden = ['GitHub', 'Agents'].includes(activeAddon);
+    $('addon-enabled').checked = addon.enabled;
+    $('addon-enabled').disabled = !addon.installed;
+  }
+
+  function renderGithub() {
+    const key = $('repo').value + '/' + githubMode;
+    $('github-item').textContent = githubMode === 'Issues' ? '#150 Redefine UI' : '#149 Update workspace tabs';
+    $('github-title').textContent = $('github-item').textContent;
+    $('github-description').textContent = githubMode === 'Issues' ? 'One workspace view per destination, with quick access from the left rail.' : 'Preserve open tab order and refresh file metadata.';
+    $('issues-view').setAttribute('aria-pressed', githubMode === 'Issues');
+    $('pulls-view').setAttribute('aria-pressed', githubMode === 'Pull requests');
+    $('issue').hidden = !$('github-item').textContent.toLowerCase().includes($('issue-query').value.toLowerCase());
+    $('github-draft').value = drafts.get(key) || '';
+  }
+
+  function visibleLogs() {
+    return logs.filter(row =>
+      ($('component').value === 'All' || row[2] === $('component').value) &&
+      ($('log-level').value === 'All' || row[1] === $('log-level').value) &&
+      row.join(' ').toLowerCase().includes($('log-query').value.toLowerCase()));
+  }
+
+  function renderLogs() {
+    $('log-records').replaceChildren(...visibleLogs().map(row => element('li', row.join(' · '))));
+    if (!$('log-records').childElementCount) $('log-records').append(element('li', 'No matching log records.'));
+    if ($('follow-logs').checked) $('logs').scrollTop = $('logs').scrollHeight;
+  }
+
+  function selectTab(selected) {
+    for (const tab of tabs) {
+      const active = tab === selected;
+      tab.setAttribute('aria-selected', active);
+      tab.tabIndex = active ? 0 : -1;
+      $(tab.getAttribute('aria-controls')).hidden = !active;
+    }
+  }
+
+  function setBuffer(text) {
+    source.value = text;
+    source.dispatchEvent(new Event('input'));
+  }
+
+  function findMatch(direction) {
+    const needle = $('find-query').value.toLowerCase();
+    const text = source.value.toLowerCase();
+    const matches = [];
+    if (needle) for (let index = text.indexOf(needle); index >= 0; index = text.indexOf(needle, index + needle.length)) matches.push(index);
+    const match = direction > 0 ? matches.find(index => index >= source.selectionEnd) ?? matches[0]
+      : matches.findLast(index => index < source.selectionStart) ?? matches.at(-1);
+    $('find-count').textContent = matches.length ? `${matches.indexOf(match) + 1} of ${matches.length}` : 'No matches';
+    if (match !== undefined) source.setSelectionRange(match, match + needle.length);
+  }
+
+  function editorAction(action) {
+    if (!activeFile) return;
+    const file = documents.get(activeFile);
+    if (action === 'save') return saveFile();
+    show('editor');
+    if (action === 'find') {
+      $('find-form').hidden = false;
+      $('find-query').focus();
+    } else if (action === 'undo' || action === 'redo') {
+      const history = file[action];
+      if (!history.length) return;
+      file[action === 'undo' ? 'redo' : 'undo'].push(file.text);
+      undoing = true;
+      setBuffer(history.pop());
+      undoing = false;
+    } else if (action === 'selectAll') source.select();
+    else if (['cut', 'copy', 'paste'].includes(action)) {
+      if (action !== 'paste') clipboard = source.value.slice(source.selectionStart, source.selectionEnd);
+      if (action === 'copy') return notify('Copied selection in the preview');
+      source.setRangeText(action === 'cut' ? '' : clipboard, source.selectionStart, source.selectionEnd, 'end');
+      source.dispatchEvent(new Event('input'));
+    } else if (['format', 'spaces', 'tabs'].includes(action)) {
+      const width = Math.min(256, Math.max(1, Number($('tab-width').value) || 4));
+      const leading = new RegExp('^ {' + width + '}', 'gm');
+      setBuffer(action === 'tabs' ? source.value.replace(leading, '\t') : action === 'spaces' ? source.value.replace(/^\t+/gm, match => ' '.repeat(match.length * width)) : source.value.replace(/[ \t]+$/gm, '').trimEnd() + '\n');
+    } else if (action === 'complete') {
+      promptAction('Completion', 'Insert a sample Rust completion at the caret.', ['Cancel', 'println!'], choice => {
+        source.setRangeText(choice, source.selectionStart, source.selectionEnd, 'end');
+        source.dispatchEvent(new Event('input'));
+      });
+    } else if (action === 'external') {
+      promptAction('File changed on disk', 'Review the sample external change. Reload replaces the editor buffer.', ['Cancel', 'Keep editor buffer', 'Reload file'], choice => {
+        if (choice === 'Reload file') {
+          file.saved += '\n// Sample external change\n';
+          setBuffer(file.saved);
+          searchFiles();
+        } else notify('Kept the editor buffer');
+      });
+    } else if (['definition', 'references', 'type'].includes(action)) {
+      promptAction({ definition: 'Go to definition', references: 'Find references', type: 'Go to type definition' }[action], 'Sample language-server result', ['Cancel', 'src/editor/mobile.rs:2'], () => openFile('src/editor/mobile.rs', false, 2));
+    }
+  }
+
+  function updateHarness() {
+    const name = current === 'codex' ? 'Codex' : current === 'opencode' ? 'OpenCode' : $('harness-selection').value;
+    if (name !== provider) {
+      assistantState.set(provider, {
+        sessions: [...$('session').options].map(option => option.value), session: $('session').value,
+        connection, mode: $('assistant-mode').selectedIndex
+      });
+      const saved = assistantState.get(name);
+      $('session').replaceChildren(...(saved?.sessions || ['Workspace navigation', 'Previous session']).map(value => element('option', value)));
+      $('session').value = saved?.session || 'Workspace navigation';
+      $('session-title').textContent = $('session').value;
+      $('assistant-mode').selectedIndex = saved?.mode || 0;
+      connection = saved?.connection ?? true;
+      provider = name;
+    }
+    $('assistant-connection').textContent = connection ? 'Stop' : 'Start';
+    $('assistant-state').textContent = connection ? 'Ready' : 'Stopped';
+    $('assistant-go').disabled = !connection;
+    const usable = name !== 'None' && addons.get(name)?.enabled;
+    $('harness-name').textContent = name + ' · Workspace session';
+    $('harness-name').hidden = $('composer').hidden = !usable;
+    $('no-harness').hidden = usable;
+    $('usage').textContent = name === 'OpenCode' ? 'Token and cost usage · Account quotas unavailable' : 'Context and account limits · sample usage';
+    $('assistant-mode').options[1].textContent = name === 'OpenCode' ? 'Build' : 'Default';
+    $('assistant-draft').value = drafts.get(name + '/' + $('session').value) || '';
+    const messages = assistantMessages.get(name + '/' + $('session').value) || [];
+    $('messages').replaceChildren(...messages.map(text => element('li', text)));
+    $('messages').hidden = !messages.length;
+  }
+
+  function indentKey() { return $('indent-scope').value + '/' + $('indent-type').value; }
+  function updateIndent() {
+    const values = { ...indentDefaults, ...indent.get('Global/All file types'), ...indent.get('Workspace/All file types'), ...indent.get(indentKey()) };
+    for (const [id, value] of Object.entries(values)) $(id)[typeof value === 'boolean' ? 'checked' : 'value'] = value;
+    $('indent-status').textContent = (values['insert-spaces'] ? 'Spaces: ' : 'Tabs: ') + values['tab-width'];
+    source.style.tabSize = $('syntax').style.tabSize = values['tab-width'];
+  }
+
+  function appendResponse(list, text) {
+    if (list === 'messages') {
+      const key = provider + '/' + $('session').value;
+      assistantMessages.set(key, [...(assistantMessages.get(key) || []), text]);
+    }
+    $(list).append(element('li', text));
+    $(list).hidden = false;
+  }
+
+  document.addEventListener('click', event => {
+    const control = event.target.closest('button');
+    if (!control) return;
+    const data = control.dataset;
+    const toolbar = control.closest('.top details');
+    if (toolbar) toolbar.open = false;
+    if (data.open) {
+      show(data.open, rail.contains(control));
+      if (Object.hasOwn(data, 'log')) {
+        $('component').value = 'Dev Container';
+        renderLogs();
+        selectTab($('logs-tab'));
+      }
+      if (data.tab) selectTab($(data.tab + '-tab'));
+    }
+    if (control.getAttribute('role') === 'tab') selectTab(control);
+    if (data.file) openFile(data.file, Object.hasOwn(data, 'preview'), Number(data.line));
+    if (data.activateFile) {
+      selectFile(data.activateFile);
+      $('open-files').open = false;
+      source.focus();
+    }
+    if (data.closeFile) closeFiles([data.closeFile]);
+    if (Object.hasOwn(data, 'showSymbols')) {
+      if ($('outline').hidden) $('outline-toggle').click();
+      $('symbol-query').focus();
+    }
+    if (data.browse) {
+      collapsedFolders.delete(data.browse);
+      show('explorer');
+      renderTree();
+      $('tree-target').value = data.browse;
+    }
+    if (data.symbol !== undefined) focusOffset(Number(data.symbol));
+    if (data.editor) editorAction(data.editor);
+    if (data.demo) notify(data.demo);
+    if (data.container) {
+      $('container-status').textContent = data.container;
+      $('workspace-status').textContent = 'main · ' + data.container;
+      logs.push(['09:42:00', 'Info', 'Dev Container', data.container]);
+      renderLogs();
+    }
+    if (data.create) {
+      createKind = data.create;
+      $('create-form').hidden = false;
+      $('create-label').textContent = 'New ' + createKind;
+      $('create-name').value = '';
+      $('create-name').focus();
+    }
+    if (data.tree) treeAction(data.tree);
+    if (data.diff) {
+      gitFile = data.diff;
+      staleDiff = false;
+      renderGit();
+    }
+    if (data.stage) stage(data.stage);
+    if (data.stageGroup) {
+      for (const [path, file] of documents) {
+        if (data.stageGroup === 'Staged Changes' ? file.staged : !file.staged && file.git === (data.stageGroup === 'Changes' ? 'M' : 'N')) stage(path);
+      }
+    }
+    if (data.addon) { activeAddon = data.addon; renderAddons(); }
+    if (data.addonAction) {
+      const addon = addons.get(activeAddon);
+      if (data.addonAction === 'Uninstall') promptAction('Uninstall ' + activeAddon, 'Sample addon data will be retained.', ['Cancel', 'Uninstall'], () => {
+        setAddonEnabled(activeAddon, false);
+        addon.installed = false;
+        renderAddons();
+      });
+      else if (data.addonAction === 'Install') { addon.installed = true; setAddonEnabled(activeAddon, true); }
+      else notify(activeAddon + ' · ' + data.addonAction + ' simulated');
+    }
+    if (data.job) $('job-state').textContent = data.job;
+    if (data.copy) { clipboard = data.copy; notify('Copied in the preview'); }
+    if (data.dialog) promptAction(data.dialog, 'Enter a sample value to review the dialog. Changes are local to this preview.', ['Cancel', 'Apply'], (_, value) => {
+      if (data.dialog === 'Open workspace' && value.trim()) $('workspace-label').textContent = value.trim();
+      if (data.dialog === 'Open file' && documents.has(value)) openFile(value);
+      if (data.dialog === 'Edit GitHub item' && value.trim()) $('github-title').textContent = value.trim();
+      notify(data.dialog + ' · sample action');
+    }, data.dialog.includes('credentials') ? 'Sample token' : 'Value');
+  });
+
+  document.addEventListener('keydown', event => {
+    const key = event.key.toLowerCase();
+    if ($('action-dialog').open) return;
+    if (event.altKey && key === 'm') {
+      event.preventDefault();
+      rail.querySelector('[aria-current="true"]').focus();
+      return;
+    }
+    if (key === 'escape' && rail.contains(event.target)) {
+      event.preventDefault();
+      if (current === 'editor' && activeFile) source.focus();
+      else $('active').focus();
+      return;
+    }
+    if ((event.ctrlKey || event.metaKey) && current === 'editor' && ['s', 'f', 'w'].includes(key)) {
+      event.preventDefault();
+      if (key === 'w') closeFiles(activeFile ? [activeFile] : []);
+      else editorAction(key === 's' ? 'save' : 'find');
+      return;
+    }
+    if (event.target === source && (key === 'f12' || (event.ctrlKey && key === ' '))) {
+      event.preventDefault();
+      editorAction(key === ' ' ? 'complete' : event.shiftKey ? 'references' : event.ctrlKey ? 'type' : 'definition');
+      return;
+    }
+    if (event.target === source && key === 'tab' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault();
+      const width = Math.min(256, Math.max(1, Number($('tab-width').value) || 4));
+      const selected = source.value.slice(source.selectionStart, source.selectionEnd);
+      if (event.shiftKey || selected.includes('\n')) {
+        const start = source.value.lastIndexOf('\n', source.selectionStart - 1) + 1;
+        const endLine = source.value.indexOf('\n', source.selectionEnd);
+        const end = endLine < 0 ? source.value.length : endLine;
+        const body = source.value.slice(start, end);
+        const unindent = new RegExp('^(?: {1,' + width + '}|\\t)', 'gm');
+        const indent = $('insert-spaces').checked ? ' '.repeat(width) : '\t';
+        source.setRangeText(event.shiftKey ? body.replace(unindent, '') : body.replace(/^/gm, indent), start, end, 'select');
+      } else {
+        const column = source.selectionStart - source.value.lastIndexOf('\n', source.selectionStart - 1) - 1;
+        source.setRangeText($('insert-spaces').checked ? ' '.repeat(width - column % width) : '\t', source.selectionStart, source.selectionEnd, 'end');
+      }
+      source.dispatchEvent(new Event('input'));
+      return;
+    }
+    if (event.target === source && (event.ctrlKey || event.metaKey) && key === 'z') {
+      event.preventDefault();
+      editorAction(event.shiftKey ? 'redo' : 'undo');
+      return;
+    }
+    if (event.target === $('assistant-draft') && event.ctrlKey && key === 'enter') {
+      event.preventDefault();
+      $('assistant-form').requestSubmit();
+      return;
+    }
+    if (event.target.dataset.diff && event.code === 'Space') {
+      event.preventDefault();
+      stage(event.target.dataset.diff);
+      return;
+    }
+    if (event.target === $('assistant-draft') && key === 'tab' && !event.ctrlKey && !event.metaKey && !$('assistant-draft').value) {
+      event.preventDefault();
+      $('assistant-mode').selectedIndex = 1 - $('assistant-mode').selectedIndex;
+      return;
+    }
+    if (key === 'escape' && !$('find-form').hidden && current === 'editor') $('find-close').click();
+    if (key === 'escape' && !$('create-form').hidden) $('cancel-create').click();
+    const group = rail.contains(event.target) ? [...rail.querySelectorAll('button')] : tabs.includes(event.target) ? tabs : [];
+    if (!group.length) return;
+    const arrows = group === tabs ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown'];
+    const index = group.indexOf(event.target);
+    const positions = { [arrows[0]]: index - 1, [arrows[1]]: index + 1, Home: 0, End: group.length - 1 };
+    if (!Object.hasOwn(positions, event.key)) return;
+    event.preventDefault();
+    const next = group[(positions[event.key] + group.length) % group.length];
+    if (group === tabs) selectTab(next);
+    next.focus();
+  });
+
+  document.addEventListener('dblclick', event => {
+    const target = event.target.closest('[data-preview], [data-activate-file], [data-diff]');
+    if (!target) return;
+    if (target.dataset.diff) stage(target.dataset.diff);
+    else openFile(target.dataset.file || target.dataset.activateFile);
+  });
+
+  document.addEventListener('contextmenu', event => {
+    const target = event.target.closest('[data-preview], [data-activate-file], [data-diff], [data-folder]');
+    if (!target) return;
+    event.preventDefault();
+    if (target.dataset.activateFile) {
+      const path = target.dataset.activateFile;
+      promptAction(basename(path), 'Choose which open tabs to close.', ['Cancel', 'Close file', 'Close others', 'Close all'], choice =>
+        closeFiles(choice === 'Close file' ? [path] : choice === 'Close others' ? open.filter(name => name !== path) : [...open]));
+    } else if (target.dataset.diff) {
+      const path = target.dataset.diff;
+      const file = documents.get(path);
+      const choices = ['Cancel', 'Open file'];
+      if (file.git !== 'U') choices.push(file.staged ? 'Unstage' : 'Stage');
+      promptAction(path, gitStatus[file.git], choices, choice => choice === 'Open file' ? openFile(path) : stage(path));
+    } else {
+      const path = target.dataset.file || target.dataset.folder;
+      $('tree-target').value = path;
+      promptAction(path, 'File actions', ['Cancel', 'Rename', 'Move', 'Delete'], treeAction);
+    }
+  });
+
+  $('action-dialog').addEventListener('close', () => {
+    const choice = $('action-dialog').returnValue;
+    if (choice && choice !== 'Cancel') dialogAction?.(choice, $('dialog-value').value);
+  });
+  source.addEventListener('input', () => {
+    const file = documents.get(activeFile);
+    if (!file) return;
+    if (!undoing && file.text !== source.value) {
+      file.undo.push(file.text);
+      file.redo = [];
+    }
+    file.text = source.value;
+    file.preview = false;
+    renderFileStatus();
+  });
+  for (const name of ['click', 'keyup', 'select']) source.addEventListener(name, () => {
+    if (activeFile) documents.get(activeFile).cursor = source.selectionStart;
+    updateCaret();
+  });
+  source.addEventListener('scroll', syncSourceScroll);
+  $('pin-tab').onclick = () => openFile(activeFile);
+  $('check-updates').onclick = () => { $('update-status').textContent = 'Sample editor is up to date'; };
+  $('toggle-github-state').onclick = () => { $('github-state').textContent = $('github-state').textContent === 'Open' ? 'Closed' : 'Open'; };
+  $('load-github').onclick = () => notify('All sample results loaded');
+  $('show-finished').onchange = () => { $('finished-job').hidden = !$('show-finished').checked; };
+  $('pause-jobs').onchange = () => notify($('pause-jobs').checked ? 'Sample queue paused' : 'Sample queue resumed');
+  $('outline-toggle').addEventListener('click', () => {
+    const outline = $('outline');
+    outline.hidden = !outline.hidden;
+    $('outline-toggle').setAttribute('aria-expanded', !outline.hidden);
+    $('outline-toggle').textContent = outline.hidden ? 'Show outline' : 'Hide outline';
+  });
+  $('symbol-query').addEventListener('input', renderSymbols);
+  $('tab-filter').addEventListener('input', renderFileTabs);
+  $('find-form').addEventListener('submit', event => { event.preventDefault(); findMatch(1); });
+  $('find-query').addEventListener('input', () => findMatch(1));
+  $('find-prev').addEventListener('click', () => findMatch(-1));
+  $('find-close').addEventListener('click', () => { $('find-form').hidden = true; source.focus(); });
+  $('query').addEventListener('input', searchFiles);
+  $('cancel-create').addEventListener('click', () => { $('create-form').hidden = true; });
+  $('create-form').addEventListener('focusout', event => {
+    if (event.relatedTarget && !$('create-form').contains(event.relatedTarget)) $('create-form').hidden = true;
+  });
+  $('create-form').addEventListener('submit', event => {
+    event.preventDefault();
+    const name = $('create-name').value.trim();
+    const parent = activeFile?.includes('/') ? activeFile.slice(0, activeFile.lastIndexOf('/') + 1) : '';
+    const path = parent + name;
+    if (!name || /[/\\]/.test(name) || name === '.' || name === '..' || documents.has(path) || folders.has(path)) return notify('Enter a unique name without slashes');
+    if (createKind === 'folder') folders.add(path);
+    else documents.set(path, { saved: '', text: '', git: 'N', undo: [], redo: [], cursor: 0 });
+    $('create-form').hidden = true;
+    renderTree();
+    renderGit();
+    if (createKind === 'file') openFile(path);
+  });
+  $('reload-diff').onclick = () => { staleDiff = false; renderGit(); };
+  $('stage-hunk').onclick = () => stage(gitFile, false);
+  $('diff-open').onclick = () => openFile(gitFile);
+  $('commit-form').addEventListener('submit', event => {
+    event.preventDefault();
+    const values = [...documents.values()];
+    if (values.some(file => file.git === 'U') || !values.some(file => file.staged)) return notify($('commit-status').textContent);
+    for (const file of values.filter(file => file.staged)) { file.staged = false; file.git = ''; file.before = file.saved; }
+    $('commit-message').value = '';
+    notify('Created a sample commit');
+    renderGit();
+    renderTree();
+    renderFileStatus();
+  });
+  function setAddonEnabled(name, enabled) {
+    addons.get(name).enabled = enabled;
+    if (name === 'GitHub') $('github-enabled').checked = enabled;
+    if (name === 'Agents') $('agents-enabled').checked = enabled;
+    renderRail();
+    renderAddons();
+    updateHarness();
+  }
+  $('github-enabled').onchange = () => setAddonEnabled('GitHub', $('github-enabled').checked);
+  $('agents-enabled').onchange = () => setAddonEnabled('Agents', $('agents-enabled').checked);
+  $('addon-enabled').onchange = () => setAddonEnabled(activeAddon, $('addon-enabled').checked);
+  $('addon-query').oninput = renderAddons;
+  $('addon-catalog').onchange = renderAddons;
+  $('repo').onchange = renderGithub;
+  $('issue-query').oninput = renderGithub;
+  $('issues-view').onclick = () => { githubMode = 'Issues'; renderGithub(); };
+  $('pulls-view').onclick = () => { githubMode = 'Pull requests'; renderGithub(); };
+  $('github-item').onclick = () => { $('github-detail').hidden = !$('github-detail').hidden; };
+  $('github-draft').oninput = () => drafts.set($('repo').value + '/' + githubMode, $('github-draft').value);
+  $('github-comment').onsubmit = event => {
+    event.preventDefault();
+    if (!$('github-draft').value.trim()) return;
+    appendResponse('comments', $('github-draft').value);
+    $('github-draft').value = '';
+    $('github-draft').dispatchEvent(new Event('input'));
+  };
+  $('harness-selection').onchange = updateHarness;
+  $('assistant-draft').oninput = () => drafts.set(provider + '/' + $('session').value, $('assistant-draft').value);
+  $('session').onchange = () => { $('session-title').textContent = $('session').value; updateHarness(); };
+  $('new-session').onclick = () => {
+    const option = element('option', 'Session ' + ($('session').length + 1));
+    $('session').append(option);
+    $('session').value = option.value;
+    $('session').dispatchEvent(new Event('change'));
+  };
+  $('assistant-connection').onclick = () => {
+    connection = !connection;
+    $('assistant-connection').textContent = connection ? 'Stop' : 'Start';
+    $('assistant-state').textContent = connection ? 'Ready' : 'Stopped';
+    $('assistant-go').disabled = !connection;
+  };
+  $('assistant-interrupt').onclick = () => { if (connection) $('assistant-state').textContent = 'Interrupted'; };
+  $('assistant-go').onclick = () => {
+    $('assistant-mode').selectedIndex = 1;
+    appendResponse('messages', 'You · Go');
+    appendResponse('messages', 'Assistant · Sample implementation turn');
+  };
+  $('assistant-form').onsubmit = event => {
+    event.preventDefault();
+    const draft = $('assistant-draft');
+    if (!connection || !draft.value.trim()) return;
+    appendResponse('messages', 'You · ' + draft.value);
+    appendResponse('messages', 'Assistant · Sample response recorded for this preview');
+    draft.value = '';
+    draft.dispatchEvent(new Event('input'));
+    $('assistant-state').textContent = 'Turn complete';
+  };
+  $('appearance').onchange = () => { document.documentElement.dataset.theme = $('appearance').value; };
+  $('indent-scope').onchange = $('indent-type').onchange = updateIndent;
+  for (const [id, value] of Object.entries(indentDefaults)) $(id).onchange = () => {
+    const overrides = indent.get(indentKey()) || {};
+    overrides[id] = $(id)[typeof value === 'boolean' ? 'checked' : 'value'];
+    indent.set(indentKey(), overrides);
+    updateIndent();
+  };
+  $('reset-indent').onclick = () => { indent.delete(indentKey()); updateIndent(); };
+  $('component').onchange = $('log-level').onchange = $('log-query').oninput = renderLogs;
+  $('copy-logs').onclick = () => { clipboard = visibleLogs().map(row => row.join(' · ')).join('\n'); notify('Copied visible logs in the preview'); };
+  $('clear-logs').onclick = () => {
+    logs = logs.filter(row => $('component').value !== 'All' && row[2] !== $('component').value);
+    renderLogs();
+  };
+  $('problem-query').oninput = () => {
+    $('problem').hidden = !$('problem').textContent.toLowerCase().includes($('problem-query').value.toLowerCase());
+  };
+  $('restart-terminal').onclick = () => { $('transcript').textContent = '[Sample shell restarted]'; };
+  $('terminal-form').onsubmit = event => {
+    event.preventDefault();
+    const command = $('command');
+    if (!command.value.trim()) return;
+    $('transcript').textContent += `\n~/NewCode $ ${command.value}\n[Simulated input]`;
+    command.value = '';
+    $('terminal').scrollTop = $('terminal').scrollHeight;
+  };
+
+  renderRail();
+  selectFile(activeFile);
+  renderTree();
+  searchFiles();
+  renderGit();
+  renderAddons();
+  renderGithub();
+  renderLogs();
+  updateHarness();
+  updateIndent();
+</script>
+</html>

@@ -10,6 +10,7 @@ pub(crate) struct Arguments {
     pub(crate) help: bool,
     pub(crate) ui: bool,
     pub(crate) headless: bool,
+    pub(crate) panels: bool,
     pub(crate) level: Option<log::LevelFilter>,
     pub(crate) workspace: Option<PathBuf>,
     pub(crate) attachment_request: Option<crate::dev_container::attachment::Request>,
@@ -23,6 +24,7 @@ impl Default for Arguments {
             help: false,
             ui: true,
             headless: false,
+            panels: false,
             level: None,
             workspace: None,
             attachment_request: None,
@@ -42,6 +44,7 @@ Options:
   --headless               Workspace session without a local window; requires a workspace
   --attach-container NAME  Attach to an already running container
   --container-workspace DIR  Absolute folder inside that container; host bind mount required
+  --panels                 Try the single-panel workspace layout for this launch
   --foreground             Stay attached to the launching terminal
   --no-addon ID            Suppress an addon for this launch; repeatable
   --log-level LEVEL        trace, debug, info, warn, error, or off
@@ -91,6 +94,10 @@ impl Arguments {
                     "Server mode moved to focus-editor-server; run focus-editor-server instead"
                         .into(),
                 );
+            }
+            if !positional && arg == "--panels" {
+                result.panels = true;
+                continue;
             }
             if !positional && (arg == "--version" || arg == "-V") {
                 result.version = true;

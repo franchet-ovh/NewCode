@@ -42,7 +42,7 @@ impl EditorApp {
 
     fn open_find(&mut self, ctx: &egui::Context) {
         self.find_open = true;
-        if super::mobile::is_compact(ctx.viewport_rect().width()) {
+        if self.single_panel_layout(ctx.viewport_rect().width()) {
             self.select_mobile_panel(super::mobile::MobilePanel::Editor, ctx);
         }
         ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("find_in_file_query")));
@@ -254,7 +254,7 @@ impl EditorApp {
         theme::menu_button(ui, "Updates", |ui| self.updates.menu(ui));
         if self.addons.take_manager_request() {
             self.sidebar_mode = SidebarMode::AddonManager;
-            if super::mobile::is_compact(ctx.viewport_rect().width()) {
+            if self.single_panel_layout(ctx.viewport_rect().width()) {
                 self.select_mobile_panel(super::mobile::MobilePanel::Manager, ctx);
             }
         }
@@ -268,7 +268,7 @@ impl EditorApp {
         {
             self.bottom_tab = super::logs::Tab::Logs;
             self.logs.source = Some(crate::logging::session::Source::DevContainer);
-            if super::mobile::is_compact(ctx.viewport_rect().width()) {
+            if self.single_panel_layout(ctx.viewport_rect().width()) {
                 self.select_mobile_panel(super::mobile::MobilePanel::Logs, ctx);
             }
         }
@@ -402,6 +402,9 @@ impl EditorApp {
         if self.document_active() {
             if self.document_preview(ui, opened_find) {
                 return;
+            }
+            if self.panels {
+                self.panel_file_status(ui);
             }
             self.navigation_row(ui);
             self.find_bar(ui, ctx, opened_find);
