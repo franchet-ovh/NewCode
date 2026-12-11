@@ -235,6 +235,17 @@ pub fn paint_icon(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
         );
     };
     match icon {
+        Icon::Settings => {
+            painter.circle_stroke(p(10., 10.), rect.width() * 0.13, stroke);
+            let teeth = (0..32)
+                .map(|point| {
+                    let angle = (point as f32 - 0.5) * std::f32::consts::TAU / 32.0;
+                    let radius = if matches!(point % 4, 0 | 1) { 8.5 } else { 6.5 };
+                    p(10.0 + angle.cos() * radius, 10.0 + angle.sin() * radius)
+                })
+                .collect();
+            painter.add(egui::Shape::closed_line(teeth, stroke));
+        }
         Icon::Preview => {
             line(&[
                 (1., 10.),
