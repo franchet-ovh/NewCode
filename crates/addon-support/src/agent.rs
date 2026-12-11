@@ -18,7 +18,7 @@ pub fn job_id(owner: &str, key: &str) -> String {
 }
 
 pub fn issue_key<'a>(owner: &str, key: &'a str) -> &'a str {
-    if owner == "github" {
+    if focus_addon_sdk::ISSUE_PROVIDERS.contains(&owner) {
         key.strip_suffix(":plan").unwrap_or(key)
     } else {
         key
@@ -176,9 +176,11 @@ pub fn scrub(text: &str, secret: Option<&str>) -> String {
     let mut text = text.to_owned();
     if let Some(secret) = secret.filter(|s| !s.is_empty()) {
         text = text.replace(secret, "[redacted]");
-        let basic =
-            base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{secret}"));
-        text = text.replace(&basic, "[redacted]");
+        for user in ["x-access-token", "oauth2"] {
+            let basic =
+                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{secret}"));
+            text = text.replace(&basic, "[redacted]");
+        }
     }
     for secret in std::env::vars_os().filter_map(|(key, value)| {
         let key = key.to_string_lossy().to_ascii_uppercase();

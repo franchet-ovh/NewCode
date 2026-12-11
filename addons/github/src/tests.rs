@@ -42,6 +42,7 @@ fn text(value: &str) -> ServiceReply {
 fn repo() -> Repo {
     Repo {
         remote: "origin".into(),
+        instance: String::new(),
         owner: "owner".into(),
         name: "project".into(),
     }
@@ -694,6 +695,7 @@ fn changing_repository_invalidates_the_old_lifecycle_check() {
     let mut app = app();
     app.repos.push(Repo {
         remote: "fork".into(),
+        instance: String::new(),
         owner: "contributor".into(),
         ..repo()
     });

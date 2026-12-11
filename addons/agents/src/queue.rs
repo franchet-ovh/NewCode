@@ -86,6 +86,7 @@ impl Queue {
 
     pub fn candidate(
         &mut self,
+        owner: &str,
         request_service: impl Fn(Service) -> Receiver<ServiceReply>,
         jobs: &crate::jobs::Manager,
     ) -> Option<AgentRequest> {
@@ -112,7 +113,7 @@ impl Queue {
         }
         if self.prepared.as_ref().is_some_and(|request| {
             jobs.records
-                .contains_key(&agent::job_id("github", &request.key))
+                .contains_key(&agent::job_id(owner, &request.key))
         }) {
             self.dispatched();
         }
@@ -122,7 +123,7 @@ impl Queue {
         self.pending.retain(|request| {
             !jobs
                 .records
-                .contains_key(&agent::job_id("github", &request.key))
+                .contains_key(&agent::job_id(owner, &request.key))
         });
         if let Some(request) = self.pending.front() {
             self.preparing = Some(request_service(Service::PrepareGithubIssue {
@@ -237,13 +238,13 @@ mod tests {
         assert!(queue.pending().is_empty());
         assert!(!queue.poll(host));
         assert_eq!(queue.pending().len(), 2);
-        assert!(queue.candidate(host, &jobs).is_none());
+        assert!(queue.candidate("github", host, &jobs).is_none());
         assert_eq!(*calls.borrow(), ["page 0", "page 50"]);
 
         jobs.records.clear();
         for key in ["owner/repo#2", "owner/repo#1:plan"] {
-            assert!(queue.candidate(host, &jobs).is_none());
-            assert_eq!(queue.candidate(host, &jobs).unwrap().key, key);
+            assert!(queue.candidate("github", host, &jobs).is_none());
+            assert_eq!(queue.candidate("github", host, &jobs).unwrap().key, key);
             queue.dispatched();
         }
         assert!(queue.pending().is_empty());
@@ -270,7 +271,7 @@ mod tests {
         assert_eq!(queue.error.as_deref(), Some("Connection reset"));
         assert!(
             queue
-                .candidate(|_| unreachable!(), &Default::default())
+                .candidate("github", |_| unreachable!(), &Default::default())
                 .is_none()
         );
         queue.refresh(true);

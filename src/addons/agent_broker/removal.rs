@@ -37,14 +37,22 @@ pub(in crate::addons) fn delete_issue(
     group: &str,
     workspace: Option<&Path>,
     harnesses: &Harnesses,
-    github: Option<&Manifest>,
+    pruning_sources: Option<&[Manifest]>,
 ) -> Result<bool, String> {
-    let should_delete = |record: &AgentRecord| match github {
-        Some(manifest) if record.owner == "github" => {
-            services::github_issue_closed(manifest, issue_key(&record.owner, &record.request.key))
+    let should_delete = |record: &AgentRecord| {
+        let Some(sources) = pruning_sources else {
+            return Ok(true);
+        };
+        let manifest = sources
+            .iter()
+            .find(|manifest| manifest.id == record.owner)
+            .ok_or("Issue provider unavailable")?;
+        let key = issue_key(&record.owner, &record.request.key);
+        match record.owner.as_str() {
+            "github" => services::github_issue_closed(manifest, key),
+            "gitlab" => services::gitlab_issue_closed(manifest, key),
+            _ => Err("Unsupported issue provider".into()),
         }
-        Some(_) => Err("Only GitHub issues can be checked for closure".into()),
-        None => Ok(true),
     };
     let delete_sessions = |record: &AgentRecord, sessions| {
         let harness = &record.request.assistant;
@@ -105,7 +113,7 @@ pub(in crate::addons) fn delete_issue(
         id,
         group,
         workspace,
-        github.is_some(),
+        pruning_sources.is_some(),
         should_delete,
         delete_sessions,
     )
@@ -150,7 +158,7 @@ fn delete_issue_with(
         return Err("Agent job belongs to another issue".into());
     }
     let mut keys = vec![key.to_owned()];
-    if owner == "github" {
+    if focus_addon_sdk::ISSUE_PROVIDERS.contains(&owner.as_str()) {
         keys.push(format!("{key}:plan"));
     }
     let ids: BTreeMap<_, _> = keys
@@ -202,7 +210,10 @@ fn delete_issue_with(
     let mut worktree = None;
     for record in &records {
         if !record.worktree.as_os_str().is_empty() {
-            if worktree.is_some() || (owner == "github" && record.id != group) {
+            if worktree.is_some()
+                || (focus_addon_sdk::ISSUE_PROVIDERS.contains(&owner.as_str())
+                    && record.id != group)
+            {
                 return Err("Unexpected worktree for the issue".into());
             }
             let candidate = Worktree::prepare(root, record, workspace)?;

@@ -11,16 +11,75 @@ use std::{
 };
 
 pub(super) fn entry(manifest: &Manifest) -> Result<keyring::Entry, String> {
-    let credential = manifest
-        .credential
-        .as_ref()
-        .ok_or("This addon does not declare credentials")?;
+    let origin = credential_origin(manifest)?;
+
     keyring::Entry::new(
         &format!("focus-editor.addon.{}", manifest.id),
-        &credential.origin,
+        origin.as_str(),
     )
     .map_err(|_| "The OS credential store is unavailable or locked. Unlock it and retry.".into())
 }
+pub(super) fn credential_origin(manifest: &Manifest) -> Result<String, String> {
+    let spec = manifest
+        .credential
+        .as_ref()
+        .ok_or("This addon does not declare credentials")?;
+    if manifest.id != "gitlab" {
+        return Ok(spec.origin.clone());
+    }
+    let raw = focus_addon_sdk::gitlab_origin_setting();
+    let url = reqwest::Url::parse(&raw).map_err(|_| "Invalid FOCUS_GITLAB_ORIGIN")?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err("FOCUS_GITLAB_ORIGIN must be an HTTPS origin".into());
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+pub(super) fn gitlab_issue_closed(manifest: &Manifest, key: &str) -> Result<bool, String> {
+    let (project, iid) = key.rsplit_once('#').ok_or("Invalid GitLab issue key")?;
+    let origin = credential_origin(manifest)?;
+    let project = project
+        .strip_prefix(&format!("{origin}/"))
+        .ok_or("GitLab instance changed")?;
+    if project.split('/').count() < 2
+        || project.split('/').any(|part| {
+            matches!(part, "" | "." | "..")
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+    {
+        return Err("Invalid GitLab project path".into());
+    }
+    let iid = iid
+        .parse::<u64>()
+        .ok()
+        .filter(|id| *id != 0)
+        .ok_or("Invalid GitLab issue IID")?;
+    let project = project.replace('/', "%2F");
+    let reply = http(
+        manifest,
+        "GET",
+        &format!("{origin}/api/v4/projects/{project}/issues/{iid}"),
+        None,
+        true,
+    );
+    let response: serde_json::Value =
+        serde_json::from_str(&reply.result()?).map_err(|_| "Invalid GitLab issue response")?;
+    match (response["iid"].as_u64(), response["state"].as_str()) {
+        (Some(id), Some("closed")) if id == iid => Ok(true),
+        (Some(id), Some("opened")) if id == iid => Ok(false),
+        _ => Err("Invalid GitLab issue response".into()),
+    }
+}
+
 fn token(manifest: &Manifest) -> Option<String> {
     entry(manifest).ok()?.get_password().ok()
 }
@@ -39,6 +98,9 @@ pub(super) fn execute(
         | Service::AgentFetch { .. }
         | Service::CancelAgentFetch { .. }
         | Service::GithubQueue { .. }
+        | Service::GitlabQueue { .. }
+        | Service::SyncGitlabWorkflow
+        | Service::PrepareGitlabIssue { .. }
         | Service::SyncGithubWorkflow
         | Service::PrepareGithubIssue { .. }
         | Service::AgentTaskSummary
@@ -73,7 +135,9 @@ pub(super) fn execute(
                 .env_remove("GH_DEBUG");
             let secret = if credential {
                 match &manifest.credential {
-                    Some(spec) if program == spec.program => token(manifest),
+                    Some(spec) if manifest.id != "gitlab" && program == spec.program => {
+                        token(manifest)
+                    }
                     _ => {
                         return ServiceReply::error(
                             "credential_scope",
@@ -192,12 +256,8 @@ fn http(
             return Err("Requests require HTTPS without credentials in the URL".into());
         }
         let secret = if credential {
-            let spec = manifest
-                .credential
-                .as_ref()
-                .ok_or("No credential origin declared")?;
-            let origin =
-                reqwest::Url::parse(&spec.origin).map_err(|_| "Invalid credential origin")?;
+            let origin = reqwest::Url::parse(&credential_origin(manifest)?)
+                .map_err(|_| "Invalid credential origin")?;
             if url.origin() != origin.origin() {
                 return Err("Credential destination does not match the addon manifest".into());
             }
@@ -215,7 +275,14 @@ fn http(
             .header("User-Agent", "focus-editor-addons/1")
             .header("Accept", "application/json");
         if let Some(secret) = &secret {
-            request = request.bearer_auth(secret);
+            request = if manifest.id == "gitlab" {
+                let mut header = reqwest::header::HeaderValue::from_str(secret)
+                    .map_err(|_| "Invalid GitLab token")?;
+                header.set_sensitive(true);
+                request.header("PRIVATE-TOKEN", header)
+            } else {
+                request.bearer_auth(secret)
+            };
         }
         if let Some(body) = body {
             request = request.json(&body);

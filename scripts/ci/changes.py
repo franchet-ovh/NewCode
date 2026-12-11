@@ -60,6 +60,21 @@ def select(paths, root=ROOT):
         else:
             affected.update(manifests)
             tooling = True
+    # Addons can share a Cargo library supplied by another addon.
+    pending = {manifests[component].resolve() for component in affected}
+    for component, manifest in manifests.items():
+        if component in affected:
+            continue
+        dependencies = local_dependencies(manifest)
+        visited = set()
+        while dependencies:
+            dependency = dependencies.pop()
+            if dependency in pending:
+                affected.add(component)
+                break
+            if dependency not in visited and dependency.is_file():
+                visited.add(dependency)
+                dependencies.update(local_dependencies(dependency))
     return sorted(affected), tooling
 
 

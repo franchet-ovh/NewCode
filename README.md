@@ -307,6 +307,20 @@ python3 scripts/addons.py --release --addon opencode --install
 
 All addon installations share the directory beside logs. Omitted addons are not required by the editor. The SDK's `panel = "right"` capability is available to any addon; simple panels use native declarative widgets, and richer panels can use the optional shared surface runner. See [the UI addon helper](crates/addon-support/README.md).
 
+The GitLab addon provides the same issue and review workflow using GitLab issues and
+merge requests. Open **Manage connection** in GitLab and save an access token with
+`api` and `write_repository` scopes. GitLab.com is the default. For a self-managed
+instance, launch the editor with `FOCUS_GITLAB_ORIGIN=https://gitlab.example.com`
+using the instance's HTTPS origin and port, if needed. The addon matches the configured
+origin to the workspace's Git remotes, including nested groups, and uses an origin-specific
+OS keyring entry. HTTPS Git operations use the saved token. SSH remotes use the host's Git
+and SSH configuration.
+
+With Agents enabled, GitLab uses the same `ai:ready`, `ai:validated`, and
+`ai:automerge` labels and shares the workspace's worker limit and harness setting.
+GitLab's approval and pipeline rules govern merge requests, including merge trains
+when the project enables them.
+
 The GitHub icon opens **Issues** and **Pull requests** for the active workspace's GitHub.com remotes, preferring `origin`. Select a repository, filter loaded items, load more results, or open Markdown details. The panel provides:
 
 - **Create issue branch & checkout** (`gcmr`): links an `issue-N` branch to its issue, with editable base/name and explicit existing-branch reuse.
