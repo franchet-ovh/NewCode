@@ -1,5 +1,5 @@
 name: macOS release checks
-description: Native macOS toolchains, formatting, tests, and release builds
+description: Native macOS toolchains, formatting, Clippy, tests, and release builds
 inputs:
   target:
     description: Native Rust target triple
@@ -38,7 +38,7 @@ runs:
       run: |
         export PATH="$HOME/.cargo/bin:$PATH"
         echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-        rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt
+        rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt --component clippy
         rustup default "$RUST_VERSION"
         host=$(rustc -vV | sed -n 's/^host: //p')
         if [ "$host" != "$TARGET" ]; then
@@ -76,6 +76,14 @@ runs:
     - name: Check formatting
       shell: bash
       run: cargo fmt --check --manifest-path "${{ steps.project.outputs.path }}/Cargo.toml"
+    - name: Run Clippy
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        PROJECT: ${{ steps.project.outputs.path }}
+      run: |
+        cargo clippy --locked --all-targets --manifest-path "$PROJECT/Cargo.toml" \
+          --target-dir "$GITHUB_WORKSPACE/target" --target "$TARGET"
     - name: Compile tests (20 minute limit)
       shell: bash
       env:
