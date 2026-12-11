@@ -140,6 +140,133 @@ fn source_frame(ctx: &egui::Context, app: &mut EditorApp) -> egui::FullOutput {
 }
 
 #[test]
+fn current_line_tracks_input_and_paints_behind_source_overlays() {
+    use egui::text::{CCursor, CCursorRange};
+
+    for appearance in [theme::Appearance::Light, theme::Appearance::Dark] {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, appearance);
+        let colors = theme::preset(appearance).colors;
+        let tint = colors.editor.lerp_to_gamma(colors.selection, 0.3);
+        let mut app = test_app();
+        app.buffer = format!("{}\nmatch\n", "x".repeat(200));
+        app.find_open = true;
+        app.find_query = "match".into();
+        app.find_active = Some(0);
+        let id = app.editor_id();
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        app.set_source_cursor(&ctx, CCursorRange::one(CCursor::new(2)));
+
+        let check = |output: &egui::FullOutput, buffer: &str, row_index: usize| {
+            let (index, highlight, rect) = output
+                .shapes
+                .iter()
+                .enumerate()
+                .find_map(|(index, clipped)| match &clipped.shape {
+                    egui::Shape::Rect(rect) if rect.fill == tint => Some((index, clipped, rect)),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(rect.rect.left(), highlight.clip_rect.left());
+            assert_eq!(rect.rect.right(), highlight.clip_rect.right());
+            assert!(rect.rect.left() >= ctx.read_response(id.with("gutter")).unwrap().rect.right());
+            if buffer.is_empty() {
+                let number = text_shapes(output)
+                    .into_iter()
+                    .find(|text| text.galley.job.text == "1")
+                    .unwrap();
+                assert_eq!(rect.rect.top(), number.pos.y);
+                assert_eq!(
+                    rect.rect.height(),
+                    theme::preset(appearance).metrics.editor_line_height
+                );
+                return None;
+            }
+            let (text_index, source) = output
+                .shapes
+                .iter()
+                .enumerate()
+                .find_map(|(index, clipped)| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == buffer => {
+                        Some((index, text))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let row = &source.galley.rows[row_index];
+            assert!(index < text_index);
+            assert_eq!(rect.rect.top(), source.pos.y + row.min_y());
+            assert_eq!(rect.rect.bottom(), source.pos.y + row.max_y());
+            Some(source.galley.clone())
+        };
+        check(&source_frame(&ctx, &mut app), &app.buffer, 0);
+
+        let modifiers = egui::Modifiers::SHIFT;
+        let output = crate::test_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(340.0, 600.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            },
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| app.text_view(ui, &ctx));
+            },
+        );
+        let galley = check(&output, &app.buffer, 1).unwrap();
+        assert!(!app.source_cursor(&ctx).unwrap().is_empty());
+        assert!(
+            galley
+                .job
+                .sections
+                .iter()
+                .any(|section| { section.format.background == colors.accent_soft })
+        );
+        assert!(
+            galley.rows[1]
+                .row
+                .visuals
+                .mesh
+                .vertices
+                .iter()
+                .any(|vertex| { vertex.color == colors.selection })
+        );
+
+        let selection = app.source_cursor(&ctx).unwrap();
+        app.columns = Some(super::super::column_selection::ColumnSelection::from_drag(
+            &galley,
+            egui::vec2(0.0, galley.rows[1].rect().center().y),
+            egui::vec2(20.0, galley.rows[0].rect().center().y),
+        ));
+        check(&source_frame(&ctx, &mut app), &app.buffer, 0);
+        app.clear_columns();
+        app.set_source_cursor(&ctx, selection);
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("find_in_file_query")));
+        let scroll = ctx
+            .data(|data| data.get_temp::<egui::Id>(id.with("scroll_state_id")))
+            .unwrap();
+        let mut state = egui::scroll_area::State::load(&ctx, scroll).unwrap();
+        state.offset.x = 160.0;
+        state.store(&ctx, scroll);
+        check(&source_frame(&ctx, &mut app), &app.buffer, 1);
+        app.set_source_cursor(&ctx, CCursorRange::one(CCursor::new(app.buffer.len())));
+        check(&source_frame(&ctx, &mut app), &app.buffer, 2);
+        app.buffer.clear();
+        app.set_source_cursor(&ctx, CCursorRange::one(CCursor::new(0)));
+        check(&source_frame(&ctx, &mut app), &app.buffer, 0);
+    }
+}
+
+#[test]
 fn source_layout_is_rebuilt_when_display_scale_changes() {
     let ctx = egui::Context::default();
     theme::apply(&ctx, crate::ui_theme::Appearance::Light);
