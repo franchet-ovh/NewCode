@@ -357,6 +357,8 @@ impl Terminal {
                     Err(_) => break,
                 }
             }
+            // Publish the disconnect before waking the editor to poll it.
+            drop(tx);
             repaint_ctx.request_repaint();
         }));
         Ok(terminal)
