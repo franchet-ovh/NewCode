@@ -243,6 +243,9 @@ impl App {
         } else {
             record.status = "completed".into();
             record.message = "Waiting to retry publication".into();
+            if !automatic && record.request.metadata["rebase_repair_attempts"].is_u64() {
+                record.request.metadata["rebase_repair_attempts"] = serde_json::json!(0);
+            }
         }
         record.diagnostic = None;
         record.failure = None;

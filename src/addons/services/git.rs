@@ -134,6 +134,7 @@ fn publish_rebased(
     remote: &str,
     branch: &str,
     base: &str,
+    conflict: &mut Option<focus_addon_sdk::AgentRebaseConflict>,
 ) -> Result<String, String> {
     let base_ref = format!("refs/heads/{base}");
     git(workspace, None, &["check-ref-format", &base_ref])?;
@@ -191,6 +192,7 @@ fn publish_rebased(
         None,
         &["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
     )?;
+    let original_head = git(workspace, None, &["rev-parse", "HEAD"])?;
     if let Err(error) = git(
         workspace,
         None,
@@ -204,7 +206,14 @@ fn publish_rebased(
     ) {
         let recovery = git_state_exists(workspace, REBASE_STATE).and_then(|in_progress| {
             if in_progress {
+                let unmerged = git(workspace, None, &["ls-files", "--unmerged"]);
                 git(workspace, None, &["rebase", "--abort"])?;
+                if unmerged.is_ok_and(|files| !files.is_empty()) {
+                    *conflict = Some(focus_addon_sdk::AgentRebaseConflict {
+                        original_head: original_head.trim().into(),
+                        base_commit: base_commit.trim().into(),
+                    });
+                }
             }
             Ok(())
         });
@@ -253,6 +262,7 @@ pub(in crate::addons) fn execute_for_branch(
     expected_branch: Option<&str>,
     fingerprint: Option<&str>,
 ) -> ServiceReply {
+    let mut conflict = None;
     let perform = || -> Result<String, String> {
         let _lease = if operation.mutation() {
             Some(crate::repository_jobs::acquire(workspace)?)
@@ -332,7 +342,7 @@ pub(in crate::addons) fn execute_for_branch(
                     return Err("Rebased publication requires a validated agent worktree".into());
                 }
                 // Keep the push under this lease because rebasing can change the fingerprint.
-                publish_rebased(manifest, workspace, &remote, &branch, &base)
+                publish_rebased(manifest, workspace, &remote, &branch, &base, &mut conflict)
             }
             GitOperation::RemoveWorktree { expected } => {
                 if expected_branch.is_none() || runtime.is_some() {
@@ -523,7 +533,13 @@ pub(in crate::addons) fn execute_for_branch(
             }
         }
     };
-    perform()
+    let result = perform();
+    if let Some(conflict) = conflict
+        && let Ok(output) = serde_json::to_string(&conflict)
+    {
+        return ServiceReply::error(focus_addon_sdk::AGENT_REBASE_CONFLICT, output);
+    }
+    result
         .map(ServiceReply::success)
         .unwrap_or_else(|e| ServiceReply::error("git", e))
 }
@@ -730,11 +746,12 @@ mod publication_tests {
                     assert_eq!(pushed.unwrap().trim(), head);
                 }
                 "conflict" => {
-                    assert!(
-                        !reply.ok && reply.output.contains("Could not rebase"),
-                        "{}",
-                        reply.output
-                    );
+                    assert!(!reply.ok);
+                    assert_eq!(reply.code, focus_addon_sdk::AGENT_REBASE_CONFLICT);
+                    let conflict: focus_addon_sdk::AgentRebaseConflict =
+                        serde_json::from_str(&reply.output).unwrap();
+                    assert_eq!(conflict.original_head, original);
+                    assert_eq!(conflict.base_commit, base);
                     assert_eq!(head, original);
                     assert_eq!(
                         std::fs::read_to_string(worktree.join("base")).unwrap(),

@@ -4,8 +4,9 @@ use crate::{
     api::{Host, segment, string},
 };
 use focus_addon_sdk::{
-    Action, AgentFailure, AgentRecord, AgentRequest, AssistantCapabilities, AssistantSelection,
-    AssistantSession, GitOperation, GithubQueuePage, Service,
+    AGENT_REBASE_CONFLICT, Action, AgentCheckpoint, AgentFailure, AgentRebaseConflict, AgentRecord,
+    AgentRequest, AssistantCapabilities, AssistantSelection, AssistantSession, GitOperation,
+    GithubQueuePage, Service,
 };
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -14,6 +15,23 @@ pub(crate) fn has_label(issue: &serde_json::Value, name: &str) -> bool {
     issue["labels"]
         .as_array()
         .is_some_and(|labels| labels.iter().any(|label| label["name"] == name))
+}
+
+fn legacy_publication_conflict(record: &AgentRecord) -> bool {
+    record.status == "blocked"
+        && record.pr_url.is_none()
+        && record.request.metadata["repair"] != true
+        && record
+            .result
+            .as_ref()
+            .is_some_and(|result| result.status == "ready")
+        && record
+            .message
+            .starts_with("Publication stopped: Could not rebase onto ")
+        && record.message.contains("could not apply ")
+        && !record
+            .message
+            .contains("Could not confirm or abort the rebase")
 }
 pub(crate) fn same_repo_pr(pr: &Value, repo: &Repo) -> bool {
     let slug = repo.slug();
@@ -257,6 +275,20 @@ impl App {
     }
 
     fn publish_agent(&mut self, host: &mut impl Host, record: &AgentRecord) -> Result<(), String> {
+        if record.request.metadata["rebase_repair_pending"] == true {
+            let mut request = record.request.clone();
+            request.retry = true;
+            return match self.start_issue_job(host, request) {
+                Ok(_) => Ok(()),
+                Err(error)
+                    if error.starts_with("Maximum parallel tasks reached")
+                        || error.starts_with("This addon is in use") =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(format!("Could not resume conflict resolution: {error}")),
+            };
+        }
         let result = record
             .result
             .as_ref()
@@ -426,15 +458,41 @@ impl App {
                 record.pr_url.clone(),
             );
         }
-        self.agent_git(
-            host,
-            record,
-            GitOperation::PublishRebased {
-                remote: record.request.remote.clone(),
-                branch: branch.clone(),
-                base: base.into(),
+        let publication = host.service(
+            self.context.generation,
+            Service::AgentGit {
+                id: record.id.clone(),
+                operation: GitOperation::PublishRebased {
+                    remote: record.request.remote.clone(),
+                    branch: branch.clone(),
+                    base: base.into(),
+                },
             },
         )?;
+        if !publication.ok && publication.code == AGENT_REBASE_CONFLICT {
+            let conflict: AgentRebaseConflict =
+                serde_json::from_str(&publication.output).map_err(|error| error.to_string())?;
+            if record.request.metadata["rebase_repair_attempts"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 3
+            {
+                return Err("The base still conflicts after three automatic recovery attempts. Inspect the retained worktree and retry explicitly.".into());
+            }
+            return self.checkpoint(
+                host,
+                record,
+                "completed",
+                "Waiting for Agents to resolve rebase conflicts",
+                AgentCheckpoint::RebaseConflict {
+                    attempt: record.request.metadata["workflow_attempt"]
+                        .as_u64()
+                        .unwrap_or(0),
+                    conflict,
+                },
+            );
+        }
+        publication.result()?;
         let body = format!(
             "{}\n\nValidation:\n{}\n\nCloses #{number}\n\nAgent session: {}",
             result.body.trim(),
@@ -482,7 +540,9 @@ impl App {
         let jobs = self.tracked_jobs(host)?;
         let mut publication_finished = false;
         for record in jobs.iter().filter(|r| {
-            r.owner == "github" && matches!(r.status.as_str(), "completed" | "publishing")
+            r.owner == "github"
+                && (matches!(r.status.as_str(), "completed" | "publishing")
+                    || legacy_publication_conflict(r))
         }) {
             if record
                 .result
