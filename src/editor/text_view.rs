@@ -18,6 +18,7 @@ pub(super) struct EditorLayoutCache {
     galley: Option<Arc<egui::Galley>>,
     colors: Option<theme::Colors>,
     font: Option<FontId>,
+    text_options: Option<egui::epaint::text::TextOptions>,
     line_height: f32,
     tab_size: usize,
 }
@@ -52,6 +53,8 @@ impl EditorApp {
             let colors = theme::colors(ui);
             let font = TextStyle::Monospace.resolve(ui.style());
             let line_height = theme::metrics(ui).editor_line_height;
+            // Glyph coordinates belong to the atlas built for these options.
+            let text_options = ui.fonts(|fonts| *fonts.options());
             {
                 let cached = layout_cache.lock().unwrap();
                 if cached.text == source
@@ -60,6 +63,7 @@ impl EditorApp {
                     && cached.active_match == find_active
                     && cached.colors == Some(colors)
                     && cached.font.as_ref() == Some(&font)
+                    && cached.text_options == Some(text_options)
                     && cached.line_height == line_height
                     && cached.tab_size == tab_size
                 {
@@ -91,6 +95,7 @@ impl EditorApp {
             cached.galley = Some(galley.clone());
             cached.colors = Some(colors);
             cached.font = Some(font);
+            cached.text_options = Some(text_options);
             cached.line_height = line_height;
             cached.tab_size = tab_size;
             galley

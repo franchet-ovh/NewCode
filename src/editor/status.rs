@@ -176,7 +176,7 @@ impl EditorApp {
     fn status_action(&mut self, action: Action, ctx: &egui::Context, compact: bool) {
         match action {
             Action::Git => {
-                if compact {
+                if compact || self.panels {
                     self.select_mobile_panel(mobile::MobilePanel::Git, ctx);
                 } else {
                     self.sidebar_mode = SidebarMode::Git;
@@ -193,7 +193,7 @@ impl EditorApp {
             Action::Logs => {
                 self.logs.show_diagnostics();
                 self.bottom_tab = Tab::Logs;
-                if compact {
+                if compact || self.panels {
                     self.select_mobile_panel(mobile::MobilePanel::Logs, ctx);
                 }
             }

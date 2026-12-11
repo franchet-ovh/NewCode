@@ -49,6 +49,34 @@ impl Addons {
         ui.add(button.selected(selected))
     }
 
+    pub fn rail_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: &str,
+        label: &str,
+        selected: bool,
+    ) -> egui::Response {
+        let icon = self
+            .entries
+            .iter_mut()
+            .find(|addon| addon.manifest.id == id)
+            .and_then(|addon| {
+                addon.load_icon(ui.ctx());
+                addon.icon.as_ref()
+            });
+        if let Some(icon) = icon {
+            theme::image_nav_button_with_backing(
+                ui,
+                icon,
+                selected,
+                label,
+                Some(egui::Color32::from_rgb(39, 51, 64)),
+            )
+        } else {
+            theme::nav_button(ui, theme::Icon::Addons, selected, label)
+        }
+    }
+
     pub fn panel_entries(&self) -> Vec<(String, String, focus_addon_sdk::Panel)> {
         self.entries
             .iter()

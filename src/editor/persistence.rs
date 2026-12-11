@@ -284,6 +284,10 @@ impl EditorApp {
             super::SidebarMode::Explorer
         };
         self.bottom_tab = Default::default();
+        if self.panels {
+            self.mobile = Default::default();
+            self.mobile.was_compact = true;
+        }
         self.logs = Default::default();
         self.reveal_active_tab = true;
         *self.editor_layout_cache.lock().unwrap() = Default::default();

@@ -580,3 +580,53 @@ fn settings_appearance_persists_and_reports_write_failure() {
     assert_eq!(app.settings.appearance, theme::Appearance::Linen);
     assert!(app.status.starts_with("Could not save appearance"));
 }
+
+#[test]
+fn opt_in_panels_switch_from_the_rail_and_retain_the_view_across_resize() {
+    let ctx = egui::Context::default();
+    crate::ui_theme::apply(&ctx, crate::ui_theme::Appearance::Light);
+    let mut app = test_app();
+    app.panels = true;
+    let desktop = egui::vec2(1280.0, 800.0);
+    let phone = egui::vec2(390.0, 700.0);
+    let draft = app.buffer.clone();
+    let output = frame(&mut app, &ctx, desktop, vec![]);
+    let status = text_position(&output, "Unsaved changes").unwrap();
+    assert!(status.x > 40.0);
+    let outline = text_position(&output, "Hide outline").unwrap();
+    click_at_size(&mut app, &ctx, desktop, outline);
+    let output = frame(&mut app, &ctx, desktop, vec![]);
+    assert!(text_position(&output, "Show outline").is_some());
+    assert!(text_position(&output, "File outline").is_none());
+
+    let metrics = crate::ui_theme::current(&ctx).metrics;
+    let rail = |row: f32| {
+        egui::pos2(
+            metrics.activity_width / 2.0,
+            metrics.toolbar_height + 32.0 + metrics.activity_width * (row + 0.5),
+        )
+    };
+    click_at_size(&mut app, &ctx, desktop, rail(7.0));
+    assert_eq!(app.mobile.panel, Some(MobilePanel::Settings));
+    let output = frame(&mut app, &ctx, phone, vec![]);
+    assert!(text_position(&output, "Nord Light").is_some());
+    assert!(text_position(&output, "println!").is_none());
+    assert!(!app.mobile.drawer_open);
+
+    app.select_mobile_panel(MobilePanel::Harness, &ctx);
+    let output = frame(&mut app, &ctx, desktop, vec![]);
+    assert!(text_position(&output, "Open Addon Manager").is_some());
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new("show_dev_container_logs"), true));
+    frame(&mut app, &ctx, desktop, vec![]);
+    assert_eq!(app.mobile.panel, Some(MobilePanel::Logs));
+    assert_eq!(
+        app.logs.source,
+        Some(crate::logging::session::Source::DevContainer)
+    );
+    app.select_mobile_panel(MobilePanel::RightAddon("unavailable".into()), &ctx);
+    let output = frame(&mut app, &ctx, phone, vec![]);
+    assert_eq!(app.mobile.panel, Some(MobilePanel::Editor));
+    assert!(text_position(&output, "println!").is_some());
+    assert_eq!(app.buffer, draft);
+    assert!(app.dirty);
+}

@@ -285,6 +285,35 @@ fn source_layout_is_rebuilt_when_display_scale_changes() {
 }
 
 #[test]
+fn source_layout_is_rebuilt_when_the_font_atlas_changes_at_the_same_scale() {
+    let ctx = egui::Context::default();
+    theme::apply(&ctx, crate::ui_theme::Appearance::Light);
+    let mut app = test_app();
+    let mut previous = None;
+    for limit in [2048, 4096] {
+        let output = crate::test_frame(
+            &ctx,
+            egui::RawInput {
+                max_texture_side: Some(limit),
+                ..Default::default()
+            },
+            |root| app.document_panel(root, false),
+        );
+        let galley = text_shapes(&output)
+            .into_iter()
+            .find(|shape| shape.galley.job.text == app.buffer)
+            .unwrap()
+            .galley
+            .clone();
+        if let Some(old) = previous {
+            assert!(!std::sync::Arc::ptr_eq(&old, &galley));
+            assert_eq!(old.pixels_per_point, galley.pixels_per_point);
+        }
+        previous = Some(galley);
+    }
+}
+
+#[test]
 fn editor_gutter_stays_fixed_and_aligned_when_source_scrolls() {
     let ctx = egui::Context::default();
     theme::apply(&ctx, crate::ui_theme::Appearance::Light);

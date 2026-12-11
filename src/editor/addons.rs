@@ -74,7 +74,7 @@ impl EditorApp {
             ctx,
             self.dirty || !self.unsaved_files.is_empty(),
             self.sidebar_mode == super::SidebarMode::Addon
-                && (!super::mobile::is_compact(ctx.viewport_rect().width())
+                && (!self.single_panel_layout(ctx.viewport_rect().width())
                     || (!self.mobile.drawer_open
                         && matches!(
                             self.mobile.panel,

@@ -636,13 +636,17 @@ impl Addons {
         });
     }
 
+    pub fn take_assistant_reveal(&mut self) -> Option<String> {
+        self.assistants.reveal.take()
+    }
+
     pub fn right_panel(
         &mut self,
         root: &mut egui::Ui,
         width: &mut f32,
         selected: &mut Option<String>,
     ) {
-        if let Some(id) = self.assistants.reveal.take() {
+        if let Some(id) = self.take_assistant_reveal() {
             *selected = Some(id);
         }
         let available: Vec<_> = self

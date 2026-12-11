@@ -91,6 +91,7 @@ pub(crate) struct EditorApp {
     status: String,
     sidebar_mode: SidebarMode,
     mobile: mobile::MobileState,
+    panels: bool,
     git_ui: crate::git_ui::GitUi,
     addons: crate::addons::Addons,
     updates: crate::updates::Updates,
@@ -210,6 +211,7 @@ impl EditorApp {
             status: "Ready".into(),
             sidebar_mode: SidebarMode::Explorer,
             mobile: Default::default(),
+            panels: arguments.panels,
             git_ui: crate::git_ui::GitUi::default(),
             addons,
             updates: crate::updates::Updates::new(),
@@ -321,7 +323,7 @@ impl EditorApp {
             .background_tick(self.settings.workspace.as_deref(), runtime.as_ref(), ctx);
         self.cancel_creation_for_workspace_change();
         self.refresh_indentation();
-        let compact = mobile::is_compact(ctx.viewport_rect().width());
+        let compact = self.single_panel_layout(ctx.viewport_rect().width());
         if compact {
             self.mobile_layout(root, opened_find);
         } else {
@@ -371,7 +373,7 @@ impl EditorApp {
 }
 impl eframe::App for EditorApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        let compact = mobile::is_compact(
+        let compact = self.single_panel_layout(
             raw.screen_rect
                 .unwrap_or_else(|| ctx.viewport_rect())
                 .width(),
