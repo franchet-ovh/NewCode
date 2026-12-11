@@ -314,7 +314,7 @@ impl Manager {
         self.startup_issues = self
             .records
             .values()
-            .filter(|record| record.owner == "github")
+            .filter(|record| focus_addon_sdk::ISSUE_PROVIDERS.contains(&record.owner.as_str()))
             .map(|record| (issue_group(record), record.id.clone()))
             .collect();
         let (sender, events) = mpsc::channel();
@@ -455,17 +455,13 @@ impl Manager {
         let Some(host) = &self.host else {
             return;
         };
-        if !self
-            .environment
-            .sources
-            .iter()
-            .any(|source| source.id == "github")
-        {
-            self.startup_issues.clear();
-            return;
-        }
         while let Some((group, id)) = self.startup_issues.pop_first() {
             if let Some(record) = self.records.get(&id)
+                && self
+                    .environment
+                    .sources
+                    .iter()
+                    .any(|source| source.id == record.owner)
                 && self.can_delete(record)
             {
                 let key = services::issue_key(&record.owner, &record.request.key).to_owned();
@@ -488,11 +484,12 @@ impl Manager {
     ) -> Result<AgentRecord, String> {
         let root = self.load()?;
         let mut workspace = workspace;
-        let reply_id = if owner == "github" && request.retry {
-            request.metadata["resume_reply_id"].as_u64()
-        } else {
-            None
-        };
+        let reply_id =
+            if focus_addon_sdk::ISSUE_PROVIDERS.contains(&owner.as_str()) && request.retry {
+                request.metadata["resume_reply_id"].as_u64()
+            } else {
+                None
+            };
         let id = services::job_id(&owner, &request.key);
         ensure_issue_available(&root, &owner, &request.key)?;
         let job_file = root.join("jobs").join(&id).join("job.json");
@@ -597,7 +594,7 @@ impl Manager {
             .get(&id)
             .and_then(|r| r.pr_url.clone())
             .or_else(|| request.metadata["pr_url"].as_str().map(str::to_owned));
-        if owner == "github" {
+        if focus_addon_sdk::ISSUE_PROVIDERS.contains(&owner.as_str()) {
             let attempt = self
                 .records
                 .get(&id)
@@ -848,7 +845,7 @@ impl Manager {
         }
         match checkpoint {
             Some(AgentCheckpoint::RebaseConflict { attempt, conflict })
-                if owner == "github"
+                if focus_addon_sdk::ISSUE_PROVIDERS.contains(&owner)
                     && self.publishing.contains_key(id)
                     && record.status == "publishing"
                     && status == "completed"
@@ -878,7 +875,7 @@ impl Manager {
                 metadata["rebase_repair_fingerprint"] = serde_json::json!(fingerprint);
             }
             Some(checkpoint)
-                if owner == "github"
+                if focus_addon_sdk::ISSUE_PROVIDERS.contains(&owner)
                     && record
                         .result
                         .as_ref()

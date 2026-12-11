@@ -17,6 +17,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 struct App {
     jobs: jobs::Manager,
     queue: queue::Queue,
+    gitlab_queue: queue::Queue,
     recovery: recovery::Recovery,
     context: focus_addon_sdk::Context,
     host: Option<Host>,
@@ -120,8 +121,10 @@ impl App {
         if self.jobs.environment.selected != environment.selected {
             eprintln!("INFO Configured harness: {}", environment.selected);
         }
-        let source_enabled =
-            |env: &AgentEnvironment| env.sources.iter().any(|source| source.id == "github");
+        let sources = |env: &AgentEnvironment| {
+            focus_addon_sdk::ISSUE_PROVIDERS
+                .map(|owner| env.sources.iter().any(|source| source.id == owner))
+        };
         let harness_ready = |env: &AgentEnvironment| {
             env.harnesses.iter().any(|harness| {
                 harness.manifest.id == env.selected
@@ -133,10 +136,11 @@ impl App {
             })
         };
         if self.jobs.environment.selected != environment.selected
-            || source_enabled(&self.jobs.environment) != source_enabled(&environment)
+            || sources(&self.jobs.environment) != sources(&environment)
             || harness_ready(&self.jobs.environment) != harness_ready(&environment)
         {
             self.queue.refresh(true);
+            self.gitlab_queue.refresh(true);
             self.recovery.clear();
         }
         self.jobs.environment = environment;
@@ -279,7 +283,7 @@ impl App {
                 if other.is_ok()
                     && let Some(host) = &self.host
                 {
-                    host.request(Service::SyncGithubWorkflow);
+                    host.request(Service::SyncGithubWorkflow.with_issue_provider(&record.owner));
                 }
                 self.recovery.attempted(&record.id, other.err());
             }
@@ -295,6 +299,7 @@ impl Panel for App {
     fn context(&mut self, context: focus_addon_sdk::Context, _ctx: &egui::Context) {
         self.context = context;
         self.queue.refresh(true);
+        self.gitlab_queue.refresh(true);
         self.recovery.clear();
     }
     fn notification(&mut self, method: &str, params: serde_json::Value, _ctx: &egui::Context) {
@@ -302,7 +307,12 @@ impl Panel for App {
             && params["generation"].as_u64() == Some(self.context.generation)
         {
             let invalidate = params["invalidate"].as_bool().unwrap_or(true);
-            self.queue.refresh(invalidate);
+            let queue = if params["provider"] == "gitlab" {
+                &mut self.gitlab_queue
+            } else {
+                &mut self.queue
+            };
+            queue.refresh(invalidate);
             if invalidate {
                 self.recovery.clear();
             }
@@ -391,29 +401,60 @@ impl Panel for App {
         if let Some(workspace) = self.context.workspace.clone()
             && let Some(host) = self.host.clone()
             && self.jobs.root.is_some()
-            && self
-                .jobs
-                .environment
-                .sources
-                .iter()
-                .any(|source| source.id == "github")
         {
-            if self.queue.poll(|service| host.request(service)) {
+            let enabled = |owner: &str| {
+                self.jobs
+                    .environment
+                    .sources
+                    .iter()
+                    .any(|source| source.id == owner)
+            };
+            let github = enabled("github") && self.queue.poll(|service| host.request(service));
+            let gitlab = enabled("gitlab")
+                && self
+                    .gitlab_queue
+                    .poll(|service| host.request(service.with_issue_provider("gitlab")));
+            if github || gitlab {
                 self.recovery.refresh(&self.jobs, &self.context);
             }
             self.recovery.poll(&self.jobs, &self.context, &host);
-            if !self.resume_automatically(ctx)
-                && let Some(request) = self
-                    .queue
-                    .candidate(|service| host.request(service), &self.jobs)
-            {
-                match self.start("github".into(), workspace, request, ctx) {
-                    Ok(_) => {
-                        self.queue.dispatched();
-                        host.request(Service::SyncGithubWorkflow);
+            if !self.resume_automatically(ctx) {
+                for owner in focus_addon_sdk::ISSUE_PROVIDERS {
+                    if !self
+                        .jobs
+                        .environment
+                        .sources
+                        .iter()
+                        .any(|source| source.id == owner)
+                    {
+                        continue;
                     }
-                    Err(error) if jobs::admission_busy(&error) => self.queue.defer_admission(),
-                    Err(error) => self.queue.dispatch_failed(error),
+                    let queue = if owner == "gitlab" {
+                        &mut self.gitlab_queue
+                    } else {
+                        &mut self.queue
+                    };
+                    let Some(request) = queue.candidate(
+                        owner,
+                        |service| host.request(service.with_issue_provider(owner)),
+                        &self.jobs,
+                    ) else {
+                        continue;
+                    };
+                    let result = self.start(owner.into(), workspace.clone(), request, ctx);
+                    let queue = if owner == "gitlab" {
+                        &mut self.gitlab_queue
+                    } else {
+                        &mut self.queue
+                    };
+                    match result {
+                        Ok(_) => {
+                            queue.dispatched();
+                            host.request(Service::SyncGithubWorkflow.with_issue_provider(owner));
+                        }
+                        Err(error) if jobs::admission_busy(&error) => queue.defer_admission(),
+                        Err(error) => queue.dispatch_failed(error),
+                    }
                 }
             }
         }
@@ -452,6 +493,9 @@ impl Panel for App {
                 host.request(Service::ManageAddons);
             }
         }
+        if let Some(error) = &self.gitlab_queue.error {
+            ui.label(format!("GitLab issue queue: {error}"));
+        }
         if let Some(error) = &self.queue.error {
             ui.label(format!("GitHub issue queue: {error}"));
         }
@@ -484,7 +528,7 @@ impl Panel for App {
         records
             .sort_by_key(|(_, record)| !matches!(record.status.as_str(), "running" | "preparing"));
         egui::ScrollArea::vertical().show(ui, |ui| {
-            let queued = self.queue.pending();
+            let queued: Vec<_> = self.queue.pending().iter().chain(self.gitlab_queue.pending()).collect();
             if !queued.is_empty() {
                 ui.collapsing(format!("{} queued", queued.len()), |ui| {
                     for request in queued {
@@ -536,7 +580,7 @@ impl Panel for App {
             }
             ui.separator(); ui.strong("Foreground assistants");
             for harness in &self.jobs.environment.harnesses { if let Some(caps) = &harness.capabilities { ui.label(format!("{} · {}", harness.manifest.name, caps.status)); } }
-            if self.jobs.records.is_empty() { ui.label("Label an issue ai:ready in an enabled GitHub queue, or start an isolated issue agent from its details."); }
+            if self.jobs.records.is_empty() { ui.label("Label an issue ai:ready in an enabled GitHub or GitLab queue, or start an isolated issue agent from its details."); }
         });
         if let Some(id) = cancel {
             self.jobs.cancel(&id);
@@ -557,7 +601,7 @@ impl Panel for App {
                         }
                     }
                 }
-                ui.label("Delete the local jobs for this issue, their saved sessions, and any clean worktree. The GitHub issue, pull request, and branches are kept. If the issue is still eligible, the queue can pick it up again.");
+                ui.label("Delete the local jobs for this issue, their saved sessions, and any clean worktree. The remote issue, review request, and branches are kept. If the issue is still eligible, the queue can pick it up again.");
                 ui.horizontal(|ui| {
                     let available = self.jobs.records.get(&id).is_some_and(|job| self.jobs.can_delete(job));
                     confirm = ui.add_enabled(available, egui::Button::new("Delete issue")).clicked();

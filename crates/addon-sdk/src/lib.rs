@@ -530,6 +530,15 @@ pub enum Service {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recovery: Option<AgentFailure>,
     },
+    GitlabQueue {
+        cursor: u16,
+    },
+    SyncGitlabWorkflow,
+    PrepareGitlabIssue {
+        request: AgentRequest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery: Option<AgentFailure>,
+    },
     AgentHarness,
     /// Restricted to the Agents addon; tokens never leave the host.
     AgentFetch {
@@ -1003,5 +1012,36 @@ mod presentation_tests {
                 ..
             }
         ));
+    }
+}
+
+pub const ISSUE_PROVIDERS: [&str; 2] = ["github", "gitlab"];
+
+pub fn gitlab_origin_setting() -> String {
+    std::env::var("FOCUS_GITLAB_ORIGIN").unwrap_or_else(|_| "https://gitlab.com".into())
+}
+
+impl Service {
+    pub fn issue_provider(&self) -> Option<&'static str> {
+        match self {
+            Self::GithubQueue { .. }
+            | Self::SyncGithubWorkflow
+            | Self::PrepareGithubIssue { .. } => Some("github"),
+            Self::GitlabQueue { .. }
+            | Self::SyncGitlabWorkflow
+            | Self::PrepareGitlabIssue { .. } => Some("gitlab"),
+            _ => None,
+        }
+    }
+
+    pub fn with_issue_provider(self, owner: &str) -> Self {
+        match (owner, self) {
+            ("gitlab", Self::GithubQueue { cursor }) => Self::GitlabQueue { cursor },
+            ("gitlab", Self::SyncGithubWorkflow) => Self::SyncGitlabWorkflow,
+            ("gitlab", Self::PrepareGithubIssue { request, recovery }) => {
+                Self::PrepareGitlabIssue { request, recovery }
+            }
+            (_, service) => service,
+        }
     }
 }

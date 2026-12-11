@@ -349,13 +349,8 @@ impl Addons {
             self.respond(task, ServiceReply::error("context", "Workspace changed"));
             return;
         }
-        if matches!(
-            task.call.service,
-            Service::GithubQueue { .. }
-                | Service::PrepareGithubIssue { .. }
-                | Service::SyncGithubWorkflow
-        ) {
-            self.route_github_queue(task, ctx);
+        if task.call.service.issue_provider().is_some() {
+            self.route_issue_queue(task, ctx);
             return;
         }
         if matches!(task.call.service, Service::AgentSession { .. }) {
@@ -446,22 +441,17 @@ impl Addons {
         let mut workspace = self.context.workspace.clone();
         let mut runtime = self.runtime.clone();
         let execution_service = task.call.service.clone();
-        let github = if matches!(execution_service, Service::PruneClosedAgentIssue { .. }) {
-            let Some(source) = self
-                .entries
-                .iter()
-                .find(|a| a.enabled && a.manifest.id == "github")
-            else {
-                self.respond(
-                    task,
-                    ServiceReply::error("scope", "GitHub addon is unavailable"),
-                );
-                return;
-            };
-            Some(source.manifest.clone())
-        } else {
-            None
-        };
+        let pruning_sources = matches!(execution_service, Service::PruneClosedAgentIssue { .. })
+            .then(|| {
+                self.entries
+                    .iter()
+                    .filter(|a| {
+                        a.enabled
+                            && focus_addon_sdk::ISSUE_PROVIDERS.contains(&a.manifest.id.as_str())
+                    })
+                    .map(|a| a.manifest.clone())
+                    .collect::<Vec<_>>()
+            });
         let deletion_harnesses = if matches!(
             execution_service,
             Service::DeleteAgentIssue { .. } | Service::PruneClosedAgentIssue { .. }
@@ -554,7 +544,7 @@ impl Addons {
                             group,
                             workspace.as_deref(),
                             &deletion_harnesses,
-                            github.as_ref(),
+                            pruning_sources.as_deref(),
                         )
                     })
                     .map(|deleted| {
@@ -737,7 +727,12 @@ impl Addons {
                                 message,
                             ));
                         }
-                        Some("assistant.capabilities" | "github.queue_changed") | None => {
+                        Some(
+                            "assistant.capabilities"
+                            | "github.queue_changed"
+                            | "gitlab.queue_changed",
+                        )
+                        | None => {
                             assistant_events.push((
                                 addon.manifest.id.clone(),
                                 addon.incarnation,

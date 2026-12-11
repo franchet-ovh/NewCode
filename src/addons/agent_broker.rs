@@ -19,8 +19,8 @@ pub(super) struct Broker {
     parked: BTreeMap<u64, (String, Process)>,
     pending: BTreeMap<u64, Pending>,
     pub(super) published: String,
-    github_pending: BTreeMap<u64, Pending>,
-    github_parallelism: Option<(u64, u64, usize)>,
+    issue_pending: BTreeMap<u64, Pending>,
+    issue_parallelism: BTreeMap<String, (u64, u64, usize)>,
     pub open: Option<PathBuf>,
     pub(super) fetches: BTreeMap<(u64, u64), AgentFetch>,
     task_poll: Option<TaskPoll>,
@@ -71,7 +71,8 @@ impl Broker {
     }
 }
 impl Addons {
-    pub(super) fn route_github_queue(&mut self, task: Task, ctx: &egui::Context) {
+    pub(super) fn route_issue_queue(&mut self, task: Task, ctx: &egui::Context) {
+        let provider = task.call.service.issue_provider().unwrap();
         let result = (|| {
             if task.addon != "agents"
                 || !self.entries.iter().any(|entry| {
@@ -81,32 +82,38 @@ impl Addons {
                         && entry.process.is_some()
                 })
             {
-                return Err("GitHub queue requests are restricted to Agents".to_owned());
+                return Err("Issue queue requests are restricted to Agents".to_owned());
             }
             if self.context.workspace.is_none() {
                 return Err("Open a workspace first".into());
             }
-            let github = self
+            let source = self
                 .entries
                 .iter()
                 .find(|entry| {
-                    entry.manifest.id == "github" && entry.enabled && entry.error.is_none()
+                    entry.manifest.id == provider && entry.enabled && entry.error.is_none()
                 })
-                .ok_or("Install and enable GitHub to load the issue queue")?;
-            if github.process.is_none() {
+                .ok_or("Issue provider is unavailable")?;
+            if source.process.is_none() {
                 let active = self.active.clone();
                 let detail = self.detail;
-                self.activate("github".into(), ctx);
+                self.activate(provider.into(), ctx);
                 self.active = active;
                 self.detail = detail;
             }
-            let github = self
+            let source = self
                 .entries
                 .iter()
-                .find(|entry| entry.manifest.id == "github")
+                .find(|entry| entry.manifest.id == provider)
                 .unwrap();
-            let process = github.process.as_ref().ok_or("GitHub could not start")?;
-            if matches!(task.call.service, Service::SyncGithubWorkflow) {
+            let process = source
+                .process
+                .as_ref()
+                .ok_or("Issue provider could not start")?;
+            if matches!(
+                task.call.service,
+                Service::SyncGithubWorkflow | Service::SyncGitlabWorkflow
+            ) {
                 process.send(Message::notification(
                     "tick",
                     serde_json::json!({"visible": false}),
@@ -115,12 +122,16 @@ impl Addons {
             }
             self.agent_broker.session_next = self.agent_broker.session_next.wrapping_add(1);
             let id = (1 << 63) | self.agent_broker.session_next;
-            process.send(Message::request(id, "github.agents", &task.call))?;
-            Ok(Some((id, github.incarnation)))
+            process.send(Message::request(
+                id,
+                &format!("{provider}.agents"),
+                &task.call,
+            ))?;
+            Ok(Some((id, source.incarnation)))
         })();
         match result {
             Ok(Some((id, incarnation))) => {
-                self.agent_broker.github_pending.insert(
+                self.agent_broker.issue_pending.insert(
                     id,
                     Pending {
                         task,
@@ -134,12 +145,12 @@ impl Addons {
         }
     }
 
-    fn github_queue_event(&mut self, incarnation: u64, message: &Message) -> bool {
-        if message.method.as_deref() == Some("github.queue_changed") {
+    fn issue_queue_event(&mut self, provider: &str, incarnation: u64, message: &Message) -> bool {
+        if message.method.as_deref() == Some(&format!("{provider}.queue_changed")) {
             if let Some(params) = &message.params
                 && params["generation"].as_u64() == Some(self.context.generation)
                 && self.entries.iter().any(|entry| {
-                    entry.manifest.id == "github"
+                    entry.manifest.id == provider
                         && entry.enabled
                         && entry.incarnation == incarnation
                         && entry.process.is_some()
@@ -150,27 +161,31 @@ impl Addons {
                     .find(|entry| entry.manifest.id == "agents" && entry.enabled)
                     .and_then(|entry| entry.process.as_ref())
             {
-                let _ = process.send(Message::notification("agents.queue_changed", params));
+                let _ = process.send(Message::notification("agents.queue_changed", {
+                    let mut params = params.clone();
+                    params["provider"] = provider.into();
+                    params
+                }));
             }
             return true;
         }
         let Some(id) = message.id else { return false };
         if !self
             .agent_broker
-            .github_pending
+            .issue_pending
             .get(&id)
             .is_some_and(|pending| pending.incarnation == incarnation)
         {
             return false;
         }
-        let pending = self.agent_broker.github_pending.remove(&id).unwrap();
+        let pending = self.agent_broker.issue_pending.remove(&id).unwrap();
         let reply = if pending.task.call.generation == self.context.generation {
             message
                 .result
                 .clone()
                 .and_then(|value| serde_json::from_value(value).ok())
                 .unwrap_or_else(|| {
-                    ServiceReply::error("github_queue", "Invalid GitHub queue response")
+                    ServiceReply::error("github_queue", "Invalid issue queue response")
                 })
         } else {
             ServiceReply::error("context", "Workspace changed")
@@ -704,7 +719,9 @@ impl Addons {
         message: &Message,
         ctx: &egui::Context,
     ) -> bool {
-        if addon == "github" && self.github_queue_event(incarnation, message) {
+        if focus_addon_sdk::ISSUE_PROVIDERS.contains(&addon)
+            && self.issue_queue_event(addon, incarnation, message)
+        {
             return true;
         }
         if self.session_reply(incarnation, message) {
@@ -813,13 +830,14 @@ impl Addons {
         self.poll_agent_sessions();
         let expired: Vec<_> = self
             .agent_broker
-            .github_pending
+            .issue_pending
             .iter()
             .filter(|(_, pending)| {
                 pending.started.elapsed() > Duration::from_secs(120)
                     || pending.task.call.generation != self.context.generation
                     || !self.entries.iter().any(|entry| {
-                        entry.manifest.id == "github"
+                        pending.task.call.service.issue_provider()
+                            == Some(entry.manifest.id.as_str())
                             && entry.enabled
                             && entry.incarnation == pending.incarnation
                             && entry.process.is_some()
@@ -828,22 +846,26 @@ impl Addons {
             .map(|(id, _)| *id)
             .collect();
         for id in expired {
-            let pending = self.agent_broker.github_pending.remove(&id).unwrap();
+            let pending = self.agent_broker.issue_pending.remove(&id).unwrap();
             self.respond(
                 pending.task,
                 ServiceReply::error(
                     "github_queue",
-                    "GitHub stopped or timed out while checking the issue queue",
+                    "Issue provider stopped or timed out while checking the issue queue",
                 ),
             );
         }
         let limit = self.max_parallel_agent_tasks().map_or(1, |n| n.get());
-        if let Some(addon) = self.entries.iter().find(|a| a.manifest.id == "github")
-            && let Some(process) = &addon.process
-            && process.ready
+        for addon in self
+            .entries
+            .iter()
+            .filter(|a| focus_addon_sdk::ISSUE_PROVIDERS.contains(&a.manifest.id.as_str()))
         {
+            let Some(process) = addon.process.as_ref().filter(|p| p.ready) else {
+                continue;
+            };
             let configuration = (addon.incarnation, self.context.generation, limit);
-            if self.agent_broker.github_parallelism != Some(configuration)
+            if self.agent_broker.issue_parallelism.get(&addon.manifest.id) != Some(&configuration)
                 && process
                     .send(Message::notification(
                         "agents.parallelism",
@@ -851,7 +873,9 @@ impl Addons {
                     ))
                     .is_ok()
             {
-                self.agent_broker.github_parallelism = Some(configuration);
+                self.agent_broker
+                    .issue_parallelism
+                    .insert(addon.manifest.id.clone(), configuration);
             }
         }
         for ((incarnation, _), fetch) in &self.agent_broker.fetches {
@@ -976,6 +1000,99 @@ mod tests {
         };
         assert!(!task.background());
     }
+    #[test]
+    fn editor_routes_each_issue_queue_to_its_provider() {
+        use std::{fs, os::unix::fs::PermissionsExt, thread};
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .arg("init")
+                .arg("--quiet")
+                .current_dir(&workspace)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let ctx = egui::Context::default();
+        let mut host = Addons::default();
+        host.sync(Some(&workspace), None);
+        for id in ["agents", "github", "gitlab"] {
+            let mut entry = addon(id, "Tools", true);
+            entry.directory = workspace.join("addons").join(id);
+            entry.storage = entry.directory.join("data");
+            entry.incarnation = 0;
+            fs::create_dir_all(&entry.directory).unwrap();
+            let script = entry.directory.join("worker");
+            fs::write(
+                &script,
+                r#"#!/usr/bin/env python3
+import json, pathlib, sys
+provider = pathlib.Path.cwd().name
+for line in sys.stdin:
+    value = json.loads(line)
+    method = value.get('method')
+    def send(result):
+        print(json.dumps(dict(jsonrpc='2.0', id=value['id'], result=result)), flush=True)
+    if method == 'initialize':
+        send(dict(protocol=1))
+    elif method == provider + '.agents':
+        send(dict(ok=True, code='', output=provider))
+    elif method == 'shutdown':
+        break
+    elif method is None:
+        with pathlib.Path('replies').open('a') as file:
+            print(json.dumps(value), file=file)
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            host.entries.push(entry);
+        }
+        host.activate("agents".into(), &ctx);
+        for (request, (provider, service)) in [
+            ("github", Service::GithubQueue { cursor: 0 }),
+            ("gitlab", Service::GitlabQueue { cursor: 0 }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let request = 300 + request as u64;
+            host.spawn(
+                Task {
+                    addon: "agents".into(),
+                    process_generation: host.entries[0].incarnation,
+                    request,
+                    call: ServiceCall {
+                        generation: host.context.generation,
+                        service,
+                    },
+                },
+                &ctx,
+            );
+            let replies = workspace.join("addons/agents/replies");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                host.tick(&ctx, false, false);
+                let file = fs::read_to_string(&replies).unwrap_or_default();
+                if let Some(reply) = file
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .find(|reply| reply["id"].as_u64() == Some(request))
+                {
+                    assert_eq!(reply["result"]["output"], provider, "{reply}");
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Missing queue response from {provider}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
     #[test]
     fn background_session_keeps_its_harness_across_workspace_switches() {
         use focus_addon_sdk::{AgentSessionCommand, Execution};

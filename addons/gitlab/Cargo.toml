@@ -1,0 +1,18 @@
+[package]
+name = "focus-addon-gitlab"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+build = "../../scripts/addon-info.rs"
+
+[dependencies]
+focus-addon-github = { path = "../github" }
+
+[build-dependencies]
+serde_json = "1"
+toml = "0.8"
+
+[dev-dependencies]
+focus-addon-sdk = { path = "../../crates/addon-sdk" }
+serde_json = "1"

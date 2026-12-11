@@ -1879,6 +1879,20 @@
       ]
     },
     {
+      "id": "gitlab",
+      "path": "addons/gitlab",
+      "versions": [
+        {
+          "version": "0.1.0",
+          "release": "addon_gitlab_0.1.0",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.7.6, <0.8.0",
+          "packages": []
+        }
+      ]
+    },
+    {
       "id": "lsp-python",
       "path": "addons/lsp-python",
       "versions": [

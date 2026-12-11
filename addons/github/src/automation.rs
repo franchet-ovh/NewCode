@@ -58,7 +58,12 @@ pub(crate) fn repair_matches(pr: &Value, repo: &Repo, request: &AgentRequest) ->
 pub(crate) fn tracked_pr_number(record: &AgentRecord, repo: &Repo) -> Option<u64> {
     record.request.metadata["pr_number"].as_u64().or_else(|| {
         let (prefix, number) = record.pr_url.as_deref()?.rsplit_once('/')?;
-        if prefix.eq_ignore_ascii_case(&format!("https://github.com/{}/pull", repo.slug())) {
+        let expected = if repo.instance.is_empty() {
+            format!("https://github.com/{}/pull", repo.slug())
+        } else {
+            format!("{}/-/merge_requests", repo.scope())
+        };
+        if prefix.eq_ignore_ascii_case(&expected) {
             number.parse().ok()
         } else {
             None
@@ -121,13 +126,13 @@ impl App {
     pub(crate) fn automation_enabled(&self) -> bool {
         self.repo()
             .ok()
-            .and_then(|r| self.stored.automation.get(&r.slug()).copied())
+            .and_then(|r| self.stored.automation.get(&r.scope()).copied())
             .unwrap_or(true)
     }
     pub(crate) fn toggle_automation(&mut self) -> Result<(), String> {
         let repo = self.repo()?;
         let enabled = !self.automation_enabled();
-        self.stored.automation.insert(repo.slug(), enabled);
+        self.stored.automation.insert(repo.scope(), enabled);
         self.store()?;
         eprintln!(
             "INFO Agents queue for {} is {}",
@@ -156,7 +161,7 @@ impl App {
             Service::AgentUpdate {
                 id: record.id.clone(),
                 status: status.into(),
-                message: message.into(),
+                message: crate::provider_text(message),
                 pr_url,
                 checkpoint: None,
             },
@@ -201,6 +206,50 @@ impl App {
         number: u64,
         conventional: &[Value],
     ) -> Result<ExistingPull, String> {
+        if crate::provider() == "gitlab" {
+            let linked = self.api.request(
+                host,
+                self.context.generation,
+                "GET",
+                &format!(
+                    "{}/issues/{number}/related_merge_requests?per_page=100",
+                    repo.endpoint()
+                ),
+                None,
+            )?;
+            let linked = linked.as_array().ok_or("Missing related merge requests")?;
+            if conventional.len() >= 100 || linked.len() >= 100 {
+                return Ok(ExistingPull::Deferred);
+            }
+            let mut candidates = std::collections::BTreeMap::new();
+            for pr in conventional
+                .iter()
+                .chain(linked)
+                .filter(|pr| pr["state"] == "open")
+            {
+                if !same_repo_pr(pr, repo) {
+                    return Ok(ExistingPull::Deferred);
+                }
+                let id = pr["node_id"]
+                    .as_str()
+                    .ok_or("Missing merge request identity")?;
+                let iid = pr["number"].as_u64().ok_or("Missing merge request IID")?;
+                candidates.insert(id, iid);
+            }
+            return match candidates.len() {
+                0 if conventional.is_empty() => Ok(ExistingPull::None),
+                1 => {
+                    let (id, iid) = candidates.into_iter().next().unwrap();
+                    let pr = self.pull_by_number(host, repo, iid)?;
+                    if pr["node_id"] == id && pr["state"] == "open" && same_repo_pr(&pr, repo) {
+                        Ok(ExistingPull::Open(pr))
+                    } else {
+                        Ok(ExistingPull::Deferred)
+                    }
+                }
+                _ => Ok(ExistingPull::Deferred),
+            };
+        }
         let linked = self.api.graphql(host, self.context.generation,
             "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){issue(number:$number){closedByPullRequestsReferences(first:100){nodes{id number state repository{nameWithOwner}} pageInfo{hasNextPage}}}}}",
             json!({"owner":repo.owner,"repo":repo.name,"number":number}))?;
@@ -345,7 +394,7 @@ impl App {
             },
         )?;
         if crate::parse_remote(&record.request.remote, current.trim())
-            .is_none_or(|r| !r.slug().eq_ignore_ascii_case(&repo.slug()))
+            .is_none_or(|r| !r.scope().eq_ignore_ascii_case(&repo.scope()))
         {
             return Err("Agent remote pushes to another repository".into());
         }
@@ -374,7 +423,29 @@ impl App {
         } else {
             // Reconcile publication after a crash/timeout before making any new mutation.
             let pulls = self.branch_pulls(host, &repo, branch)?;
-            if let Some(pr) = pulls.as_array().and_then(|v| v.first()) {
+            let existing;
+            let pr = if crate::provider() == "gitlab" {
+                let conventional = pulls.as_array().ok_or("Invalid merge request list")?;
+                existing = self.issue_pull(host, &repo, number, conventional)?;
+                match &existing {
+                    ExistingPull::Open(pr)
+                        if same_repo_pr(pr, &repo)
+                            && pr["head"]["ref"] == branch.as_str()
+                            && pr["base"]["ref"] == base =>
+                    {
+                        Some(pr)
+                    }
+                    ExistingPull::None => None,
+                    _ => {
+                        return Err(
+                            "Existing merge request is ambiguous or has different branches".into(),
+                        );
+                    }
+                }
+            } else {
+                pulls.as_array().and_then(|v| v.first())
+            };
+            if let Some(pr) = pr {
                 return self.agent_update(
                     host,
                     record,
@@ -504,6 +575,34 @@ impl App {
                 .join("\n"),
             record.session_id.as_deref().unwrap_or("unavailable")
         );
+        if crate::provider() == "gitlab" {
+            let issue = self.api.request(
+                host,
+                self.context.generation,
+                "GET",
+                &format!("{}/issues/{number}", repo.endpoint()),
+                None,
+            )?;
+            if issue["state"] != "open"
+                || (record.request.metadata["queued"] == true && !has_label(&issue, required_label))
+            {
+                return Err("Issue eligibility changed during publication".into());
+            }
+            let conventional = self.branch_pulls(host, &repo, branch)?;
+            if !matches!(
+                self.issue_pull(
+                    host,
+                    &repo,
+                    number,
+                    conventional
+                        .as_array()
+                        .ok_or("Invalid merge request list")?
+                )?,
+                ExistingPull::None
+            ) {
+                return Err("A merge request appeared during publication. Check remote state before retrying".into());
+            }
+        }
         let pr = self.api.request(
             host,
             self.context.generation,
@@ -540,7 +639,7 @@ impl App {
         let jobs = self.tracked_jobs(host)?;
         let mut publication_finished = false;
         for record in jobs.iter().filter(|r| {
-            r.owner == "github"
+            r.owner == crate::provider()
                 && (matches!(r.status.as_str(), "completed" | "publishing")
                     || legacy_publication_conflict(r))
         }) {
@@ -604,7 +703,7 @@ impl App {
             .get()
             .saturating_sub(self.automation_workers);
         for record in jobs.iter().filter(|r| {
-            r.owner == "github"
+            r.owner == crate::provider()
                 && matches!(r.status.as_str(), "published" | "merging")
                 && matches!(
                     r.request.metadata["phase"].as_str(),
@@ -693,14 +792,14 @@ impl App {
                 continue;
             }
             let number = issue["number"].as_u64().ok_or("Invalid queued issue")?;
-            let key = format!("{}#{number}", repo.slug());
+            let key = repo.issue_key(number);
             let plan_key = format!("{key}:plan");
             let plan = jobs
                 .iter()
-                .find(|job| job.owner == "github" && job.request.key == plan_key);
+                .find(|job| job.owner == crate::provider() && job.request.key == plan_key);
             if jobs
                 .iter()
-                .any(|job| job.owner == "github" && job.request.key == key)
+                .any(|job| job.owner == crate::provider() && job.request.key == key)
                 || (label == "ai:ready" && plan.is_some())
             {
                 continue;
@@ -769,7 +868,8 @@ impl App {
                     .and_then(|job| job.result.as_ref())
                     .map_or("", |result| result.body.as_str());
                 prompt = format!(
-                    "Work on this GitHub issue in the current workspace using the selected mode.\n\n{prompt}\n\nValidated implementation plan:\n{plan}"
+                    "Work on this {} issue in the current workspace using the selected mode.\n\n{prompt}\n\nValidated implementation plan:\n{plan}",
+                    crate::provider_text("GitHub")
                 );
                 (key, branch, selection, SKILL, "implementation")
             };
@@ -779,7 +879,7 @@ impl App {
                 remote: repo.remote.clone(),
                 branch,
                 session: AssistantSession { selection, prompt },
-                skill: skill.into(),
+                skill: crate::provider_text(skill),
                 metadata: json!({"repo":repo,"number":number,"title":string(issue,"title"),
                     "state":string(issue,"state"),"base":string(&self.metadata,"_base"),
                     "url":string(issue,"html_url"),"phase":phase,"queued":true}),
@@ -844,7 +944,9 @@ impl App {
             let repair = request.metadata["repair"] == true;
             if !repair
                 && !self.tracked_jobs(host)?.iter().any(|job| {
-                    job.owner == "github" && job.request.key == plan_key && job.status == "planned"
+                    job.owner == crate::provider()
+                        && job.request.key == plan_key
+                        && job.status == "planned"
                 })
             {
                 return Ok(None);

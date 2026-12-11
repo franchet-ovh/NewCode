@@ -1,0 +1,17 @@
+category = "CI/CD"
+description = "GitLab issues, merge requests, and issue branch workflows."
+publisher = "Focus Editor project"
+id = "gitlab"
+name = "GitLab"
+version = "0.1.0"
+editor_version_req = ">=0.7.6, <0.8.0"
+protocol = 1
+executable = "focus-addon-gitlab"
+icon = "icon.png"
+
+[credential]
+origin = "https://gitlab.com"
+program = "glab"
+environment = "GITLAB_TOKEN"
+git_origin = "https://gitlab.com"
+instructions = "Store a GitLab access token with api and write_repository scopes. Set FOCUS_GITLAB_ORIGIN before launching the editor to use a self-managed HTTPS instance."

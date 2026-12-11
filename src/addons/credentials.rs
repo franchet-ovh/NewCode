@@ -22,9 +22,13 @@ impl Addons {
             return;
         };
         egui::Window::new(format!("{} credentials", addon.manifest.name)).collapsible(false).show(ctx, |ui| {
-            ui.label("Reuse an existing CLI login, or store a personal access token in the OS keyring.");
+            if addon.manifest.id == "gitlab" {
+                ui.label("Store a GitLab access token in the OS keyring.");
+            } else {
+                ui.label("Reuse an existing CLI login, or store a personal access token in the OS keyring.");
+            }
             ui.label(&addon.manifest.credential.as_ref().unwrap().instructions);
-            ui.label(&addon.manifest.credential.as_ref().unwrap().origin);
+            ui.label(services::credential_origin(&addon.manifest).unwrap_or_else(|error| error));
             ui.label(egui::RichText::new("Personal access token").small().strong());
             ui.add(focus_addon_support::ui_theme::singleline(&mut dialog.secret).password(true).hint_text("Personal access token"));
             ui.label(&dialog.result);

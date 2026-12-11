@@ -17,7 +17,7 @@ fn check_push_destination(
     )?;
     let actual = crate::parse_remote(&repo.remote, url.trim())
         .ok_or("The selected remote pushes outside the selected GitHub repository")?;
-    if !actual.slug().eq_ignore_ascii_case(&repo.slug()) {
+    if !actual.scope().eq_ignore_ascii_case(&repo.scope()) {
         return Err("This remote has a different push repository. Select or configure a remote with matching fetch/push repositories.".into());
     }
     Ok(())
@@ -116,7 +116,16 @@ impl App {
             ),
             None,
         )?;
-        if let Some(pr) = existing.as_array().and_then(|v| v.first()) {
+        let existing = existing.as_array().ok_or("Invalid review request list")?;
+        if crate::provider() == "gitlab"
+            && (existing.len() > 1
+                || existing
+                    .first()
+                    .is_some_and(|pr| !crate::automation::same_repo_pr(pr, &repo)))
+        {
+            return Err("Multiple or fork merge requests match this branch".into());
+        }
+        if let Some(pr) = existing.first() {
             let number = pr["number"].as_u64().ok_or("Invalid PR response")?;
             let value = self.api.request(
                 host,
@@ -205,9 +214,19 @@ impl App {
                     &format!("{}/branches/{}", repo.endpoint(), segment(&base)),
                     None,
                 )?;
-                self.api.graphql(host, self.context.generation,
+                if crate::provider() == "gitlab" {
+                    crate::gitlab::create_branch(
+                        host,
+                        self.context.generation,
+                        &repo.endpoint(),
+                        &name,
+                        base["commit"]["sha"].as_str().unwrap_or_default(),
+                    )?;
+                } else {
+                    self.api.graphql(host, self.context.generation,
                     "mutation($issue:ID!,$oid:GitObjectID!,$name:String!){createLinkedBranch(input:{issueId:$issue,oid:$oid,name:$name}){linkedBranch{ref{name}}}}",
                     json!({"issue":issue_id,"oid":base["commit"]["sha"],"name":name}))?;
+                }
             }
             Err(error) => return Err(error),
         }
@@ -310,6 +329,21 @@ impl App {
         expected: &str,
     ) -> Result<(), String> {
         let number = value["number"].as_u64().ok_or("Invalid pull request")?;
+        if crate::provider() == "gitlab" {
+            if !crate::automation::same_repo_pr(value, repo) || value["state"] != "open" {
+                return Err(
+                    "Select an open merge request with both branches in this project".into(),
+                );
+            }
+            crate::gitlab::validate_merge_head(value, expected)?;
+            return crate::gitlab::merge(
+                host,
+                self.context.generation,
+                &repo.endpoint(),
+                number,
+                expected,
+            );
+        }
         let mut merged_with_cli = false;
         if !self.api.no_gh {
             let reply = host.service(
@@ -384,7 +418,13 @@ impl App {
             if value["merged_at"].is_null() {
                 continue;
             }
-            if value["head"]["sha"].as_str() != Some(&item.sha) {
+            if value["head"]["sha"].as_str() != Some(&item.sha)
+                || (crate::provider() == "gitlab"
+                    && (!crate::automation::same_repo_pr(&value, &item.repo)
+                        || value["head"]["ref"] != item.branch
+                        || value["base"]["ref"] != item.base
+                        || !crate::gitlab::cleanup_checks_pass(&value)))
+            {
                 self.notice =
                     "Cleanup pending: PR head changed after the merge request; branches were kept."
                         .into();

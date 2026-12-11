@@ -212,7 +212,9 @@ impl App {
                     &format!("{}/labels", repo.endpoint()),
                     Some(json!({"name":name,"color":"c5def5"})),
                 ) {
-                    if !error.contains("422") {
+                    if !error.contains("422")
+                        && !(crate::provider() == "gitlab" && error.contains("409"))
+                    {
                         return Err(error);
                     }
                     self.api.request(
@@ -394,8 +396,12 @@ impl App {
             "Checking pull request mergeability",
             record.pr_url.clone(),
         )?;
-        let state = self.api.graphql(host, self.context.generation,
-            "query($id:ID!){node(id:$id){... on PullRequest{mergeable mergeStateStatus commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){nodes{... on CheckRun{databaseId name status conclusion detailsUrl} ... on StatusContext{context state description targetUrl}} pageInfo{hasNextPage}}}}}}}}}", json!({"id":pr["node_id"]}))?;
+        let state = if crate::provider() == "gitlab" {
+            crate::gitlab::merge_state(pr)
+        } else {
+            self.api.graphql(host, self.context.generation,
+            "query($id:ID!){node(id:$id){... on PullRequest{mergeable mergeStateStatus commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){nodes{... on CheckRun{databaseId name status conclusion detailsUrl} ... on StatusContext{context state description targetUrl}} pageInfo{hasNextPage}}}}}}}}}", json!({"id":pr["node_id"]}))?
+        };
         if !state["node"]["commits"]["nodes"][0]["commit"].is_object() {
             return Err("GitHub did not return PR check state".into());
         }
@@ -478,7 +484,16 @@ impl App {
             let mut request = record.request.clone();
             request.retry = true;
             let details = if automerge && failed {
-                self.repair_details(host, &repo, rollup)?
+                if crate::provider() == "gitlab" {
+                    crate::gitlab::pipeline_details(
+                        host,
+                        self.context.generation,
+                        &repo.endpoint(),
+                        &rollup["gitlab_pipeline"],
+                    )?
+                } else {
+                    self.repair_details(host, &repo, rollup)?
+                }
             } else {
                 String::new()
             };
@@ -505,6 +520,21 @@ impl App {
             return Ok(false);
         }
         // Existing merge support handles GitHub protection rules and merge queues, with a head guard.
+        if crate::provider() == "gitlab" {
+            let issue = self.api.request(
+                host,
+                self.context.generation,
+                "GET",
+                &format!("{}/issues/{number}", repo.endpoint()),
+                None,
+            )?;
+            if issue["state"] != "open"
+                || !has_label(&issue, "ai:validated")
+                || !has_label(&issue, "ai:automerge")
+            {
+                return Err("Issue eligibility changed before automatic merge".into());
+            }
+        }
         self.request_merge(host, &repo, pr, head)?;
         self.agent_update(
             host,
