@@ -121,9 +121,9 @@ fn in_process_attachment_saves_files_and_restores_independent_sessions() {
         fs::read_to_string(&container_file).unwrap(),
         "saved before detach"
     );
-    assert_eq!(app.open_files, [local_file.clone()]);
+    assert_eq!(app.open_files, std::slice::from_ref(&local_file));
     assert!(app.attach_resolved(resolve(), &ctx));
-    assert_eq!(app.open_files, [container_file.clone()]);
+    assert_eq!(app.open_files, std::slice::from_ref(&container_file));
     assert_eq!(app.active_file, Some(container_file.clone()));
     assert_eq!(app.buffer, "saved before detach");
     assert!(app.save_settings());
@@ -137,7 +137,7 @@ fn in_process_attachment_saves_files_and_restores_independent_sessions() {
     let mut app = EditorApp::new(&ctx, &attached);
     assert_eq!(app.open_files, [container_file]);
     click(&mut app, &ctx, "Detach");
-    assert_eq!(app.open_files, [local_file.clone()]);
+    assert_eq!(app.open_files, std::slice::from_ref(&local_file));
     // Saving a now-missing dirty document cannot discard or switch the local session.
     app.buffer = "cannot save".into();
     app.dirty = true;

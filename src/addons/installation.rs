@@ -296,12 +296,11 @@ impl Addons {
                     .map(|a| (a.manifest.id.clone(), a))
                     .collect();
                 for entry in &mut entries {
-                    if let Some(old) = previous.remove(&entry.manifest.id) {
-                        if serde_json::to_value(&old.manifest).ok()
+                    if let Some(old) = previous.remove(&entry.manifest.id)
+                        && serde_json::to_value(&old.manifest).ok()
                             == serde_json::to_value(&entry.manifest).ok()
-                        {
-                            *entry = old;
-                        }
+                    {
+                        *entry = old;
                     }
                 }
                 self.entries = entries;

@@ -188,10 +188,10 @@ impl Drop for AppWindow {
             }
             let _ = self.child.wait();
         }
-        if let Some(profile) = self.profile.take() {
-            if let Err(error) = profile.close() {
-                log::warn!("Could not remove the temporary browser profile: {error}");
-            }
+        if let Some(profile) = self.profile.take()
+            && let Err(error) = profile.close()
+        {
+            log::warn!("Could not remove the temporary browser profile: {error}");
         }
     }
 }

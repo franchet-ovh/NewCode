@@ -449,23 +449,23 @@ fn commit_completion_preserves_a_new_draft_and_failed_actions_keep_the_old_one()
     state.commit = "Next draft".into();
     let (tx, request) = pending(state.ticket());
     state.pending = Some(request);
-    tx.send(Reply::Mutation(MutationReply {
+    tx.send(Reply::Mutation(Box::new(MutationReply {
         snapshot: Ok(state.snapshot.clone().unwrap()),
         notice: Notice::success("Commit created"),
         committed: Some(CommitOutcome::Created("Submitted draft".into())),
         diff: None,
-    }))
+    })))
     .unwrap();
     state.poll_reply();
     assert_eq!(state.commit, "Next draft");
     let (tx, request) = pending(state.ticket());
     state.pending = Some(request);
-    tx.send(Reply::Mutation(MutationReply {
+    tx.send(Reply::Mutation(Box::new(MutationReply {
         snapshot: Ok(state.snapshot.clone().unwrap()),
         notice: Notice::error("Could not create commit", "hook rejected it"),
         committed: None,
         diff: None,
-    }))
+    })))
     .unwrap();
     state.poll_reply();
     assert_eq!(state.commit, "Next draft");

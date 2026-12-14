@@ -1,7 +1,6 @@
 //! Provider catalog adapter for the shared assistant composer.
 use super::{CodexUi, catalog::resolve_effort};
 use crate::assistant_ui::composer::{self, Choice, Selector};
-use egui;
 use serde_json::json;
 impl CodexUi {
     pub(super) fn show_composer(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
@@ -98,10 +97,12 @@ impl CodexUi {
             ui,
             id,
             &mut self.input,
-            self.composer_input_height,
-            enabled,
-            self.busy,
-            self.turn_id.is_some(),
+            composer::Options {
+                input_height: self.composer_input_height,
+                can_send: enabled,
+                busy: self.busy,
+                can_interrupt: self.turn_id.is_some(),
+            },
             selectors,
         );
         if let Some(index) = action.selected[0] {
@@ -128,10 +129,10 @@ impl CodexUi {
         if action.send {
             self.send_turn();
         }
-        if action.interrupt {
-            if let (Some(thread), Some(turn)) = (&self.thread_id, &self.turn_id) {
-                let _ = self.send("turn/interrupt", json!({"threadId":thread,"turnId":turn}));
-            }
+        if action.interrupt
+            && let (Some(thread), Some(turn)) = (&self.thread_id, &self.turn_id)
+        {
+            let _ = self.send("turn/interrupt", json!({"threadId":thread,"turnId":turn}));
         }
     }
 }

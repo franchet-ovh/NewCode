@@ -1,7 +1,6 @@
 mod jobs;
 mod queue;
 mod recovery;
-use egui;
 use focus_addon_sdk::{
     AgentCall, AgentEnvironment, AgentGitContext, AgentRecord, AgentTaskSummary, Service,
     ServiceReply,
@@ -488,10 +487,10 @@ impl Panel for App {
         } else {
             format!("IA Harness: {selected}")
         });
-        if ui.button("Configure Agents…").clicked() {
-            if let Some(host) = &self.host {
-                host.request(Service::ManageAddons);
-            }
+        if ui.button("Configure Agents…").clicked()
+            && let Some(host) = &self.host
+        {
+            host.request(Service::ManageAddons);
         }
         if let Some(error) = &self.gitlab_queue.error {
             ui.label(format!("GitLab issue queue: {error}"));
@@ -556,7 +555,7 @@ impl Panel for App {
                     if record.request.session.selection.mode == "plan" { ui.label("Planning · no worktree"); } else { ui.label("Worktree:"); ui.monospace(record.worktree.display().to_string()); }
                     ui.horizontal_wrapped(|ui| {
                         if !record.worktree.as_os_str().is_empty() && ui.button("Copy path").clicked() { ctx.copy_text(record.worktree.display().to_string()); }
-                        if ui.add_enabled(!deleting && record.status != "deleting" && record.worktree.is_dir(), egui::Button::new("Open worktree")).clicked() { if let Some(host) = &self.host { host.request(Service::OpenWorkspace { path: record.worktree.clone() }); } }
+                        if ui.add_enabled(!deleting && record.status != "deleting" && record.worktree.is_dir(), egui::Button::new("Open worktree")).clicked() && let Some(host) = &self.host { host.request(Service::OpenWorkspace { path: record.worktree.clone() }); }
                         if deleting {
                             ui.spinner();
                         } else if self.jobs.can_delete(&record) {
@@ -619,10 +618,10 @@ impl Panel for App {
                 ctx.request_repaint();
             }
         }
-        if let Some((record, recode)) = retry {
-            if let Err(error) = self.retry(record, recode, ctx) {
-                self.error = Some(error);
-            }
+        if let Some((record, recode)) = retry
+            && let Err(error) = self.retry(record, recode, ctx)
+        {
+            self.error = Some(error);
         }
     }
 }

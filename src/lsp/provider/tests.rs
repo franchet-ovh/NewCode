@@ -45,8 +45,8 @@ fn provider_with_symbol_capability(capability: Value) -> Provider {
         Path::new("/workspace/a.py"),
         2,
         vec![
-            ("/workspace/a.py".into(), "pr".into(), false),
-            ("/workspace/b.py".into(), "unsaved = 1".into(), true),
+            ("/workspace/a.py".into(), "pr", false),
+            ("/workspace/b.py".into(), "unsaved = 1", true),
         ],
     );
     p.event(Message::notification(
@@ -226,8 +226,8 @@ fn open_buffers_sync_incrementally_and_saves_do_not_poll() {
         Path::new("/workspace/a.py"),
         3,
         vec![
-            ("/workspace/a.py".into(), "pri".into(), true),
-            ("/workspace/b.py".into(), "unsaved = 1".into(), true),
+            ("/workspace/a.py".into(), "pri", true),
+            ("/workspace/b.py".into(), "unsaved = 1", true),
         ],
     );
     p.complete();
@@ -261,7 +261,7 @@ fn late_completion_cannot_edit_a_new_snapshot_or_closed_document() {
     p.update(
         Path::new("/workspace/a.py"),
         2,
-        vec![("/workspace/a.py".into(), "xx".into(), true)],
+        vec![("/workspace/a.py".into(), "xx", true)],
     );
     p.receive(json!({"jsonrpc":"2.0","id":id,"result":[{"label":"print"}]}));
     assert!(p.completions.is_empty());
@@ -269,7 +269,7 @@ fn late_completion_cannot_edit_a_new_snapshot_or_closed_document() {
     p.update(
         Path::new("/workspace/b.py"),
         0,
-        vec![("/workspace/b.py".into(), "".into(), false)],
+        vec![("/workspace/b.py".into(), "", false)],
     );
     assert!(
         p.pending
@@ -291,7 +291,7 @@ fn diagnostics_replace_clear_and_reject_obsolete_generations() {
     p.update(
         Path::new("/workspace/a.py"),
         3,
-        vec![("/workspace/a.py".into(), "pri".into(), true)],
+        vec![("/workspace/a.py".into(), "pri", true)],
     );
     assert!(!p.diagnostics.contains_key(Path::new("/workspace/a.py")));
     p.diagnose(&diagnostic);
@@ -331,7 +331,7 @@ fn formatting_is_versioned_and_never_writes_to_disk() {
     p.update(
         Path::new("/workspace/a.py"),
         3,
-        vec![("/workspace/a.py".into(), "new".into(), true)],
+        vec![("/workspace/a.py".into(), "new", true)],
     );
     p.receive(json!({"jsonrpc":"2.0","id":id,"result":[]}));
     assert!(p.changes.is_empty());
@@ -359,8 +359,8 @@ fn idle_activity_and_symbol_switching_follow_user_events() {
         Path::new("/workspace/a.py"),
         2,
         vec![
-            ("/workspace/a.py".into(), "pr".into(), false),
-            ("/workspace/b.py".into(), "unsaved = 1".into(), true),
+            ("/workspace/a.py".into(), "pr", false),
+            ("/workspace/b.py".into(), "unsaved = 1", true),
         ],
     );
     assert!(p.idle());
@@ -370,8 +370,8 @@ fn idle_activity_and_symbol_switching_follow_user_events() {
         Path::new("/workspace/b.py"),
         0,
         vec![
-            ("/workspace/a.py".into(), "pr".into(), false),
-            ("/workspace/b.py".into(), "unsaved = 1".into(), true),
+            ("/workspace/a.py".into(), "pr", false),
+            ("/workspace/b.py".into(), "unsaved = 1", true),
         ],
     );
     p.tick();
@@ -380,8 +380,8 @@ fn idle_activity_and_symbol_switching_follow_user_events() {
         Path::new("/workspace/a.py"),
         2,
         vec![
-            ("/workspace/a.py".into(), "pr".into(), false),
-            ("/workspace/b.py".into(), "unsaved = 1".into(), true),
+            ("/workspace/a.py".into(), "pr", false),
+            ("/workspace/b.py".into(), "unsaved = 1", true),
         ],
     );
     p.tick();
@@ -513,7 +513,7 @@ fn idle_deadlines_do_not_request_continuous_repaints_and_failures_stop_once() {
     p.update(
         Path::new("/workspace/a.py"),
         3,
-        vec![("/workspace/a.py".into(), "pri".into(), true)],
+        vec![("/workspace/a.py".into(), "pri", true)],
     );
     assert!(p.next_wake() <= Duration::from_millis(500));
     p.fail("server failed");

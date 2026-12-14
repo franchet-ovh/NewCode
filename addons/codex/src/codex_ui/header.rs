@@ -1,7 +1,6 @@
 //! Codex lifecycle/session adapter for the common assistant header.
 use super::{CodexUi, catalog::session_label};
 use crate::assistant_ui::header::{self, Action, Header, Session};
-use egui;
 use std::path::Path;
 impl CodexUi {
     pub(super) fn show_header(

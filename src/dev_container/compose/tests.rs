@@ -283,10 +283,7 @@ fn bundled_image_build_succeeds_through_launcher() {
     start(&configuration, ["build", configuration.service.as_str()]).unwrap();
 }
 
-pub(in crate::dev_container) fn start<I, S>(
-    configuration: &Configuration,
-    args: I,
-) -> Result<Vec<u8>, String>
+fn start<I, S>(configuration: &Configuration, args: I) -> Result<Vec<u8>, String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,

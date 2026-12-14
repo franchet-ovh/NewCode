@@ -47,10 +47,10 @@ impl CodexUi {
             params["model"] = json!(self.model);
         }
         params["effort"] = json!(self.effort);
-        if let Some(mode) = &self.mode {
-            if !self.model.is_empty() {
-                params["collaborationMode"] = json!({"mode":mode["mode"],"settings":{"model":self.model,"reasoning_effort":self.effort,"developer_instructions":null}});
-            }
+        if let Some(mode) = &self.mode
+            && !self.model.is_empty()
+        {
+            params["collaborationMode"] = json!({"mode":mode["mode"],"settings":{"model":self.model,"reasoning_effort":self.effort,"developer_instructions":null}});
         }
         params
     }
@@ -109,15 +109,11 @@ impl CodexUi {
 
     pub(super) fn respond_decision(&mut self, index: usize, decision: &str) {
         let pending = self.pending.remove(index);
-        let response = if pending.method.contains("fileChange") {
-            json!({"decision":decision})
-        } else {
-            json!({"decision":decision})
-        };
-        if let Some(server) = self.server.as_mut() {
-            if let Err(e) = server.respond(pending.id, response) {
-                self.status = e;
-            }
+        let response = json!({"decision":decision});
+        if let Some(server) = self.server.as_mut()
+            && let Err(e) = server.respond(pending.id, response)
+        {
+            self.status = e;
         }
     }
 

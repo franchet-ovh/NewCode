@@ -305,7 +305,7 @@ impl EditorApp {
                                     let (errors, warnings) = session::diagnostic_counts();
                                     if ui
                                         .add(
-                                            theme::menu_item(&format!(
+                                            theme::menu_item(format!(
                                                 "Logs: {errors} errors, {warnings} warnings"
                                             ))
                                             .wrap(),

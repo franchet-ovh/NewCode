@@ -178,10 +178,10 @@ fn host_round_trip(root: &std::path::Path) {
     );
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        if let Ok(url) = std::fs::read_to_string(root.join("opened-link")) {
-            if url == "https://example.invalid/docs" {
-                break;
-            }
+        if let Ok(url) = std::fs::read_to_string(root.join("opened-link"))
+            && url == "https://example.invalid/docs"
+        {
+            break;
         }
         assert!(
             Instant::now() < deadline,

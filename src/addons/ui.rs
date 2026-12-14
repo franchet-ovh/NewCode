@@ -4,20 +4,16 @@ use std::fs;
 
 impl Addon {
     pub(super) fn load_icon(&mut self, ctx: &egui::Context) {
-        if self.icon.is_none() {
-            if let Ok(bytes) = fs::read(self.directory.join(&self.manifest.icon)) {
-                if let Ok(image) =
-                    image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-                {
-                    let image = image.to_rgba8();
-                    let image = egui::ColorImage::from_rgba_unmultiplied(
-                        [image.width() as usize, image.height() as usize],
-                        image.as_raw(),
-                    );
-                    self.icon =
-                        Some(ctx.load_texture(&self.manifest.id, image, Default::default()));
-                }
-            }
+        if self.icon.is_none()
+            && let Ok(bytes) = fs::read(self.directory.join(&self.manifest.icon))
+            && let Ok(image) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        {
+            let image = image.to_rgba8();
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [image.width() as usize, image.height() as usize],
+                image.as_raw(),
+            );
+            self.icon = Some(ctx.load_texture(&self.manifest.id, image, Default::default()));
         }
     }
 }
@@ -129,10 +125,10 @@ impl Addons {
             ui.spinner();
         }
         if addon.manifest.ui == focus_addon_sdk::Presentation::Surface {
-            if let Some(process) = &addon.process {
-                if let Err(error) = addon.surface.draw(ui, process, self.context.generation) {
-                    addon.error = Some(error);
-                }
+            if let Some(process) = &addon.process
+                && let Err(error) = addon.surface.draw(ui, process, self.context.generation)
+            {
+                addon.error = Some(error);
             }
             return;
         }
@@ -211,18 +207,18 @@ impl Addons {
             });
             return;
         }
-        if let Some(addon) = self.entries.iter_mut().find(|a| a.manifest.id == id) {
-            if let Some(process) = &addon.process {
-                let message = Action {
-                    generation: self.context.generation,
-                    id: action,
-                    values: addon.values.clone(),
-                };
-                if let Err(error) = process.send(Message::notification("action", message)) {
-                    addon.error = Some(error);
-                }
-                addon.working = true;
+        if let Some(addon) = self.entries.iter_mut().find(|a| a.manifest.id == id)
+            && let Some(process) = &addon.process
+        {
+            let message = Action {
+                generation: self.context.generation,
+                id: action,
+                values: addon.values.clone(),
+            };
+            if let Err(error) = process.send(Message::notification("action", message)) {
+                addon.error = Some(error);
             }
+            addon.working = true;
         }
     }
     pub fn activity(&mut self, ui: &mut egui::Ui, selected: bool) -> bool {

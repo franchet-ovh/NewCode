@@ -77,7 +77,7 @@ pub(crate) fn detach() -> io::Result<bool> {
                     ),
                 )
             })?;
-        return Ok(true);
+        Ok(true)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     Ok(false)

@@ -140,17 +140,17 @@ fn status_bar_reserves_its_full_height_and_keeps_text_visible() {
                 );
                 let mut found = false;
                 for shape in &output.shapes {
-                    if let egui::Shape::Text(text) = &shape.shape {
-                        if text.galley.job.text == "More" {
-                            found = true;
-                            let rect = text.visual_bounding_rect();
-                            assert!(
-                                shape.clip_rect.expand(1.0).contains_rect(rect),
-                                "Status text {rect:?} clipped by {:?}",
-                                shape.clip_rect
-                            );
-                            assert!(rect.bottom() <= size.y);
-                        }
+                    if let egui::Shape::Text(text) = &shape.shape
+                        && text.galley.job.text == "More"
+                    {
+                        found = true;
+                        let rect = text.visual_bounding_rect();
+                        assert!(
+                            shape.clip_rect.expand(1.0).contains_rect(rect),
+                            "Status text {rect:?} clipped by {:?}",
+                            shape.clip_rect
+                        );
+                        assert!(rect.bottom() <= size.y);
                     }
                 }
                 assert!(found, "Missing status overflow control");

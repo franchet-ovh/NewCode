@@ -343,11 +343,11 @@ impl Addons {
             return;
         }
         if addon.manifest.ui == focus_addon_sdk::Presentation::Surface {
-            if let Some(process) = &addon.process {
-                if let Err(error) = addon.surface.draw(ui, process, self.context.generation) {
-                    addon.error = Some(error);
-                    addon.process = None;
-                }
+            if let Some(process) = &addon.process
+                && let Err(error) = addon.surface.draw(ui, process, self.context.generation)
+            {
+                addon.error = Some(error);
+                addon.process = None;
             }
         } else {
             let mut action = None;

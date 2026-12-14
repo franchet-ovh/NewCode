@@ -17,9 +17,6 @@ where
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-pub(super) use tests::start;
-
 pub(super) fn start_override(configuration: &Configuration) -> Result<Value, String> {
     // Compose normally resolves build contexts from the first Compose file.
     // The runtime uses the host workspace as its project directory for stable

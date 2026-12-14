@@ -3,7 +3,6 @@ use crate::{
     codex_ui::{CodexUi, messages::PendingRequest},
     ui_theme as theme,
 };
-use egui;
 use serde_json::{Value, json};
 use std::{sync::mpsc::Receiver, time::Duration};
 

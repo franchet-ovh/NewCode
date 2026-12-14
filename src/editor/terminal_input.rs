@@ -45,10 +45,9 @@ impl EditorApp {
             matches!(event,
             Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. }
             if hits_terminal(*pos))
-        }) {
-            if let Some(id) = widget_id {
-                ctx.memory_mut(|memory| memory.request_focus(id));
-            }
+        }) && let Some(id) = widget_id
+        {
+            ctx.memory_mut(|memory| memory.request_focus(id));
         }
         if !focused(ctx) {
             return;

@@ -177,11 +177,9 @@ impl Worker {
                         }
                         // Taking a snapshot advances its texture revision and drains one-shot
                         // commands. Never take another until the GUI has applied this one.
-                        if !awaiting_frame {
-                            if let Some(frame) = host.runtime.snapshot(CLIENT)? {
-                                notify(Event::Frame(Box::new(frame)));
-                                awaiting_frame = true;
-                            }
+                        if !awaiting_frame && let Some(frame) = host.runtime.snapshot(CLIENT)? {
+                            notify(Event::Frame(Box::new(frame)));
+                            awaiting_frame = true;
                         }
                     }
                     Ok::<_, String>(())
@@ -263,14 +261,13 @@ impl HttpReader {
         let reader_stopped = stopped.clone();
         let thread = std::thread::spawn(move || {
             while !reader_stopped.load(Ordering::Acquire) {
-                if let Ok(Some(request)) = server.recv_timeout(MAINTENANCE_INTERVAL) {
-                    if let Err(
+                if let Ok(Some(request)) = server.recv_timeout(MAINTENANCE_INTERVAL)
+                    && let Err(
                         mpsc::TrySendError::Full(Command::Http(request))
                         | mpsc::TrySendError::Disconnected(Command::Http(request)),
                     ) = sender.try_send(Command::Http(request))
-                    {
-                        super::respond(request, 503, "text/plain", "Editor is busy", false);
-                    }
+                {
+                    super::respond(request, 503, "text/plain", "Editor is busy", false);
                 }
             }
         });

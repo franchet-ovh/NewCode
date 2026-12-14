@@ -381,14 +381,14 @@ impl Terminal {
         // The worker owns all resources until shutdown completes. Closing a tab
         // or switching workspaces never waits for a shell on the UI thread.
         spawn_shutdown(move || {
-            if let Ok(master) = pty.master.lock() {
-                if let Some(fd) = master.as_ref().and_then(|master| master.as_raw_fd()) {
-                    // SAFETY: fd belongs to the live PTY. Never signal our own group.
-                    let group = unsafe { libc::tcgetpgrp(fd) };
-                    if group > 0 && group != unsafe { libc::getpgrp() } {
-                        unsafe {
-                            libc::kill(-group, libc::SIGHUP);
-                        }
+            if let Ok(master) = pty.master.lock()
+                && let Some(fd) = master.as_ref().and_then(|master| master.as_raw_fd())
+            {
+                // SAFETY: fd belongs to the live PTY. Never signal our own group.
+                let group = unsafe { libc::tcgetpgrp(fd) };
+                if group > 0 && group != unsafe { libc::getpgrp() } {
+                    unsafe {
+                        libc::kill(-group, libc::SIGHUP);
                     }
                 }
             }
@@ -404,12 +404,11 @@ impl Terminal {
             // Close the last master descriptor even if the widget still holds
             // a Pty reference. This releases Darwin's terminal-exit drain wait.
             drop(pty.master.lock().unwrap_or_else(|e| e.into_inner()).take());
-            if !reaped {
-                if let Some(mut child) = child {
-                    if let Err(error) = child.wait() {
-                        log::warn!("Terminal child reap failed: {error}");
-                    }
-                }
+            if !reaped
+                && let Some(mut child) = child
+                && let Err(error) = child.wait()
+            {
+                log::warn!("Terminal child reap failed: {error}");
             }
         });
     }
@@ -457,10 +456,10 @@ fn reap_after_close(mut child: ShellChild, master: Option<Box<dyn MasterPty + Se
     // Startup failed before I/O workers existed: close the PTY before waiting.
     spawn_shutdown(move || {
         drop(master);
-        if !terminate_child(&mut child) {
-            if let Err(error) = child.wait() {
-                log::warn!("Terminal child reap failed: {error}");
-            }
+        if !terminate_child(&mut child)
+            && let Err(error) = child.wait()
+        {
+            log::warn!("Terminal child reap failed: {error}");
         }
     });
 }

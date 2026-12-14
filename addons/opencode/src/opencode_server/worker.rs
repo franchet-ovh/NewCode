@@ -124,9 +124,7 @@ fn serve(
     let health = execute(&client, &url, cwd, "GET", "/global/health", None)?;
     *endpoint.lock().unwrap() = Some(url.clone());
     serve_requests(
-        client,
-        &url,
-        cwd,
+        (client, &url, cwd),
         commands,
         events,
         cancel,
@@ -157,9 +155,7 @@ pub(super) fn connect(
     let client = client()?;
     let health = execute(&client, url, cwd, "GET", "/global/health", None)?;
     serve_requests(
-        client,
-        url,
-        cwd,
+        (client, url, cwd),
         commands,
         events,
         cancel,
@@ -184,9 +180,7 @@ fn client() -> Result<Client, String> {
 }
 
 fn serve_requests(
-    client: Client,
-    url: &str,
-    cwd: &std::path::Path,
+    (client, url, cwd): (Client, &str, &std::path::Path),
     commands: Receiver<Request>,
     events: &Events,
     cancel: &Arc<AtomicBool>,

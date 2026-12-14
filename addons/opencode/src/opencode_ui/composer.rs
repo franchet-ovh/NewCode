@@ -1,7 +1,6 @@
 //! Provider catalog adapter for the shared assistant composer.
 use super::{OpenCodeUi, Operation};
 use crate::assistant_ui::composer::{self, Choice, Selector};
-use egui;
 impl OpenCodeUi {
     pub(super) fn composer(&mut self, ui: &mut egui::Ui) {
         let enabled = self.online && !self.locked();
@@ -88,10 +87,12 @@ impl OpenCodeUi {
             ui,
             id,
             &mut self.input,
-            self.composer_input_height,
-            can_send,
-            self.busy,
-            can_interrupt,
+            composer::Options {
+                input_height: self.composer_input_height,
+                can_send,
+                busy: self.busy,
+                can_interrupt,
+            },
             selectors,
         );
         if let Some(index) = action.selected[0] {
@@ -121,15 +122,15 @@ impl OpenCodeUi {
         if action.send {
             self.submit(false);
         }
-        if action.interrupt {
-            if let Some(id) = &self.session {
-                self.request(
-                    Operation::Abort,
-                    "POST",
-                    format!("/session/{id}/abort"),
-                    None,
-                );
-            }
+        if action.interrupt
+            && let Some(id) = &self.session
+        {
+            self.request(
+                Operation::Abort,
+                "POST",
+                format!("/session/{id}/abort"),
+                None,
+            );
         }
     }
 }

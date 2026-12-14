@@ -585,7 +585,6 @@ name = "focus-addon-support"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "dirs",
  "egui",
  "egui_commonmark",
  "env_logger",

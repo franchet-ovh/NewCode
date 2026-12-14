@@ -326,24 +326,23 @@ impl EditorApp {
                                         (ctx.viewport_rect().height() - 100.0).clamp(44.0, 360.0),
                                     )
                                     .show(ui, |ui| {
-                                        if let Some((path, tooltip)) = &diff_tab {
-                                            if (filter.is_empty()
+                                        if let Some((path, tooltip)) = &diff_tab
+                                            && (filter.is_empty()
                                                 || tooltip.to_lowercase().contains(&filter))
-                                                && ui
-                                                    .add(
-                                                        theme::menu_item(format!(
-                                                            "{} (diff)\n{tooltip}",
-                                                            path.file_name()
-                                                                .unwrap_or_default()
-                                                                .to_string_lossy()
-                                                        ))
-                                                        .checked(diff_active),
-                                                    )
-                                                    .clicked()
-                                            {
-                                                switch_diff = true;
-                                                ui.close();
-                                            }
+                                            && ui
+                                                .add(
+                                                    theme::menu_item(format!(
+                                                        "{} (diff)\n{tooltip}",
+                                                        path.file_name()
+                                                            .unwrap_or_default()
+                                                            .to_string_lossy()
+                                                    ))
+                                                    .checked(diff_active),
+                                                )
+                                                .clicked()
+                                        {
+                                            switch_diff = true;
+                                            ui.close();
                                         }
                                         for path in &open_files {
                                             let full_path = path.display().to_string();

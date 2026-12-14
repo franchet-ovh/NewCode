@@ -128,7 +128,7 @@ fn workspace_switch_restores_state_and_handles_unsaved_choices() {
     );
     app.request_workspace(a.clone());
     app.resolve_workspace_switch(CloseChoice::Discard, &ctx);
-    assert_eq!(app.open_files, [file_a.clone()]);
+    assert_eq!(app.open_files, std::slice::from_ref(&file_a));
     assert_eq!(app.buffer, "a disk");
     assert_eq!(app.settings.appearance, Appearance::Light);
     app.select_appearance(&ctx, Appearance::Glacier);
@@ -155,7 +155,7 @@ fn workspace_switch_restores_state_and_handles_unsaved_choices() {
     std::fs::write(&file_a, "a disk").unwrap();
     app.resolve_workspace_switch(CloseChoice::Save, &ctx);
     assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "edited a");
-    assert_eq!(app.open_files, [file_b.clone()]);
+    assert_eq!(app.open_files, std::slice::from_ref(&file_b));
     assert_eq!(app.buffer, "b disk");
     assert!(app.settings.addon_enabled["codex"]);
     assert_eq!(app.settings.explorer_width, 360.0);

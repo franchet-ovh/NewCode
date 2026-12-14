@@ -42,7 +42,9 @@ impl Painter {
             let image = egui::ColorImage::new(
                 texture.size,
                 bytes
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|pixel| {
                         egui::Color32::from_rgba_premultiplied(
                             pixel[0], pixel[1], pixel[2], pixel[3],
@@ -72,7 +74,9 @@ impl Painter {
                 .decode(&mesh.indices)
                 .map_err(|_| "Invalid indices")?;
             let vertices = vertices
-                .chunks_exact(20)
+                .as_chunks::<20>()
+                .0
+                .iter()
                 .map(|bytes| {
                     let float = |at| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
                     egui::epaint::Vertex {
@@ -85,8 +89,10 @@ impl Painter {
                 })
                 .collect();
             let indices = indices
-                .chunks_exact(4)
-                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&bytes| u32::from_le_bytes(bytes))
                 .collect();
             self.meshes.push((
                 egui::Rect::from_min_max(
@@ -215,10 +221,9 @@ impl NativeApp {
                         .frame
                         .as_ref()
                         .and_then(|previous| previous.title.clone())
+                    && let Some(title) = &frame.title
                 {
-                    if let Some(title) = &frame.title {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
-                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
                 }
                 let reset = if let Err(error) = self.painter.update(ctx, &frame) {
                     log::warn!("Native viewer: {error}");
@@ -353,17 +358,15 @@ impl eframe::App for NativeApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.painter.draw(ui))
             .inner;
-        if owned {
-            if let Some(frame) = &self.frame {
-                ctx.set_cursor_icon(frame.output.cursor_icon);
-                ctx.output_mut(|output| {
-                    output.ime = frame.output.ime.map(|mut ime| {
-                        ime.rect = transform * ime.rect;
-                        ime.cursor_rect = transform * ime.cursor_rect;
-                        ime
-                    })
-                });
-            }
+        if owned && let Some(frame) = &self.frame {
+            ctx.set_cursor_icon(frame.output.cursor_icon);
+            ctx.output_mut(|output| {
+                output.ime = frame.output.ime.map(|mut ime| {
+                    ime.rect = transform * ime.rect;
+                    ime.cursor_rect = transform * ime.cursor_rect;
+                    ime
+                })
+            });
         }
         if self.close_confirmation {
             egui::Modal::new(egui::Id::new("close_native_editor")).show(&ctx, |ui| {

@@ -172,12 +172,10 @@ fn plan_session(
                     if item["type"] == "commandExecution"
                         && (item["status"] == "failed"
                             || item["exitCode"].as_i64().is_some_and(|code| code != 0))
-                    {
-                        if let Some(detail) =
+                        && let Some(detail) =
                             item["aggregatedOutput"].as_str().and_then(diagnostic_event)
-                        {
-                            emit(detail)?;
-                        }
+                    {
+                        emit(detail)?;
                     }
                     if matches!(item["type"].as_str(), Some("agentMessage" | "plan")) {
                         final_text = item["text"].as_str().unwrap_or_default().into();

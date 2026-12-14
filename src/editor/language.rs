@@ -36,7 +36,7 @@ impl EditorApp {
                 .active_file
                 .as_ref()
                 .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
-            if active.as_ref() != Some(&edit.path) || self.buffer != &*edit.before {
+            if active.as_ref() != Some(&edit.path) || self.buffer != *edit.before {
                 self.status = "Language edit discarded because the document changed".into();
                 continue;
             }
@@ -395,8 +395,13 @@ impl EditorApp {
                 _ => colors.muted,
             };
             // Source text is unwrapped, so galley rows are document lines.
-            for line_index in first.max(visible_start)..visible_end.min(last + 1) {
-                let row = rows[line_index].rect().translate(edit.galley_pos.to_vec2());
+            for (line_index, row) in rows
+                .iter()
+                .enumerate()
+                .take(visible_end.min(last + 1))
+                .skip(first.max(visible_start))
+            {
+                let row = row.rect().translate(edit.galley_pos.to_vec2());
                 if line_index == first {
                     ui.painter()
                         .with_clip_rect(gutter.intersect(ui.clip_rect()))

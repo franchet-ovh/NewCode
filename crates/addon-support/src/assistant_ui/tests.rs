@@ -116,10 +116,12 @@ fn assert_long_draft_layout(os: egui::os::OperatingSystem) {
                         ui,
                         id,
                         &mut input,
-                        input_height,
-                        true,
-                        true,
-                        true,
+                        composer::Options {
+                            input_height,
+                            can_send: true,
+                            busy: true,
+                            can_interrupt: true,
+                        },
                         selectors,
                     );
                     sent += usize::from(action.send);

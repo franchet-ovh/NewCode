@@ -81,12 +81,12 @@ impl EditorApp {
             }
         };
         self.clear_columns();
-        if self.dirty {
-            if let Some(outgoing) = self.active_file.clone() {
-                self.keep_preview(&outgoing);
-                self.unsaved_files
-                    .insert(outgoing, std::mem::take(&mut self.buffer));
-            }
+        if self.dirty
+            && let Some(outgoing) = self.active_file.clone()
+        {
+            self.keep_preview(&outgoing);
+            self.unsaved_files
+                .insert(outgoing, std::mem::take(&mut self.buffer));
         }
         let existing = self.open_files.contains(&path);
         if mode == OpenMode::Preview && !existing {

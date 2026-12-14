@@ -65,10 +65,10 @@ fn open_diff(app: &mut EditorApp, ctx: &egui::Context, root: &Path, name: &str) 
     let pos = loop {
         let output = render(app, vec![]);
         if let Some(pos) = output.shapes.iter().find_map(|shape| {
-            if let egui::Shape::Text(text) = &shape.shape {
-                if text.galley.job.text == name {
-                    return Some(text.pos + text.galley.size() * 0.5);
-                }
+            if let egui::Shape::Text(text) = &shape.shape
+                && text.galley.job.text == name
+            {
+                return Some(text.pos + text.galley.size() * 0.5);
             }
             None
         }) {

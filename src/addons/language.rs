@@ -122,10 +122,8 @@ impl Addons {
             self.stop_language();
             return output(ServerState::Starting, "Language addon update pending");
         }
-        if restart {
-            if let Some(entry) = self.entries.iter_mut().find(|a| a.manifest.id == target) {
-                entry.error = None;
-            }
+        if restart && let Some(entry) = self.entries.iter_mut().find(|a| a.manifest.id == target) {
+            entry.error = None;
         }
         let entry = self
             .entries
@@ -325,15 +323,14 @@ impl Addons {
     }
     pub(super) fn language_event(&mut self, addon: &str, incarnation: u64, message: Message) {
         if message.method.as_deref() == Some("lsp.stopped") {
-            if let Some(provider) = &mut self.language {
-                if provider.addon == addon
-                    && provider.incarnation == incarnation
-                    && message.params.as_ref().is_some_and(|v| {
-                        v["generation"] == provider.generation && v["session"] == provider.session
-                    })
-                {
-                    provider.stopped = true;
-                }
+            if let Some(provider) = &mut self.language
+                && provider.addon == addon
+                && provider.incarnation == incarnation
+                && message.params.as_ref().is_some_and(|v| {
+                    v["generation"] == provider.generation && v["session"] == provider.session
+                })
+            {
+                provider.stopped = true;
             }
             if self.language_retiring.as_ref().is_some_and(|r| {
                 r.addon == addon
@@ -360,10 +357,11 @@ impl Addons {
             }
             return;
         }
-        if let Some(provider) = &mut self.language {
-            if provider.addon == addon && provider.incarnation == incarnation {
-                provider.event(message);
-            }
+        if let Some(provider) = &mut self.language
+            && provider.addon == addon
+            && provider.incarnation == incarnation
+        {
+            provider.event(message);
         }
     }
 }

@@ -1,7 +1,6 @@
 //! Provider-owned permissions and single/multiple-choice questions.
 use super::{OpenCodeUi, Operation, string};
 use crate::ui_theme as theme;
-use egui;
 use serde_json::json;
 impl OpenCodeUi {
     pub(super) fn approvals(&mut self, ui: &mut egui::Ui) {
@@ -191,10 +190,9 @@ impl OpenCodeUi {
                 .questions
                 .iter()
                 .any(|r| string(r, "id") == id && r["_v2"] == true)
+                && let Some(session) = &self.session
             {
-                if let Some(session) = &self.session {
-                    path = format!("/api/session/{session}{path}");
-                }
+                path = format!("/api/session/{session}{path}");
             }
             self.request(Operation::QuestionAnswer { id }, "POST", path, body);
         }

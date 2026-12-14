@@ -3,7 +3,6 @@
 use super::CodexUi;
 use crate::assistant_ui::content;
 use crate::ui_theme::{self as theme, Icon};
-use egui;
 
 impl CodexUi {
     pub(super) fn show_conversation(&mut self, ui: &mut egui::Ui) {
@@ -110,12 +109,10 @@ impl CodexUi {
                     });
                     ui.add_space(10.0);
                 }
-                if go_clicked {
-                    if let Err(error) = self.go() {
-                        self.status = error.clone();
-                        self.messages
-                            .push(super::messages::Message::new("Error", error));
-                    }
+                if go_clicked && let Err(error) = self.go() {
+                    self.status = error.clone();
+                    self.messages
+                        .push(super::messages::Message::new("Error", error));
                 }
                 for index in (0..self.pending.len()).rev() {
                     let pending_id = self.pending[index].id.clone();

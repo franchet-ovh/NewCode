@@ -125,10 +125,11 @@ pub(super) fn render(
                     &options.help,
                 );
                 *entry = Value::String(text);
-                if (response.changed() || entry.as_str() != Some(value.as_str())) && !busy {
-                    if let Some(id) = &options.on_change {
-                        *action = Some(id.clone());
-                    }
+                if (response.changed() || entry.as_str() != Some(value.as_str()))
+                    && !busy
+                    && let Some(id) = &options.on_change
+                {
+                    *action = Some(id.clone());
                 }
             }
             Widget::Checkbox { id, label, checked } => {
@@ -169,10 +170,10 @@ pub(super) fn render(
                     });
                 response.response.labelled_by(label_response.id);
                 *entry = Value::String(value);
-                if entry.as_str() != Some(previous.as_str()) {
-                    if let Some(id) = on_change {
-                        *action = Some(id.clone());
-                    }
+                if entry.as_str() != Some(previous.as_str())
+                    && let Some(id) = on_change
+                {
+                    *action = Some(id.clone());
                 }
             }
             Widget::Link { label, url } => {

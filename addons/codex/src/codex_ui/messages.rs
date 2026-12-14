@@ -1,7 +1,6 @@
 //! Message data, restored-history conversion, and streamed item updates.
 
 use super::{CodexUi, reasoning::ReasoningText};
-use egui;
 use serde_json::Value;
 
 pub(super) struct PendingRequest {
@@ -178,14 +177,14 @@ impl CodexUi {
             reasoning.update(&item);
             message.text = reasoning.text();
         }
-        if kind == "fileChange" {
-            if let Some(changes) = item.get("changes").and_then(Value::as_array) {
-                message.text = changes
-                    .iter()
-                    .filter_map(|c| c.get("path").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-            }
+        if kind == "fileChange"
+            && let Some(changes) = item.get("changes").and_then(Value::as_array)
+        {
+            message.text = changes
+                .iter()
+                .filter_map(|c| c.get("path").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
         }
     }
 }

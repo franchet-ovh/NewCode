@@ -186,12 +186,11 @@ impl Runtime {
         self.viewers.get_mut(client).unwrap().last_seen = Instant::now();
         if self.control(client).owned && input.epoch == Some(self.epoch) {
             // Process logical key/pointer boundaries locally, avoiding one WAN round trip per key.
-            let mut remaining = input.events.clone().into_iter().peekable();
             let mut frames = Vec::new();
             let mut batch = Vec::new();
             let mut key = false;
             let mut text = false;
-            while let Some(event) = remaining.next() {
+            for event in input.events.iter().cloned() {
                 let pressed = matches!(event, eframe::egui::Event::Key { pressed: true, .. });
                 if pressed && (key || text) && !batch.is_empty() {
                     frames.push(std::mem::take(&mut batch));

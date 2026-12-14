@@ -134,12 +134,12 @@ impl Addons {
         }
         if message.method.as_deref() == Some("assistant.capabilities") {
             let params = message.params.unwrap_or_default();
-            if params["generation"].as_u64() == Some(self.context.generation) {
-                if let Ok(caps) = serde_json::from_value(params["capabilities"].clone()) {
-                    self.assistants
-                        .capabilities
-                        .insert(addon, (incarnation, self.context.generation, caps));
-                }
+            if params["generation"].as_u64() == Some(self.context.generation)
+                && let Ok(caps) = serde_json::from_value(params["capabilities"].clone())
+            {
+                self.assistants
+                    .capabilities
+                    .insert(addon, (incarnation, self.context.generation, caps));
             }
         } else if let Some(id) = message.id {
             let matches = self

@@ -134,12 +134,11 @@ pub(crate) fn show(ctx: &egui::Context) {
             if ui
                 .add(focus_addon_support::ui_theme::control_button("Up"))
                 .clicked()
+                && let Some(parent) = picker.directory.parent()
             {
-                if let Some(parent) = picker.directory.parent() {
-                    picker.location = parent.display().to_string();
-                    picker.directory = parent.to_path_buf();
-                    picker.overwrite = false;
-                }
+                picker.location = parent.display().to_string();
+                picker.directory = parent.to_path_buf();
+                picker.overwrite = false;
             }
             let response = ui.text_edit_singleline(&mut picker.location);
             if picker.focus_location {

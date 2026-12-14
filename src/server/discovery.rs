@@ -138,14 +138,13 @@ impl Drop for Discovery {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        if let Ok(path) = ServerDescriptor::path() {
-            if std::fs::read(&path)
+        if let Ok(path) = ServerDescriptor::path()
+            && std::fs::read(&path)
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<ServerDescriptor>(&bytes).ok())
                 .is_some_and(|descriptor| descriptor.generation == self.descriptor.generation)
-            {
-                let _ = std::fs::remove_file(path);
-            }
+        {
+            let _ = std::fs::remove_file(path);
         }
     }
 }

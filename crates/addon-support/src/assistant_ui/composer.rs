@@ -30,14 +30,18 @@ pub(super) fn chrome_height(ui: &egui::Ui) -> f32 {
     18.0 + 2.0 * ui.spacing().item_spacing.y + control + control.max(28.0)
 }
 
+pub struct Options {
+    pub input_height: f32,
+    pub can_send: bool,
+    pub busy: bool,
+    pub can_interrupt: bool,
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     id: egui::Id,
     input: &mut String,
-    input_height: f32,
-    can_send: bool,
-    busy: bool,
-    can_interrupt: bool,
+    options: Options,
     selectors: [Selector; 3],
 ) -> Action {
     if ui.available_height() < chrome_height(ui) {
@@ -45,40 +49,22 @@ pub fn show(
             .id_salt(id.with("compact_composer"))
             .min_scrolled_height(0.0)
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                content(
-                    ui,
-                    id,
-                    input,
-                    input_height,
-                    can_send,
-                    busy,
-                    can_interrupt,
-                    selectors,
-                )
-            })
+            .show(ui, |ui| content(ui, id, input, options, selectors))
             .inner;
     }
-    content(
-        ui,
-        id,
-        input,
-        input_height,
-        can_send,
-        busy,
-        can_interrupt,
-        selectors,
-    )
+    content(ui, id, input, options, selectors)
 }
 
 fn content(
     ui: &mut egui::Ui,
     id: egui::Id,
     input: &mut String,
-    input_height: f32,
-    can_send: bool,
-    busy: bool,
-    can_interrupt: bool,
+    Options {
+        input_height,
+        can_send,
+        busy,
+        can_interrupt,
+    }: Options,
     selectors: [Selector; 3],
 ) -> Action {
     let mut action = Action::default();

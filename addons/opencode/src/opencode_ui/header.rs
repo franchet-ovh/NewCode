@@ -4,7 +4,6 @@ use crate::{
     assistant_ui::header::{self, Action, Header, Session},
     ui_theme as theme,
 };
-use egui;
 impl OpenCodeUi {
     pub(super) fn header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let sessions = self

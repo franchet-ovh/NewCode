@@ -26,10 +26,9 @@ impl App {
         if let Some(caps) = self
             .selected_assistant()
             .and_then(|a| a.capabilities.as_ref())
+            && caps.validate(&self.assistant_selection).is_err()
         {
-            if caps.validate(&self.assistant_selection).is_err() {
-                self.assistant_selection = caps.preferred();
-            }
+            self.assistant_selection = caps.preferred();
         }
         self.assistant_notice.clear();
     }
@@ -237,14 +236,12 @@ impl App {
                 widgets.push(W::text("Enable this assistant in Addons first."));
             } else if let Some(error) = &assistant.error {
                 widgets.push(W::text(error));
-            } else if caps.is_none() {
+            } else if let Some(caps) = caps {
+                if !caps.ready {
+                    widgets.push(W::text(format!("{}: {}", assistant.name, caps.status)));
+                }
+            } else {
                 widgets.push(W::text("Waiting for assistant capabilities. Connect the assistant, or update it if these options do not appear."));
-            } else if !caps.unwrap().ready {
-                widgets.push(W::text(format!(
-                    "{}: {}",
-                    assistant.name,
-                    caps.unwrap().status
-                )));
             }
         }
         widgets.push(W::Checkbox {

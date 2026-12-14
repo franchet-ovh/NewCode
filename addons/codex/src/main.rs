@@ -1,4 +1,3 @@
-use egui;
 use focus_addon_sdk::Context;
 use focus_addon_support::{assistant_ui, runner::Panel, ui_theme};
 use std::{
@@ -97,10 +96,10 @@ impl Panel for App {
     }
     fn tick(&mut self, ctx: &egui::Context) {
         self.current.tick(self.context.workspace.as_deref(), ctx);
-        if let (Some(root), Some(id)) = (&self.context.workspace, self.current.saved_session()) {
-            if self.sessions.get(root) != Some(&id) {
-                self.sessions.insert(root.clone(), id);
-            }
+        if let (Some(root), Some(id)) = (&self.context.workspace, self.current.saved_session())
+            && self.sessions.get(root) != Some(&id)
+        {
+            self.sessions.insert(root.clone(), id);
         }
     }
     fn show(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

@@ -2,7 +2,6 @@
 use super::{OpenCodeUi, short, string};
 use crate::assistant_ui::content;
 use crate::ui_theme as theme;
-use egui;
 impl OpenCodeUi {
     pub(super) fn conversation(&mut self, ui: &mut egui::Ui) {
         let height = ui.available_height().max(0.0);

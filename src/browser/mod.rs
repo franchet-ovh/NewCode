@@ -83,11 +83,11 @@ pub(crate) fn respond(
         && header(&request, "Accept-Encoding").is_some_and(|v| v.contains("gzip"))
     {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        if encoder.write_all(&body).is_ok() {
-            if let Ok(compressed) = encoder.finish() {
-                body = compressed;
-                headers.push(Header::from_bytes("Content-Encoding", "gzip").unwrap());
-            }
+        if encoder.write_all(&body).is_ok()
+            && let Ok(compressed) = encoder.finish()
+        {
+            body = compressed;
+            headers.push(Header::from_bytes("Content-Encoding", "gzip").unwrap());
         }
     }
     let mut response = Response::from_data(body).with_status_code(status);

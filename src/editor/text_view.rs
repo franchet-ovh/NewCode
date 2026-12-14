@@ -66,12 +66,10 @@ impl EditorApp {
                     && cached.text_options == Some(text_options)
                     && cached.line_height == line_height
                     && cached.tab_size == tab_size
+                    && let Some(galley) = &cached.galley
+                    && galley.pixels_per_point == ui.ctx().pixels_per_point()
                 {
-                    if let Some(galley) = &cached.galley {
-                        if galley.pixels_per_point == ui.ctx().pixels_per_point() {
-                            return galley.clone();
-                        }
-                    }
+                    return galley.clone();
                 }
             }
             let mut job = colored_job(source, &extension, colors, font.clone());
