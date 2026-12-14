@@ -1664,7 +1664,7 @@ dependencies = [
 
 [[package]]
 name = "focus-editor"
-version = "0.7.6"
+version = "0.8.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
