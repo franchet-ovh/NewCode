@@ -87,6 +87,17 @@ impl Addons {
             if self.context.workspace.is_none() {
                 return Err("Open a workspace first".into());
             }
+            if let Service::PrepareGithubDraft { workspace, .. } = &task.call.service
+                && self
+                    .context
+                    .workspace
+                    .as_ref()
+                    .and_then(|path| path.canonicalize().ok())
+                    .as_ref()
+                    != Some(workspace)
+            {
+                return Err("Open the original job workspace to prepare the draft".into());
+            }
             let source = self
                 .entries
                 .iter()

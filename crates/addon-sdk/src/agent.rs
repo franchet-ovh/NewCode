@@ -38,6 +38,10 @@ pub struct AgentRebaseConflict {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum AgentCheckpoint {
+    LeasedPush {
+        head: String,
+    },
+
     RebaseConflict {
         attempt: u64,
         conflict: AgentRebaseConflict,

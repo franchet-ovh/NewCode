@@ -525,6 +525,10 @@ pub enum Service {
         cursor: u16,
     },
     SyncGithubWorkflow,
+    PrepareGithubDraft {
+        workspace: PathBuf,
+        request: AgentRequest,
+    },
     PrepareGithubIssue {
         request: AgentRequest,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -630,6 +634,21 @@ pub enum GitOperation {
         remote: String,
         branch: String,
         base: String,
+    },
+    PushDraftStarter {
+        remote: String,
+        branch: String,
+        base: String,
+        message: String,
+        url: String,
+    },
+    PublishLeased {
+        remote: String,
+        branch: String,
+        base: String,
+        expected: String,
+        url: String,
+        before_merge: bool,
     },
     DeleteLocal {
         branch: String,
@@ -852,7 +871,8 @@ impl Service {
         match self {
             Self::GithubQueue { .. }
             | Self::SyncGithubWorkflow
-            | Self::PrepareGithubIssue { .. } => Some("github"),
+            | Self::PrepareGithubIssue { .. }
+            | Self::PrepareGithubDraft { .. } => Some("github"),
             Self::GitlabQueue { .. }
             | Self::SyncGitlabWorkflow
             | Self::PrepareGitlabIssue { .. } => Some("gitlab"),

@@ -323,6 +323,122 @@ impl App {
         )
     }
 
+    pub(crate) fn prepare_draft(
+        &mut self,
+        host: &mut impl Host,
+        request: AgentRequest,
+    ) -> Result<Value, String> {
+        let repo = self.repo()?;
+        if request.metadata["repo"] != json!(repo)
+            || request.remote != repo.remote
+            || request.session.selection.mode == "plan"
+            || request.metadata["repair"] == true
+        {
+            return Err("Draft preparation does not match the selected repository or job".into());
+        }
+        let number = request.metadata["number"]
+            .as_u64()
+            .ok_or("Missing issue number")?;
+        let base = request.metadata["base"].as_str().ok_or("Missing PR base")?;
+        let marker = request.metadata["draft_marker"]
+            .as_str()
+            .ok_or("Missing draft marker")?;
+        let branch = &request.branch;
+        let issue = self.api.request(
+            host,
+            self.context.generation,
+            "GET",
+            &format!("{}/issues/{number}", repo.endpoint()),
+            None,
+        )?;
+        if issue["state"] != "open"
+            || (request.metadata["queued"] == true
+                && (!self.automation_enabled() || !has_label(&issue, "ai:validated")))
+        {
+            return Err("Issue is no longer eligible for draft preparation".into());
+        }
+        if branch == base || issue["pull_request"].is_object() {
+            return Err(
+                "Draft preparation requires an issue and a branch distinct from the PR base".into(),
+            );
+        }
+        let url = crate::api::read(
+            host,
+            self.context.generation,
+            &["remote", "get-url", "--push", &request.remote],
+        )?;
+        if crate::parse_remote(&request.remote, url.trim())
+            .is_none_or(|remote| !remote.scope().eq_ignore_ascii_case(&repo.scope()))
+        {
+            return Err("Agent remote pushes to another repository".into());
+        }
+        let pulls = self.branch_pulls(host, &repo, branch)?;
+        let pulls = pulls.as_array().ok_or("Invalid pull request list")?;
+        let branch_endpoint = format!("{}/branches/{}", repo.endpoint(), segment(branch));
+        let starter =
+            match self
+                .api
+                .request(host, self.context.generation, "GET", &branch_endpoint, None)
+            {
+                Ok(existing) if existing["commit"]["commit"]["message"] == marker => {
+                    existing["commit"]["sha"]
+                        .as_str()
+                        .ok_or("Missing draft starter SHA")?
+                        .to_owned()
+                }
+                Ok(_) => return Err("The remote branch already exists with a different tip".into()),
+                Err(error)
+                    if error.contains("404")
+                        && pulls.is_empty()
+                        && request.metadata["starter_sha"].is_null() =>
+                {
+                    crate::api::git(
+                        host,
+                        self.context.generation,
+                        GitOperation::PushDraftStarter {
+                            remote: request.remote.clone(),
+                            branch: branch.clone(),
+                            base: base.into(),
+                            message: marker.into(),
+                            url: url.trim().into(),
+                        },
+                    )?
+                }
+                Err(error) => return Err(error),
+            };
+        let starter = starter.trim();
+        let pr = match pulls.as_slice() {
+            [] if request.metadata["pr_number"].is_null() => self.api.request(host, self.context.generation, "POST",
+                &format!("{}/pulls", repo.endpoint()),
+                Some(json!({"title": issue["title"], "body": format!("Implementing #{number}.\n\n<!-- {marker} -->"), "head": branch, "base": base, "draft": true})))?,
+            [pr] => pr.clone(),
+            [] => return Err("The tracked draft no longer exists".into()),
+            _ => return Err("Multiple pull requests match the draft branch".into()),
+        };
+        if !same_repo_pr(&pr, &repo)
+            || pr["head"]["ref"] != *branch
+            || pr["base"]["ref"] != base
+            || pr["head"]["sha"] != starter
+            || pr["state"] != "open"
+            || pr["draft"] != true
+            || !pr["body"]
+                .as_str()
+                .is_some_and(|body| body.contains(&format!("<!-- {marker} -->")))
+            || !pr["number"].is_u64()
+            || !pr["node_id"].is_string()
+            || !pr["html_url"].is_string()
+            || (request.metadata["pr_number"].is_u64()
+                && (pr["number"] != request.metadata["pr_number"]
+                    || pr["node_id"] != request.metadata["pr_node_id"]
+                    || pr["head"]["sha"] != request.metadata["starter_sha"]))
+        {
+            return Err("Existing pull request does not match this job's draft".into());
+        }
+        Ok(
+            json!({"starter_sha":starter,"pr_number":pr["number"],"pr_node_id":pr["node_id"],"pr_url":pr["html_url"]}),
+        )
+    }
+
     fn publish_agent(&mut self, host: &mut impl Host, record: &AgentRecord) -> Result<(), String> {
         if record.request.metadata["rebase_repair_pending"] == true {
             let mut request = record.request.clone();
@@ -399,6 +515,28 @@ impl App {
             return Err("Agent remote pushes to another repository".into());
         }
         let repair = record.request.metadata["repair"] == true;
+        let starter = record.request.metadata["starter_sha"]
+            .as_str()
+            .filter(|_| !repair);
+        let pushed_head = starter.and_then(|_| record.request.metadata["published_head"].as_str());
+        let draft = if let Some(starter) = starter {
+            let pr_number = tracked_pr_number(record, &repo).ok_or("Missing draft PR number")?;
+            let pr = self.pull_by_number(host, &repo, pr_number)?;
+            if !same_repo_pr(&pr, &repo)
+                || pr["number"] != pr_number
+                || pr["node_id"] != record.request.metadata["pr_node_id"]
+                || pr["state"] != "open"
+                || pr["base"]["ref"] != base
+                || pr["head"]["ref"] != branch.as_str()
+                || pr["head"]["sha"] != pushed_head.unwrap_or(starter)
+                || (pushed_head.is_none() && pr["draft"] != true)
+            {
+                return Err("Draft PR identity, state or head changed; worktree retained".into());
+            }
+            Some(pr)
+        } else {
+            None
+        };
         let repair_target = if repair {
             if !repair_eligible(&issue, &record.request) {
                 return Err("Issue labels changed before repair publication".into());
@@ -420,6 +558,8 @@ impl App {
                 );
             }
             Some((request, pr_number))
+        } else if draft.is_some() {
+            None
         } else {
             // Reconcile publication after a crash/timeout before making any new mutation.
             let pulls = self.branch_pulls(host, &repo, branch)?;
@@ -462,6 +602,8 @@ impl App {
             "publishing",
             if repair {
                 "Committing verified pull request repair"
+            } else if draft.is_some() {
+                "Publishing verified changes to the draft pull request"
             } else {
                 "Committing verified changes and creating pull request"
             },
@@ -529,41 +671,66 @@ impl App {
                 record.pr_url.clone(),
             );
         }
-        let publication = host.service(
-            self.context.generation,
-            Service::AgentGit {
-                id: record.id.clone(),
-                operation: GitOperation::PublishRebased {
-                    remote: record.request.remote.clone(),
-                    branch: branch.clone(),
-                    base: base.into(),
+        let final_head = {
+            let publication = host.service(
+                self.context.generation,
+                Service::AgentGit {
+                    id: record.id.clone(),
+                    operation: if let Some(expected) = pushed_head.or(starter) {
+                        GitOperation::PublishLeased {
+                            remote: record.request.remote.clone(),
+                            branch: branch.clone(),
+                            base: base.into(),
+                            expected: expected.into(),
+                            url: current.trim().into(),
+                            before_merge: false,
+                        }
+                    } else {
+                        GitOperation::PublishRebased {
+                            remote: record.request.remote.clone(),
+                            branch: branch.clone(),
+                            base: base.into(),
+                        }
+                    },
                 },
-            },
-        )?;
-        if !publication.ok && publication.code == AGENT_REBASE_CONFLICT {
-            let conflict: AgentRebaseConflict =
-                serde_json::from_str(&publication.output).map_err(|error| error.to_string())?;
-            if record.request.metadata["rebase_repair_attempts"]
-                .as_u64()
-                .unwrap_or(0)
-                >= 3
-            {
-                return Err("The base still conflicts after three automatic recovery attempts. Inspect the retained worktree and retry explicitly.".into());
+            )?;
+            if !publication.ok && publication.code == AGENT_REBASE_CONFLICT {
+                let conflict: AgentRebaseConflict =
+                    serde_json::from_str(&publication.output).map_err(|error| error.to_string())?;
+                if record.request.metadata["rebase_repair_attempts"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    >= 3
+                {
+                    return Err("The base still conflicts after three automatic recovery attempts. Inspect the retained worktree and retry explicitly.".into());
+                }
+                return self.checkpoint(
+                    host,
+                    record,
+                    "completed",
+                    "Waiting for Agents to resolve rebase conflicts",
+                    AgentCheckpoint::RebaseConflict {
+                        attempt: record.request.metadata["workflow_attempt"]
+                            .as_u64()
+                            .unwrap_or(0),
+                        conflict,
+                    },
+                );
             }
-            return self.checkpoint(
-                host,
-                record,
-                "completed",
-                "Waiting for Agents to resolve rebase conflicts",
-                AgentCheckpoint::RebaseConflict {
-                    attempt: record.request.metadata["workflow_attempt"]
-                        .as_u64()
-                        .unwrap_or(0),
-                    conflict,
-                },
-            );
-        }
-        publication.result()?;
+            let head = publication.result()?;
+            if draft.is_some() {
+                self.checkpoint(
+                    host,
+                    record,
+                    "publishing",
+                    "Draft branch updated",
+                    AgentCheckpoint::LeasedPush { head: head.clone() },
+                )?;
+                Some(head)
+            } else {
+                None
+            }
+        };
         let body = format!(
             "{}\n\nValidation:\n{}\n\nCloses #{number}\n\nAgent session: {}",
             result.body.trim(),
@@ -575,6 +742,44 @@ impl App {
                 .join("\n"),
             record.session_id.as_deref().unwrap_or("unavailable")
         );
+        if let Some(pr) = draft {
+            let latest = self.api.request(
+                host,
+                self.context.generation,
+                "PATCH",
+                &format!("{}/pulls/{}", repo.endpoint(), pr["number"]),
+                Some(json!({"title":title,"body":body})),
+            )?;
+            if !same_repo_pr(&latest, &repo)
+                || latest["state"] != "open"
+                || latest["node_id"] != pr["node_id"]
+                || latest["base"]["ref"] != base
+                || latest["head"]["ref"] != branch.as_str()
+                || latest["head"]["sha"].as_str() != final_head.as_deref()
+            {
+                return Err(
+                    "Pull request changed during publication; inspect the retained worktree".into(),
+                );
+            }
+            if latest["draft"] == true {
+                let ready = self.api.graphql(host, self.context.generation,
+                    "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft headRefOid}}}",
+                    json!({"id":pr["node_id"]}))?;
+                let ready = &ready["markPullRequestReadyForReview"]["pullRequest"];
+                if ready["isDraft"] != false
+                    || ready["headRefOid"].as_str() != final_head.as_deref()
+                {
+                    return Err("Could not verify the ready-for-review pull request head".into());
+                }
+            }
+            return self.agent_update(
+                host,
+                record,
+                "published",
+                "Pull request ready for review",
+                record.pr_url.clone(),
+            );
+        }
         if crate::provider() == "gitlab" {
             let issue = self.api.request(
                 host,
@@ -985,7 +1190,10 @@ impl App {
         }
         request.metadata["workflow_launcher"] =
             json!(self.issue_launcher(host, &repo, number, Some(label))?);
-        if !planning && request.metadata["repair"] != true {
+        if !planning && request.metadata["repair"] != true && crate::provider() == "github" {
+            request.metadata["open_draft"] = json!(true);
+        }
+        if crate::provider() == "gitlab" && !planning && request.metadata["repair"] != true {
             let previous = std::mem::replace(
                 &mut self.detail,
                 Detail::Item {

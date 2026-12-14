@@ -167,7 +167,11 @@ impl App {
                     action.text("plan")
                 ));
             }
-            self.prepare_issue_branch(host, action, false)?;
+            if crate::provider() == "gitlab" {
+                self.prepare_issue_branch(host, action, false)?;
+            } else {
+                metadata["open_draft"] = serde_json::json!(true);
+            }
             let request = focus_addon_sdk::AgentRequest {
                 key: repo.issue_key(number),
                 assistant: self.assistant.clone(),

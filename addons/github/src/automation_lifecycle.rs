@@ -434,7 +434,63 @@ impl App {
                 "PR has more than 100 check contexts; inspect checks before retrying".into(),
             );
         }
-        let behind = state["node"]["mergeStateStatus"] == "BEHIND";
+        let mut behind = state["node"]["mergeStateStatus"] == "BEHIND";
+        let mut conflict = conflict;
+        if !merged && automerge && crate::provider() == "github" && !conflict {
+            let base = record.request.metadata["base"]
+                .as_str()
+                .ok_or("Missing PR base")?;
+            if pr["base"]["ref"] != base || pr["draft"] != false {
+                return Err("PR base or draft state changed; auto-merge paused".into());
+            }
+            let url = self.agent_git(
+                host,
+                record,
+                GitOperation::Read {
+                    args: vec![
+                        "remote".into(),
+                        "get-url".into(),
+                        "--push".into(),
+                        record.request.remote.clone(),
+                    ],
+                },
+            )?;
+            if crate::parse_remote(&record.request.remote, url.trim())
+                .is_none_or(|remote| !remote.scope().eq_ignore_ascii_case(&repo.scope()))
+            {
+                return Err("Agent remote pushes to another repository".into());
+            }
+            let reply = host.service(
+                self.context.generation,
+                Service::AgentGit {
+                    id: record.id.clone(),
+                    operation: GitOperation::PublishLeased {
+                        remote: record.request.remote.clone(),
+                        branch: record.request.branch.clone(),
+                        base: base.into(),
+                        expected: head.into(),
+                        url: url.trim().into(),
+                        before_merge: true,
+                    },
+                },
+            )?;
+            if !reply.ok && reply.code == focus_addon_sdk::AGENT_REBASE_CONFLICT {
+                conflict = true;
+            } else {
+                let head = reply.result()?;
+                if !head.is_empty() {
+                    self.checkpoint(
+                        host,
+                        record,
+                        "merging",
+                        "Rebased PR; waiting for checks on the new head",
+                        focus_addon_sdk::AgentCheckpoint::LeasedPush { head },
+                    )?;
+                    return Ok(false);
+                }
+                behind = false;
+            }
+        }
         if matches!(rollup["state"].as_str(), Some("PENDING" | "EXPECTED"))
             && (merged || (!conflict && !behind))
         {
