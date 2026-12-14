@@ -1,0 +1,114 @@
+use super::*;
+#[test]
+fn manifest_category_is_required_and_nonempty() {
+    let mut value = json!({"id":"tool","name":"Tool","version":"1","protocol":1,"executable":"program","icon":"icon.png"});
+    assert!(serde_json::from_value::<Manifest>(value.clone()).is_err());
+    value["category"] = json!("  ");
+    assert!(serde_json::from_value::<Manifest>(value.clone()).is_err());
+    value["category"] = json!("IA Harness");
+    assert_eq!(
+        serde_json::from_value::<Manifest>(value).unwrap().category,
+        "IA Harness"
+    );
+}
+#[test]
+fn manifest_text_settings_are_optional_and_round_trip() {
+    let mut legacy = json!({"category":"Test","id":"fixture","name":"Fixture","version":"1","protocol":1,"executable":"program","icon":"icon.png"});
+    let manifest: Manifest = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(manifest.settings.is_empty());
+    legacy["settings"] = json!([{"key":"binary_path","label":"Binary"}]);
+    let manifest: Manifest = serde_json::from_value(legacy).unwrap();
+    assert_eq!(manifest.settings[0].key, "binary_path");
+    assert!(manifest.settings[0].description.is_empty());
+    let restored: Manifest =
+        serde_json::from_value(serde_json::to_value(manifest).unwrap()).unwrap();
+    assert_eq!(restored.settings[0].label, "Binary");
+}
+
+#[test]
+fn editor_range_boundaries_and_legacy_protocol_compatibility() {
+    for version in ["0.4.8", "0.4.9", "0.4.99"] {
+        assert!(check_compatibility(Some(">=0.4.8, <0.5.0"), 1, version).is_ok());
+    }
+    for version in ["0.4.7", "0.5.0", "0.5.0-rc.1"] {
+        assert!(check_compatibility(Some(">=0.4.8, <0.5.0"), 1, version).is_err());
+    }
+    assert!(check_compatibility(Some("bad range"), 1, "0.4.8").is_err());
+    assert!(check_compatibility(Some("*"), 99, "0.4.8").is_err());
+    assert!(check_compatibility(None, 1, "0.4.8").is_ok());
+}
+
+#[test]
+fn catalog_rejects_duplicate_packages_and_unsafe_archive_names() {
+    let package = Package {
+        category: String::new(),
+        background_agents: false,
+        id: "example".into(),
+        name: "Example".into(),
+        description: String::new(),
+        publisher: String::new(),
+        version: "1.0.0".into(),
+        protocol: 1,
+        editor_version_req: None,
+        target: "linux".into(),
+        archive: "example.tar.gz".into(),
+        source_release: None,
+        size: 1,
+        sha256: "a".repeat(64),
+    };
+    let mut catalog = Catalog {
+        schema: 1,
+        release: "v1".into(),
+        editor_version: "1.0.0".into(),
+        packages: vec![package.clone()],
+    };
+    assert!(catalog.validate().is_ok());
+    catalog.packages.push(package);
+    assert!(catalog.validate().is_err());
+    catalog.packages.pop();
+    catalog.schema = 2;
+    catalog.editor_version.clear();
+    assert!(catalog.validate().is_err());
+    catalog.packages[0].editor_version_req = Some(">=1.0.0, <2.0.0".into());
+    assert!(catalog.validate().is_ok());
+    catalog.packages[0].editor_version_req = Some("invalid".into());
+    assert!(catalog.validate().is_err());
+    catalog.packages[0].editor_version_req = Some("*".into());
+    catalog.packages[0].archive = "../bad.tar.gz".into();
+    assert!(catalog.validate().is_err());
+}
+#[test]
+fn framing_and_interleaved_events() {
+    let mut wire = Vec::new();
+    write_message(
+        &mut wire,
+        &Message::notification("context.changed", Context::default()),
+    )
+    .unwrap();
+    write_message(
+        &mut wire,
+        &Message::response(1, ServiceReply::success("ok")),
+    )
+    .unwrap();
+    let mut client = Connection::new(io::Cursor::new(wire), Vec::new());
+    let reply = client
+        .call(
+            0,
+            Service::Git {
+                operation: GitOperation::Read {
+                    args: vec!["status".into()],
+                },
+            },
+        )
+        .unwrap();
+    assert_eq!(reply.output, "ok");
+    assert_eq!(
+        client.receive().unwrap().unwrap().method.as_deref(),
+        Some("context.changed")
+    );
+}
+#[test]
+fn rejects_truncated_and_oversized_frames() {
+    assert!(read_message(&mut io::Cursor::new(b"{")).is_err());
+    assert!(read_message(&mut io::Cursor::new(vec![b' '; MAX_MESSAGE + 1])).is_err());
+}

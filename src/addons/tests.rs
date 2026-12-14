@@ -1,3 +1,4 @@
+use super::installation::load_manifest;
 use super::*;
 use focus_addon_sdk::{GitOperation, Widget};
 use std::fs;

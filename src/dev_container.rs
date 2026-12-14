@@ -424,17 +424,7 @@ fn strip_json_comments(input: &str) -> String {
 }
 
 #[cfg(test)]
-mod parsing_tests {
-    use super::strip_json_comments;
-
-    #[test]
-    fn strips_comments_without_changing_urls() {
-        assert_eq!(
-            strip_json_comments("{ // note\n \"url\": \"https://example.test\" }"),
-            "{ \n \"url\": \"https://example.test\" }"
-        );
-    }
-}
+mod parsing_tests;
 
 #[cfg(test)]
 mod tests;
