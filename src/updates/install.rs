@@ -5,6 +5,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 fn error(e: impl std::fmt::Display) -> String {
@@ -158,10 +159,21 @@ pub(super) fn matches(pending: &Pending, executable: &Path) -> bool {
 }
 
 fn verify_binary(path: &Path, name: &str, version: &str) -> Result<(), String> {
-    let output = std::process::Command::new(path)
-        .arg("--version")
-        .output()
-        .map_err(error)?;
+    let mut command = std::process::Command::new(path);
+    command.arg("--version");
+    // A concurrent fork can briefly inherit the extraction file descriptor
+    // until the child execs and closes it.
+    let mut retries = 10;
+    let output = loop {
+        match command.output() {
+            Ok(output) => break output,
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && retries > 0 => {
+                retries -= 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => return Err(format!("Could not verify {name}: {err}")),
+        }
+    };
     if !output.status.success()
         || String::from_utf8_lossy(&output.stdout).trim() != format!("{name} {version}")
     {
