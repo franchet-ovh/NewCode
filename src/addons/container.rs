@@ -362,9 +362,7 @@ printf '%s\n' "${XDG_CACHE_HOME:-$home/.cache}"
             path: Some(stage.clone()),
         };
         let copied = checked(runtime.command("sh").args(["-c", "set -eu; umask 077; mkdir -p -- \"$(dirname \"$1\")\"; cat > \"$1\"; chmod 700 \"$1\"", "addon-copy", &format!("{stage}/{}", prepared.manifest.executable.display())]), Some(File::open(local_executable).map_err(|e| e.to_string())?), cancel);
-        if let Err(error) = copied {
-            return Err(error);
-        }
+        copied?;
         let copied_hash = checked(
             runtime.command("sha256sum").arg(format!(
                 "{stage}/{}",

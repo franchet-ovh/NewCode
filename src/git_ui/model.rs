@@ -134,10 +134,10 @@ impl Change {
     }
     pub(super) fn paths(&self) -> Vec<String> {
         let mut paths = vec![self.path.clone()];
-        if let Some(old) = &self.old {
-            if old != &self.path {
-                paths.push(old.clone());
-            }
+        if let Some(old) = &self.old
+            && old != &self.path
+        {
+            paths.push(old.clone());
         }
         paths
     }

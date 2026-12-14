@@ -292,32 +292,32 @@ impl App {
                 .and_then(|u| u.strip_prefix(&prefix))
                 .and_then(|s| s.split('/').next())
                 .and_then(|s| s.parse::<u64>().ok())
+                && !self.api.no_gh
+                && runs.insert(run)
             {
-                if !self.api.no_gh && runs.insert(run) {
-                    let reply = host.service(
-                        self.context.generation,
-                        Service::Run {
-                            program: "gh".into(),
-                            args: vec![
-                                "run".into(),
-                                "view".into(),
-                                run.to_string(),
-                                "--repo".into(),
-                                format!("github.com/{}", repo.slug()),
-                                "--log-failed".into(),
-                            ],
-                            input: None,
-                            credential: true,
-                        },
-                    )?;
-                    if reply.code == "missing_tool" {
-                        self.api.no_gh = true;
-                    } else {
-                        details.push_str(&format!(
-                            "\nFailed Actions logs (bounded excerpt):\n{}",
-                            reply.result()?.chars().take(16000).collect::<String>()
-                        ));
-                    }
+                let reply = host.service(
+                    self.context.generation,
+                    Service::Run {
+                        program: "gh".into(),
+                        args: vec![
+                            "run".into(),
+                            "view".into(),
+                            run.to_string(),
+                            "--repo".into(),
+                            format!("github.com/{}", repo.slug()),
+                            "--log-failed".into(),
+                        ],
+                        input: None,
+                        credential: true,
+                    },
+                )?;
+                if reply.code == "missing_tool" {
+                    self.api.no_gh = true;
+                } else {
+                    details.push_str(&format!(
+                        "\nFailed Actions logs (bounded excerpt):\n{}",
+                        reply.result()?.chars().take(16000).collect::<String>()
+                    ));
                 }
             }
         }

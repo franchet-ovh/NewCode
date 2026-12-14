@@ -1,5 +1,4 @@
 //! Addon-owned background jobs. Providers implement the worker protocol in their addon.
-use egui;
 use focus_addon_sdk::{
     AgentCheckpoint, AgentFailure, AgentRecord, AgentRequest, AgentSessionCommand,
     AgentSessionUpdate, AgentWorkerEvent, AgentWorkerInput, GitOperation, Manifest, Service,
@@ -282,10 +281,10 @@ impl Manager {
                 && let Ok(_lease) = Lease::acquire(&root, &record.id, false)
             {
                 // Re-read after the lease check in case a worker just finished.
-                if let Ok(bytes) = fs::read(entry.path().join("job.json")) {
-                    if let Ok(fresh) = serde_json::from_slice::<AgentRecord>(&bytes) {
-                        record = fresh;
-                    }
+                if let Ok(bytes) = fs::read(entry.path().join("job.json"))
+                    && let Ok(fresh) = serde_json::from_slice::<AgentRecord>(&bytes)
+                {
+                    record = fresh;
                 }
                 if !active(&record.status) {
                     self.records.insert(record.id.clone(), record);
@@ -372,10 +371,10 @@ impl Manager {
                 }
                 match fs::read(root.join("jobs").join(id).join("job.json")) {
                     Ok(bytes) => {
-                        if let Ok(fresh) = serde_json::from_slice::<AgentRecord>(&bytes) {
-                            if fresh.id == record.id {
-                                *record = fresh;
-                            }
+                        if let Ok(fresh) = serde_json::from_slice::<AgentRecord>(&bytes)
+                            && fresh.id == record.id
+                        {
+                            *record = fresh;
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
@@ -484,15 +483,14 @@ impl Manager {
         if !job_file.try_exists().map_err(|error| error.to_string())? {
             self.records.remove(&id);
         }
-        if let Some(record) = self.records.get(&id) {
-            if !request.retry
+        if let Some(record) = self.records.get(&id)
+            && (!request.retry
                 || active(&record.status)
                 || (matches!(record.status.as_str(), "planned" | "merged")
                     || (record.status == "published"
-                        && request.metadata["repair"].as_bool() != Some(true)))
-            {
-                return Ok(record.clone());
-            }
+                        && request.metadata["repair"].as_bool() != Some(true))))
+        {
+            return Ok(record.clone());
         }
         let lease = Lease::acquire(&root, &id, false)?;
         ensure_issue_available(&root, &owner, &request.key)?;
@@ -671,8 +669,7 @@ impl Manager {
             let result = run(
                 &root,
                 &mut job,
-                &manifest,
-                &executable,
+                (&manifest, &executable),
                 &cancelled,
                 &update,
                 host.as_ref(),
@@ -961,10 +958,7 @@ impl Manager {
             GitOperation::Push { remote, branch }
                 if remote == &record.request.remote
                     && branch == &record.request.branch
-                    && record.request.metadata["repair"] != true =>
-            {
-                ()
-            }
+                    && record.request.metadata["repair"] != true => {}
             GitOperation::PushRepair {
                 remote,
                 branch,
@@ -974,10 +968,7 @@ impl Manager {
                 && remote == &record.request.remote
                 && branch == &record.request.branch
                 && record.request.metadata["repair"] == true
-                && record.request.metadata["expected_head"].as_str() == Some(expected) =>
-            {
-                ()
-            }
+                && record.request.metadata["expected_head"].as_str() == Some(expected) => {}
             GitOperation::PublishRebased {
                 remote,
                 branch,
@@ -986,10 +977,7 @@ impl Manager {
                 && remote == &record.request.remote
                 && branch == &record.request.branch
                 && record.request.metadata["base"].as_str() == Some(base.as_str())
-                && record.request.metadata["repair"].as_bool() != Some(true) =>
-            {
-                ()
-            }
+                && record.request.metadata["repair"].as_bool() != Some(true) => {}
             _ => return Err("This operation is not allowed for an agent worktree".into()),
         }
         Ok(record.worktree.clone())
@@ -1304,10 +1292,9 @@ fn prepare_publication_rebase(
             "rebase",
             "--no-autostash",
             &conflict.base_commit,
-        ]) {
-            if worktree_git(&["ls-files", "--unmerged"])?.is_empty() {
-                return Err(format!("Could not prepare conflict resolution: {error}"));
-            }
+        ]) && worktree_git(&["ls-files", "--unmerged"])?.is_empty()
+        {
+            return Err(format!("Could not prepare conflict resolution: {error}"));
         }
     } else if record.request.metadata["rebase_repair_started"] != true
         || worktree_git(&["merge-base", "--is-ancestor", &conflict.base_commit, "HEAD"]).is_err()
@@ -1320,8 +1307,7 @@ fn prepare_publication_rebase(
 fn run(
     root: &Path,
     record: &mut AgentRecord,
-    manifest: &Manifest,
-    executable: &Path,
+    (manifest, executable): (&Manifest, &Path),
     cancel: &AtomicBool,
     update: &impl Fn(&AgentRecord),
     host: Option<&Host>,
@@ -1491,15 +1477,13 @@ fn run(
             if let Err(error) = git(
                 &record.worktree,
                 &["merge", "--no-commit", "--no-ff", &reference],
-            ) {
-                if git(
-                    &record.worktree,
-                    &["diff", "--name-only", "--diff-filter=U"],
-                )?
-                .is_empty()
-                {
-                    return Err(error);
-                }
+            ) && git(
+                &record.worktree,
+                &["diff", "--name-only", "--diff-filter=U"],
+            )?
+            .is_empty()
+            {
+                return Err(error);
             }
             record.request.metadata["repair_prepared"] = serde_json::json!(true);
             update(record);
@@ -1649,10 +1633,10 @@ fn run(
             if line.len() > 1024 * 1024 {
                 break;
             }
-            if let Ok(event) = serde_json::from_str::<AgentWorkerEvent>(&line) {
-                if sender.send(event).is_err() {
-                    break;
-                }
+            if let Ok(event) = serde_json::from_str::<AgentWorkerEvent>(&line)
+                && sender.send(event).is_err()
+            {
+                break;
             }
         }
     });

@@ -117,21 +117,18 @@ pub fn run(language: &'static str, version: &str) {
             Some("lsp.message") => {
                 if let Ok(packet) =
                     serde_json::from_value::<Packet>(message.params.unwrap_or_default())
-                {
-                    if last.as_ref().is_some_and(|s| {
+                    && last.as_ref().is_some_and(|s| {
                         s.generation == packet.generation && s.session == packet.session
-                    }) {
-                        if let Some(session) = &session {
-                            if session.sender.try_send(packet.message).is_err() {
-                                status(
-                                    &out,
-                                    last.as_ref().unwrap(),
-                                    "Language server queue closed or full; Retry",
-                                    true,
-                                );
-                            }
-                        }
-                    }
+                    })
+                    && let Some(session) = &session
+                    && session.sender.try_send(packet.message).is_err()
+                {
+                    status(
+                        &out,
+                        last.as_ref().unwrap(),
+                        "Language server queue closed or full; Retry",
+                        true,
+                    );
                 }
             }
             Some("lsp.stop") => {
@@ -176,10 +173,10 @@ fn start_session(start: Start, out: Output) -> Session {
     let shutdown = sender.clone();
     let worker = thread::spawn(move || {
         let result = serve(&start, &out, &cancelled, receiver, shutdown);
-        if let Err(error) = result {
-            if !cancelled.load(Ordering::Acquire) {
-                status(&out, &start, &error, true);
-            }
+        if let Err(error) = result
+            && !cancelled.load(Ordering::Acquire)
+        {
+            status(&out, &start, &error, true);
         }
     });
     Session {
@@ -429,12 +426,12 @@ fn interpreter(start: &Start, stop: &AtomicBool) -> Result<String, String> {
         .map(|r| &r.workspace_folder)
         .or(start.context.workspace.as_ref());
     let mut program = configured.unwrap_or("python3").to_string();
-    if configured.is_none() {
-        if let Some(root) = root {
-            let python = root.join(".venv/bin/python").to_string_lossy().into_owned();
-            if checked(command(&start.context, &python), &["--version"], stop).is_ok() {
-                program = python;
-            }
+    if configured.is_none()
+        && let Some(root) = root
+    {
+        let python = root.join(".venv/bin/python").to_string_lossy().into_owned();
+        if checked(command(&start.context, &python), &["--version"], stop).is_ok() {
+            program = python;
         }
     }
     let path = capture(

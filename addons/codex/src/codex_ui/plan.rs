@@ -62,10 +62,10 @@ impl CodexUi {
             .get("turnId")
             .and_then(Value::as_str)
             .or(self.turn_id.as_deref());
-        if let (Some(current), Some(event)) = (self.turn_id.as_deref(), turn_id) {
-            if current != event {
-                return;
-            }
+        if let (Some(current), Some(event)) = (self.turn_id.as_deref(), turn_id)
+            && current != event
+        {
+            return;
         }
         self.plan.candidate = plan_item(item, thread_id, turn_id);
     }

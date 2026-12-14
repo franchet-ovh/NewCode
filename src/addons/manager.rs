@@ -187,7 +187,7 @@ enum Action {
     Fetch,
     Local,
     Rescan,
-    Install(Package, String),
+    Install(Box<Package>, String),
     Enable(String, bool),
     Restart(String),
     Credentials(String),
@@ -796,7 +796,7 @@ impl Addons {
                             let c = theme::colors(ui);
                             theme::badge(
                                 ui,
-                                &state(addon),
+                                state(addon),
                                 if addon.enabled { c.success } else { c.muted },
                                 if addon.enabled {
                                     c.success_soft
@@ -932,7 +932,7 @@ impl Addons {
                                     .source_release
                                     .clone()
                                     .unwrap_or_else(|| catalog.release.clone());
-                                action = Some(Action::Install(package.clone(), release));
+                                action = Some(Action::Install(Box::new(package.clone()), release));
                             }
                         });
                         ui.add_space(16.0);
@@ -1024,9 +1024,7 @@ impl Addons {
 impl Addons {
     fn agents_setup(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let mut action = None;
-        let Some(agents) = self.entries.iter().find(|a| a.manifest.id == "agents") else {
-            return None;
-        };
+        let agents = self.entries.iter().find(|a| a.manifest.id == "agents")?;
         let current = agents.seed["harness"]
             .as_str()
             .unwrap_or_default()
@@ -1091,7 +1089,7 @@ impl Addons {
                             if ui.button(format!("Install {}", package.name)).clicked() {
                                 self.manager.agent_install = true;
                                 let release = package.source_release.clone().unwrap_or_else(|| catalog.release.clone());
-                                action = Some(Action::Install(package, release));
+                                action = Some(Action::Install(Box::new(package), release));
                             }
                         }
                     }

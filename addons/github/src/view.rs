@@ -203,7 +203,7 @@ impl App {
         let base = string(&self.metadata, "_base");
         let mut view = View {
             generation: self.context.generation,
-            title: crate::provider_text("GitHub").into(),
+            title: crate::provider_text("GitHub"),
             form: self.form_key(),
             sidebar,
             detail: Vec::new(),
@@ -223,7 +223,7 @@ impl App {
                             W::status(string(value, "state"), TextRole::Success),
                             W::muted(format!("Opened by {}", string(&value["user"], "login"))),
                             W::Link {
-                                label: crate::provider_text("Open on GitHub").into(),
+                                label: crate::provider_text("Open on GitHub"),
                                 url: string(value, "html_url"),
                             },
                         ],
@@ -293,7 +293,7 @@ impl App {
                 }
             }
             Detail::CreatePr { head, title, body } => {
-                view.title = crate::provider_text("Create pull request").into();
+                view.title = crate::provider_text("Create pull request");
                 let remote = self
                     .repo()
                     .map(|r| format!("{} ({})", r.remote, r.slug()))

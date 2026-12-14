@@ -284,10 +284,10 @@ fn init_at(
                     },
                     repaint,
                 );
-                if let Some(file) = disk.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    if let Err(error) = writeln!(file, "{text}").and_then(|_| file.flush()) {
-                        eprintln!("Could not write current-session application log: {error}");
-                    }
+                if let Some(file) = disk.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                    && let Err(error) = writeln!(file, "{text}").and_then(|_| file.flush())
+                {
+                    eprintln!("Could not write current-session application log: {error}");
                 }
                 writeln!(buffer, "{text}")?;
             }

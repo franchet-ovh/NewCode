@@ -209,10 +209,10 @@ impl EditorApp {
         {
             self.select_mobile_panel(MobilePanel::RightAddon(id), &ctx);
         }
-        if let Some(MobilePanel::LeftAddon(id) | MobilePanel::RightAddon(id)) = &self.mobile.panel {
-            if !addons.iter().any(|(available, _, _)| available == id) {
-                self.select_mobile_panel(self.default_mobile_panel(), &ctx);
-            }
+        if let Some(MobilePanel::LeftAddon(id) | MobilePanel::RightAddon(id)) = &self.mobile.panel
+            && !addons.iter().any(|(available, _, _)| available == id)
+        {
+            self.select_mobile_panel(self.default_mobile_panel(), &ctx);
         }
         let panel = self.mobile.panel.clone().unwrap();
         let title = match &panel {

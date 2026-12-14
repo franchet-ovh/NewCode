@@ -626,10 +626,10 @@ impl Addons {
                     .fetches
                     .remove(&(completion.task.process_generation, completion.task.request));
             }
-            if matches!(completion.task.call.service, Service::AgentGit { .. }) {
-                if let Some(count) = self.host_tasks.get_mut("agents") {
-                    *count = count.saturating_sub(1);
-                }
+            if matches!(completion.task.call.service, Service::AgentGit { .. })
+                && let Some(count) = self.host_tasks.get_mut("agents")
+            {
+                *count = count.saturating_sub(1);
             }
             if let Some(count) = self.host_tasks.get_mut(&completion.task.addon) {
                 *count = count.saturating_sub(1);
@@ -646,13 +646,12 @@ impl Addons {
                 .copied()
                 .unwrap_or(0)
                 == 0
-            {
-                if let Some(addon) = self.entries.iter_mut().find(|a| {
+                && let Some(addon) = self.entries.iter_mut().find(|a| {
                     a.manifest.id == completion.task.addon
                         && a.manifest.ui == focus_addon_sdk::Presentation::Surface
-                }) {
-                    addon.working = false;
-                }
+                })
+            {
+                addon.working = false;
             }
             self.respond(completion.task, completion.reply);
         }
@@ -738,11 +737,10 @@ impl Addons {
                             ));
                         }
                         Some("panel.status") => {
-                            if let Some(params) = message.params {
-                                if params["generation"].as_u64() == Some(self.context.generation) {
-                                    addon.status =
-                                        params["state"].as_str().unwrap_or_default().into();
-                                }
+                            if let Some(params) = message.params
+                                && params["generation"].as_u64() == Some(self.context.generation)
+                            {
+                                addon.status = params["state"].as_str().unwrap_or_default().into();
                             }
                         }
                         Some("surface.frame") => {

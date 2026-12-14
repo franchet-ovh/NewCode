@@ -180,10 +180,10 @@ impl EditorApp {
             self.disk_changes.worker = Some(rx);
             self.disk_changes.next_check = Some(now + poll_interval());
         }
-        if let Some(due) = self.disk_changes.next_check {
-            if self.disk_changes.worker.is_none() {
-                ctx.request_repaint_after(due.saturating_duration_since(now));
-            }
+        if let Some(due) = self.disk_changes.next_check
+            && self.disk_changes.worker.is_none()
+        {
+            ctx.request_repaint_after(due.saturating_duration_since(now));
         }
     }
     pub(super) fn disk_change_dialog(&mut self, ctx: &egui::Context) {

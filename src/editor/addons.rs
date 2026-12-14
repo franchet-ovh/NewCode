@@ -93,25 +93,24 @@ impl EditorApp {
             for path in removed {
                 self.finish_close_file(path);
             }
-            if !self.dirty {
-                if let Some(path) = &self.active_file {
-                    match std::fs::read_to_string(path) {
-                        Ok(text) => {
-                            self.disk_changes.remember(
-                                path,
-                                text.clone(),
-                                crate::filesystem::DiskVersion::read(path),
-                            );
-                            self.clear_columns();
-                            if self.buffer != text {
-                                self.source_history.remove(&self.editor_id());
-                                self.buffer = text;
-                            }
+            if !self.dirty
+                && let Some(path) = &self.active_file
+            {
+                match std::fs::read_to_string(path) {
+                    Ok(text) => {
+                        self.disk_changes.remember(
+                            path,
+                            text.clone(),
+                            crate::filesystem::DiskVersion::read(path),
+                        );
+                        self.clear_columns();
+                        if self.buffer != text {
+                            self.source_history.remove(&self.editor_id());
+                            self.buffer = text;
                         }
-                        Err(error) => {
-                            self.status =
-                                format!("Could not reload file after Git operation: {error}")
-                        }
+                    }
+                    Err(error) => {
+                        self.status = format!("Could not reload file after Git operation: {error}")
                     }
                 }
             }

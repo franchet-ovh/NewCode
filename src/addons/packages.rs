@@ -483,10 +483,7 @@ pub(super) fn commit(root: &Path, prepared: Prepared) -> Result<(Manifest, Recei
             let path = target.join(alias);
             match path.symlink_metadata() {
                 Ok(_)
-                    if fs::read_link(&path).is_ok_and(|link| link == alias_destination(alias)) =>
-                {
-                    ()
-                }
+                    if fs::read_link(&path).is_ok_and(|link| link == alias_destination(alias)) => {}
                 Ok(_) => {
                     return Err(format!(
                         "Addon asset conflicts with installed path: {alias}"

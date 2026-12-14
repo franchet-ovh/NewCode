@@ -12,7 +12,10 @@ fn discovery_requires_an_executable_browser_and_supports_app_bundles() {
         discover(Some(root.path().as_os_str()), &[]).unwrap(),
         chromium
     );
-    assert_eq!(discover(None, &[chromium.clone()]).unwrap(), chromium);
+    assert_eq!(
+        discover(None, std::slice::from_ref(&chromium)).unwrap(),
+        chromium
+    );
 }
 
 #[test]
@@ -38,10 +41,9 @@ fn windows_have_isolated_profiles_and_cleanup_their_owned_processes() {
     let arguments = loop {
         if let Ok(args) =
             std::fs::read_to_string(program.with_file_name("browser with spaces.args"))
+            && args.contains("--disable-background-mode")
         {
-            if args.contains("--disable-background-mode") {
-                break args;
-            }
+            break args;
         }
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));

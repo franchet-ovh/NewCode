@@ -150,13 +150,10 @@ fn menu_rows_align_labels_and_shortcuts_and_fit_both_themes() {
                     .shapes
                     .iter()
                     .find_map(|shape| {
-                        if let egui::Shape::Text(text) = &shape.shape {
-                            if text.galley.job.text == label {
-                                return Some(egui::Rect::from_min_size(
-                                    text.pos,
-                                    text.galley.size(),
-                                ));
-                            }
+                        if let egui::Shape::Text(text) = &shape.shape
+                            && text.galley.job.text == label
+                        {
+                            return Some(egui::Rect::from_min_size(text.pos, text.galley.size()));
                         }
                         None
                     })

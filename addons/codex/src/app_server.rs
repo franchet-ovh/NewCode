@@ -1,4 +1,3 @@
-use egui;
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -145,7 +144,7 @@ impl AppServer {
         });
         thread::spawn(move || {
             let _keep_channel_alive = tx;
-            for line in BufReader::new(stderr).lines().flatten() {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 if !line.trim().is_empty() {
                     crate::logging::process_line("focus_editor::app_server", &line);
                 }

@@ -73,7 +73,7 @@ fn failed_reads_and_saves_preserve_preview_and_unsaved_text() {
     for path in [invalid, project.file("missing")] {
         assert!(!app.preview_file(path));
         assert_eq!(app.preview_file, Some(a.clone()));
-        assert_eq!(app.open_files, [a.clone()]);
+        assert_eq!(app.open_files, std::slice::from_ref(&a));
         assert_eq!(app.buffer, "a.txt");
     }
     app.buffer = "do not lose this".into();

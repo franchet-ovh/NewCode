@@ -1,6 +1,5 @@
 //! Codex panel state and lifecycle; rendering and protocol handling are separate modules.
 use crate::app_server::{AppServer, LaunchSecurity};
-use egui;
 use messages::{Message, PendingRequest};
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::Path, time::Instant};

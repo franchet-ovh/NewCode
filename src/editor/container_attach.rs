@@ -145,14 +145,13 @@ impl EditorApp {
         {
             if self.addons.worktree_busy() || self.addons.manager_busy() {
                 self.status = "Wait for the add-on operation before detaching".into();
-            } else if self.save_documents() {
-                if let Some(path) = self.settings.workspace.clone() {
-                    if self.switch_context(path, None, ctx) {
-                        log::info!(
-                            "Detached from container; restored local tab session; container left running"
-                        );
-                    }
-                }
+            } else if self.save_documents()
+                && let Some(path) = self.settings.workspace.clone()
+                && self.switch_context(path, None, ctx)
+            {
+                log::info!(
+                    "Detached from container; restored local tab session; container left running"
+                );
             }
         }
     }

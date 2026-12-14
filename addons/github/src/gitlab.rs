@@ -34,10 +34,7 @@ pub(crate) fn project_path(instance: &str, remote: &str) -> Option<(String, Stri
             "ssh"
                 if origin.port().is_none()
                     && url.host_str() == origin.host_str()
-                    && url.username() == "git" =>
-            {
-                ()
-            }
+                    && url.username() == "git" => {}
             _ => return None,
         }
         url.path().strip_prefix('/')?.to_owned()

@@ -54,10 +54,10 @@ fn metadata_paths(snapshot: &Snapshot, runtime: Option<&Runtime>) -> Result<Vec<
         common.join("config"),
         common.join("shallow"),
     ];
-    if let Ok(head) = std::fs::read_to_string(directory.join("HEAD")) {
-        if let Some(reference) = head.trim().strip_prefix("ref: ") {
-            paths.push(common.join(reference));
-        }
+    if let Ok(head) = std::fs::read_to_string(directory.join("HEAD"))
+        && let Some(reference) = head.trim().strip_prefix("ref: ")
+    {
+        paths.push(common.join(reference));
     }
     if let Some(upstream) = &snapshot.tracking.upstream {
         paths.push(common.join("refs/remotes").join(upstream));
@@ -107,11 +107,11 @@ impl GitUi {
         if self.polling.pending.is_some() {
             return;
         }
-        if let Some(due) = self.polling.due {
-            if now < due {
-                ctx.request_repaint_after(due - now);
-                return;
-            }
+        if let Some(due) = self.polling.due
+            && now < due
+        {
+            ctx.request_repaint_after(due - now);
+            return;
         }
         let (Some(snapshot), Some(workspace)) = (self.snapshot.clone(), self.workspace.clone())
         else {

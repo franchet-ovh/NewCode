@@ -1,7 +1,6 @@
 //! Usage refresh scheduling and account/token/context display.
 
 use super::CodexUi;
-use egui;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 

@@ -5,19 +5,21 @@ use std::{sync::mpsc::Receiver, time::Duration};
 
 fn ready() -> (CodexUi, Receiver<Value>) {
     let (server, requests) = AppServer::capture_requests();
-    let mut ui = CodexUi::default();
-    ui.server = Some(server);
-    ui.thread_id = Some("old-session".into());
-    ui.model = "model".into();
-    ui.models = vec![
-        json!({"model":"model","displayName":"Model","defaultReasoningEffort":"low",
-        "supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}]}),
-    ];
-    ui.modes = vec![
-        json!({"mode":"default","name":"Default"}),
-        json!({"mode":"plan","name":"Plan"}),
-    ];
-    ui.input = "unsent draft".into();
+    let ui = CodexUi {
+        server: Some(server),
+        thread_id: Some("old-session".into()),
+        model: "model".into(),
+        models: vec![
+            json!({"model":"model","displayName":"Model","defaultReasoningEffort":"low",
+            "supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}]}),
+        ],
+        modes: vec![
+            json!({"mode":"default","name":"Default"}),
+            json!({"mode":"plan","name":"Plan"}),
+        ],
+        input: "unsent draft".into(),
+        ..Default::default()
+    };
     (ui, requests)
 }
 #[test]

@@ -206,10 +206,10 @@ impl Provider {
     pub fn saved(&mut self, path: &Path) {
         self.activate();
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        if let Some(uri) = self.uri(&path) {
-            if let Some(doc) = self.documents.get_mut(&uri) {
-                doc.save = true;
-            }
+        if let Some(uri) = self.uri(&path)
+            && let Some(doc) = self.documents.get_mut(&uri)
+        {
+            doc.save = true;
         }
     }
     pub fn active_diagnostics(&self, text: &str) -> &[Diagnostic] {

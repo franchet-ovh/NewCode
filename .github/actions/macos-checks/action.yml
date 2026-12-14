@@ -83,7 +83,7 @@ runs:
         PROJECT: ${{ steps.project.outputs.path }}
       run: |
         cargo clippy --locked --all-targets --manifest-path "$PROJECT/Cargo.toml" \
-          --target-dir "$GITHUB_WORKSPACE/target" --target "$TARGET"
+          --target-dir "$GITHUB_WORKSPACE/target" --target "$TARGET" -- -D warnings
     - name: Compile tests (20 minute limit)
       shell: bash
       env:

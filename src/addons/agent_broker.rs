@@ -768,57 +768,57 @@ impl Addons {
             .clone()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_else(|| ServiceReply::error("agent", "Invalid Agents response"));
-        if let Service::AgentGit { operation, .. } = &pending.task.call.service {
-            if reply.ok {
-                match serde_json::from_str::<AgentGitContext>(&reply.output) {
-                    Ok(scope) => {
-                        let manifest = self
-                            .entries
-                            .iter()
-                            .find(|a| a.manifest.id == pending.task.addon)
-                            .map(|a| a.manifest.clone());
-                        if let Some(manifest) = manifest {
-                            *self.host_tasks.entry("agents".into()).or_default() += 1;
-                            *self
-                                .host_tasks
-                                .entry(pending.task.addon.clone())
-                                .or_default() += 1;
-                            let tx = self.tx.clone();
-                            let ctx = ctx.clone();
-                            let operation = operation.clone();
-                            let generation = self.generation.clone();
-                            std::thread::spawn(move || {
-                                let reply = if generation.load(Ordering::SeqCst)
-                                    != pending.task.call.generation
-                                {
-                                    ServiceReply::error("context", "Workspace changed")
-                                } else {
-                                    services::git::execute_for_branch(
-                                        &manifest,
-                                        &scope.workspace,
-                                        None,
-                                        operation,
-                                        Some(&scope.branch),
-                                        scope.fingerprint.as_deref(),
-                                    )
-                                };
-                                let _ = tx.send(Completion {
-                                    task: pending.task,
-                                    reply,
-                                    changed: false,
-                                });
-                                ctx.request_repaint();
+        if let Service::AgentGit { operation, .. } = &pending.task.call.service
+            && reply.ok
+        {
+            match serde_json::from_str::<AgentGitContext>(&reply.output) {
+                Ok(scope) => {
+                    let manifest = self
+                        .entries
+                        .iter()
+                        .find(|a| a.manifest.id == pending.task.addon)
+                        .map(|a| a.manifest.clone());
+                    if let Some(manifest) = manifest {
+                        *self.host_tasks.entry("agents".into()).or_default() += 1;
+                        *self
+                            .host_tasks
+                            .entry(pending.task.addon.clone())
+                            .or_default() += 1;
+                        let tx = self.tx.clone();
+                        let ctx = ctx.clone();
+                        let operation = operation.clone();
+                        let generation = self.generation.clone();
+                        std::thread::spawn(move || {
+                            let reply = if generation.load(Ordering::SeqCst)
+                                != pending.task.call.generation
+                            {
+                                ServiceReply::error("context", "Workspace changed")
+                            } else {
+                                services::git::execute_for_branch(
+                                    &manifest,
+                                    &scope.workspace,
+                                    None,
+                                    operation,
+                                    Some(&scope.branch),
+                                    scope.fingerprint.as_deref(),
+                                )
+                            };
+                            let _ = tx.send(Completion {
+                                task: pending.task,
+                                reply,
+                                changed: false,
                             });
-                            return true;
-                        }
-                    }
-                    Err(_) => {
-                        self.respond(
-                            pending.task,
-                            ServiceReply::error("agent", "Invalid publication scope"),
-                        );
+                            ctx.request_repaint();
+                        });
                         return true;
                     }
+                }
+                Err(_) => {
+                    self.respond(
+                        pending.task,
+                        ServiceReply::error("agent", "Invalid publication scope"),
+                    );
+                    return true;
                 }
             }
         }
@@ -912,20 +912,17 @@ impl Addons {
         }
         if let Ok(environment) = self.agent_environment() {
             let published = serde_json::to_string(&environment).unwrap_or_default();
-            if published != self.agent_broker.published {
-                if let Some(process) = self
+            if published != self.agent_broker.published
+                && let Some(process) = self
                     .entries
                     .iter()
                     .find(|a| a.manifest.id == "agents" && a.enabled)
                     .and_then(|a| a.process.as_ref())
-                {
-                    if process
-                        .send(Message::notification("agents.environment", &environment))
-                        .is_ok()
-                    {
-                        self.agent_broker.published = published;
-                    }
-                }
+                && process
+                    .send(Message::notification("agents.environment", &environment))
+                    .is_ok()
+            {
+                self.agent_broker.published = published;
             }
         }
     }

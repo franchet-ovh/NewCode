@@ -1,6 +1,5 @@
 //! Reported session totals, loaded-message fallback, and model context capacity.
 use super::{OpenCodeUi, string};
-use egui;
 impl OpenCodeUi {
     pub(super) fn usage(&mut self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new("Usage / status")

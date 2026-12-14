@@ -89,10 +89,10 @@ impl CodexUi {
         });
     }
     fn handle_notification(&mut self, method: &str, params: Value) {
-        if let Some(thread) = params.get("threadId").and_then(Value::as_str) {
-            if Some(thread) != self.thread_id.as_deref() {
-                return;
-            }
+        if let Some(thread) = params.get("threadId").and_then(Value::as_str)
+            && Some(thread) != self.thread_id.as_deref()
+        {
+            return;
         }
         match method {
             "account/rateLimits/updated" => {

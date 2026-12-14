@@ -5,7 +5,6 @@ use crate::{
     },
     ui_theme as theme,
 };
-use egui;
 use serde_json::{Value, json};
 
 fn notification(codex: &mut CodexUi, method: &str, mut params: Value) {
@@ -116,9 +115,11 @@ fn indexed_streams_preserve_sections_and_prefer_summary_without_duplicates() {
 
 #[test]
 fn reasoning_part_events_respect_thread_isolation_and_shutdown() {
-    let mut codex = CodexUi::default();
-    codex.thread_id = Some("current".into());
-    codex.busy = true;
+    let mut codex = CodexUi {
+        thread_id: Some("current".into()),
+        busy: true,
+        ..Default::default()
+    };
     codex.handle_event(json!({"method":"item/reasoning/summaryPartAdded","params":{"threadId":"other","itemId":"r1","summaryIndex":0}}), None);
     assert!(codex.messages.is_empty());
     notification(
@@ -171,8 +172,10 @@ fn painted_text(codex: &mut CodexUi) -> Vec<String> {
 
 #[test]
 fn empty_reasoning_shows_thinking_only_until_completion_and_keeps_the_plan() {
-    let mut codex = CodexUi::default();
-    codex.busy = true;
+    let mut codex = CodexUi {
+        busy: true,
+        ..Default::default()
+    };
     notification(
         &mut codex,
         "item/started",
@@ -201,9 +204,11 @@ fn empty_reasoning_shows_thinking_only_until_completion_and_keeps_the_plan() {
 
 #[test]
 fn new_turns_request_summaries_without_changing_model_effort_or_mode() {
-    let mut codex = CodexUi::default();
-    codex.model = "selected-model".into();
-    codex.effort = Some("high".into());
+    let mut codex = CodexUi {
+        model: "selected-model".into(),
+        effort: Some("high".into()),
+        ..Default::default()
+    };
     for mode in ["plan", "default"] {
         codex.mode = Some(json!({"mode":mode,"reasoning_effort":"low"}));
         let params = codex.turn_params("thread1", "Do the work");

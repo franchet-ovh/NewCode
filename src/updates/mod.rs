@@ -39,10 +39,7 @@ impl Updates {
         }
     }
     pub fn tick(&mut self, ctx: &eframe::egui::Context) {
-        loop {
-            let Some(receiver) = &self.pending else {
-                break;
-            };
+        while let Some(receiver) = &self.pending {
             match receiver.try_recv() {
                 Ok(Event::Progress(message)) => self.message = message,
                 Ok(Event::Finished(result)) => {

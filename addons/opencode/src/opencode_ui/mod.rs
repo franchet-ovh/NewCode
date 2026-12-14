@@ -1,6 +1,5 @@
 //! Native OpenCode panel; backend events and rendering remain separate.
 use crate::opencode_server::Server;
-use egui;
 use serde_json::Value;
 use std::{
     collections::HashMap,

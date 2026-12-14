@@ -75,9 +75,9 @@ fn workspace_records_restore_independent_tabs_settings_and_addons() {
     assert_eq!(settings_a.explorer_width, 240.0);
     assert_eq!(settings_b.explorer_width, 350.0);
     assert!(settings_b.right_command.is_empty());
-    assert_eq!(settings_a.open_files, [file_a.clone()]);
+    assert_eq!(settings_a.open_files, std::slice::from_ref(&file_a));
     assert_eq!(settings_a.active_file, Some(file_a));
-    assert_eq!(settings_b.open_files, [file_b.clone()]);
+    assert_eq!(settings_b.open_files, std::slice::from_ref(&file_b));
     assert_eq!(settings_b.active_file, Some(file_b));
 }
 

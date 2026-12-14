@@ -330,17 +330,19 @@ pub(in crate::addons) fn execute_for_branch(
         } else {
             None
         };
-        if let Some(expected) = expected_branch {
-            if git(workspace, runtime, &["symbolic-ref", "--short", "HEAD"])?.trim() != expected {
-                return Err("Agent worktree branch changed; publication stopped".into());
-            }
+        if let Some(expected) = expected_branch
+            && git(workspace, runtime, &["symbolic-ref", "--short", "HEAD"])?.trim() != expected
+        {
+            return Err("Agent worktree branch changed; publication stopped".into());
         }
         if operation.mutation()
             && let Some(expected) = fingerprint
+            && focus_addon_support::agent::worktree_fingerprint(workspace)? != expected
         {
-            if focus_addon_support::agent::worktree_fingerprint(workspace)? != expected {
-                return Err("Agent worktree changed after validation; re-run coding/checks before publication".into());
-            }
+            return Err(
+                "Agent worktree changed after validation; re-run coding/checks before publication"
+                    .into(),
+            );
         }
         let pushing = matches!(&operation, GitOperation::Push { .. });
         match operation {

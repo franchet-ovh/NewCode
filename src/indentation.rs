@@ -75,10 +75,10 @@ impl Overrides {
             (self.tab_size, &mut config.tab_size),
             (self.indent_size, &mut config.indent_size),
         ] {
-            if let Some(value) = value {
-                if (1..=256).contains(&value) {
-                    *target = value;
-                }
+            if let Some(value) = value
+                && (1..=256).contains(&value)
+            {
+                *target = value;
             }
         }
         if let Some(v) = self.insert_spaces {
@@ -331,9 +331,7 @@ pub(crate) fn edit(
                 *selection = CCursorRange::one(CCursor::new(cursor));
                 return;
             }
-            let inserted = if config.insert_spaces {
-                " ".repeat(config.tab_size - col % config.tab_size)
-            } else if config.smart_tabs && !leading_only {
+            let inserted = if config.insert_spaces || (config.smart_tabs && !leading_only) {
                 " ".repeat(config.tab_size - col % config.tab_size)
             } else {
                 "\t".into()

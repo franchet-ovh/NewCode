@@ -663,10 +663,10 @@ pub fn run(gitlab: bool) -> Result<(), String> {
             Some("shutdown") => break,
             Some("assistants.changed") => {
                 let params = message.params.unwrap_or_default();
-                if params["generation"].as_u64() == Some(app.context.generation) {
-                    if let Ok(entries) = serde_json::from_value(params["assistants"].clone()) {
-                        app.update_assistants(entries);
-                    }
+                if params["generation"].as_u64() == Some(app.context.generation)
+                    && let Ok(entries) = serde_json::from_value(params["assistants"].clone())
+                {
+                    app.update_assistants(entries);
                 }
             }
             _ => (),

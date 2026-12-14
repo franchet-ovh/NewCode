@@ -978,10 +978,7 @@ impl App {
                 ExistingPull::Open(pr)
                     if request.metadata["repair"] == true
                         && pr["mergeable"] == false
-                        && repair_matches(&pr, &repo, &request) =>
-                {
-                    ()
-                }
+                        && repair_matches(&pr, &repo, &request) => {}
                 ExistingPull::None if request.metadata["repair"] != true => (),
                 _ => return Ok(None),
             }

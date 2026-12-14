@@ -1,4 +1,3 @@
-use egui;
 use focus_addon_sdk::{
     AgentRecoveryStatus, AgentSessionCommand, AgentSessionUpdate, AgentWorkerInput, Context,
 };
@@ -18,7 +17,7 @@ use test_helpers::test_frame;
 enum AgentJob {
     Connecting {
         cwd: PathBuf,
-        input: AgentWorkerInput,
+        input: Box<AgentWorkerInput>,
         started: std::time::Instant,
     },
     Running(agent_worker::SharedJob),
@@ -96,7 +95,7 @@ impl Panel for App {
                     job,
                     AgentJob::Connecting {
                         cwd,
-                        input: *input,
+                        input,
                         started: std::time::Instant::now(),
                     },
                 );
@@ -116,7 +115,7 @@ impl Panel for App {
                             self.agent_jobs.insert(
                                 job,
                                 AgentJob::Running(agent_worker::SharedJob::start(
-                                    server, cwd, input,
+                                    server, cwd, *input,
                                 )),
                             );
                         } else if started.elapsed() > std::time::Duration::from_secs(20) {
@@ -272,10 +271,9 @@ impl Panel for App {
         if let (Some(root), Some(id)) = (
             &self.context.workspace,
             self.current.session_id().map(str::to_owned),
-        ) {
-            if self.sessions.get(root) != Some(&id) {
-                self.sessions.insert(root.clone(), id);
-            }
+        ) && self.sessions.get(root) != Some(&id)
+        {
+            self.sessions.insert(root.clone(), id);
         }
     }
     fn show(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

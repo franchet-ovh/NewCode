@@ -23,7 +23,7 @@ fn fixture() -> (tempfile::TempDir, EditorApp, egui::Context) {
             args: vec![],
         },
     );
-    provider.update(&path, 2, vec![(path.clone(), "pr".into(), false)]);
+    provider.update(&path, 2, vec![(path.clone(), "pr", false)]);
     app.addons.language = Some(provider);
     let ctx = egui::Context::default();
     theme::apply(&ctx, crate::ui_theme::Appearance::Light);

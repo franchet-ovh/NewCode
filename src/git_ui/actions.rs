@@ -82,7 +82,7 @@ pub(super) struct RefreshReply {
 }
 pub(super) enum Reply {
     OpenAmend(Result<AmendDraft, String>),
-    Mutation(MutationReply),
+    Mutation(Box<MutationReply>),
 }
 pub(super) struct MutationReply {
     pub(super) snapshot: Result<Snapshot, String>,
@@ -368,12 +368,12 @@ impl GitUi {
                 Ok(()) => Notice::success(success),
                 Err(error) => Notice::error(failure, error),
             };
-            Reply::Mutation(MutationReply {
+            Reply::Mutation(Box::new(MutationReply {
                 snapshot: snapshot_with(&workspace, runtime.as_ref()),
                 notice,
                 committed,
                 diff,
-            })
+            }))
         }));
     }
     pub(super) fn reload_review(&mut self, ctx: &egui::Context) {
@@ -385,10 +385,12 @@ impl GitUi {
             }
             self.review_retry_after = None;
         }
-        if self.review_reload && !self.busy() && self.review_request.is_none() {
-            if let Some(target) = self.diff_target.clone() {
-                self.load_review(target, ctx);
-            }
+        if self.review_reload
+            && !self.busy()
+            && self.review_request.is_none()
+            && let Some(target) = self.diff_target.clone()
+        {
+            self.load_review(target, ctx);
         }
     }
 
@@ -442,23 +444,19 @@ impl GitUi {
                     );
                     self.snapshot = Some(snapshot);
                 }
-                if let (Some(snapshot), Some(selection)) = (&self.snapshot, &mut self.diff_target) {
-                    if let Some(change) = snapshot
+                if let (Some(snapshot), Some(selection)) = (&self.snapshot, &mut self.diff_target)
+                    && let Some(change) = snapshot
                         .files
                         .iter()
                         .find(|change| change.path == selection.path)
+                {
+                    if selection.side.is_staged() && !change.has_staged() && change.has_working() {
+                        selection.side = super::model::Side::Working;
+                    } else if !selection.side.is_staged()
+                        && !change.has_working()
+                        && change.has_staged()
                     {
-                        if selection.side.is_staged()
-                            && !change.has_staged()
-                            && change.has_working()
-                        {
-                            selection.side = super::model::Side::Working;
-                        } else if !selection.side.is_staged()
-                            && !change.has_working()
-                            && change.has_staged()
-                        {
-                            selection.side = super::model::Side::Staged;
-                        }
+                        selection.side = super::model::Side::Staged;
                     }
                 }
                 if self
@@ -477,33 +475,33 @@ impl GitUi {
     }
     pub(super) fn poll_reply(&mut self) {
         self.poll_metadata_reply();
-        if let Some((ticket, result)) = receive(&mut self.refresh) {
-            if ticket == self.ticket() {
-                self.last_discovery = Some(Instant::now());
-                match result {
-                    Ok(reply) => {
-                        self.explorer_discovery_failed = reply.snapshot.is_err();
-                        self.apply_snapshot(reply.snapshot);
-                        if let Some(update) = reply.invalidation {
-                            self.accept_review(update);
-                        }
+        if let Some((ticket, result)) = receive(&mut self.refresh)
+            && ticket == self.ticket()
+        {
+            self.last_discovery = Some(Instant::now());
+            match result {
+                Ok(reply) => {
+                    self.explorer_discovery_failed = reply.snapshot.is_err();
+                    self.apply_snapshot(reply.snapshot);
+                    if let Some(update) = reply.invalidation {
+                        self.accept_review(update);
                     }
-                    Err(error) => self.apply_snapshot(Err(error)),
                 }
+                Err(error) => self.apply_snapshot(Err(error)),
             }
         }
-        if let Some((ticket, result)) = receive(&mut self.review_request) {
-            if ticket == self.ticket() {
-                match result.and_then(|result| result) {
-                    Ok(view) => self.accept_review(ReviewUpdate::Loaded(Box::new(view))),
-                    Err(error) => {
-                        if error.contains("changed while loading its diff") {
-                            self.review_reload = true;
-                            self.review_retry_after =
-                                Some(Instant::now() + crate::filesystem::poll_interval());
-                        }
-                        self.review_status = ReviewStatus::Failed(error);
+        if let Some((ticket, result)) = receive(&mut self.review_request)
+            && ticket == self.ticket()
+        {
+            match result.and_then(|result| result) {
+                Ok(view) => self.accept_review(ReviewUpdate::Loaded(Box::new(view))),
+                Err(error) => {
+                    if error.contains("changed while loading its diff") {
+                        self.review_reload = true;
+                        self.review_retry_after =
+                            Some(Instant::now() + crate::filesystem::poll_interval());
                     }
+                    self.review_status = ReviewStatus::Failed(error);
                 }
             }
         }
@@ -524,7 +522,7 @@ impl GitUi {
                     Ok(_) => {}
                     Err(error) => self.notice = Some(Notice::error("Could not open amend", error)),
                 },
-                Ok(Reply::Mutation(reply)) => self.apply_mutation_reply(ticket, reply),
+                Ok(Reply::Mutation(reply)) => self.apply_mutation_reply(ticket, *reply),
                 Err(error) => self.notice = Some(Notice::error("Git operation failed", error)),
             }
         }

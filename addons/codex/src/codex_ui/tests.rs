@@ -9,7 +9,6 @@ use super::{
     usage::usage_title,
 };
 use crate::ui_theme as theme;
-use egui;
 use serde_json::{Value, json};
 
 #[test]
@@ -60,8 +59,10 @@ fn long_messages_fit_narrow_panel() {
                 .insert(kind, egui::FontId::proportional(size));
         }
     });
-    let mut codex = CodexUi::default();
-    codex.model = "long-model-name-".repeat(20);
+    let mut codex = CodexUi {
+        model: "long-model-name-".repeat(20),
+        ..Default::default()
+    };
     codex.messages.push(Message::new(
         "Codex",
         "long/path/without/spaces/".repeat(100),
@@ -145,8 +146,10 @@ fn usage_title_reports_remaining_quota_without_inventing_limits() {
 
 #[test]
 fn routes_streamed_items_without_duplicates_or_cross_thread_updates() {
-    let mut codex = CodexUi::default();
-    codex.thread_id = Some("current".into());
+    let mut codex = CodexUi {
+        thread_id: Some("current".into()),
+        ..Default::default()
+    };
     let notification = |method: &str, mut params: Value| {
         params["threadId"] = json!("current");
         json!({"method":method,"params":params})

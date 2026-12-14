@@ -281,7 +281,7 @@ fn deletion_confirmation_cancels_and_preserves_symlink_targets() {
                 events,
                 ..Default::default()
             },
-            |ctx| app.deletion_dialog(&ctx),
+            |ctx| app.deletion_dialog(ctx),
         );
     };
     app.deletion = Some(Deletion {
