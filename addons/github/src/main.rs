@@ -8,7 +8,7 @@ fn main() {
         println!("focus-addon-github {}", ADDON_BUILD_VERSION);
         return;
     }
-    if let Err(error) = focus_addon_github::run(false) {
+    if let Err(error) = focus_ci_cd_addon::run(focus_ci_cd_addon::Provider::GitHub) {
         eprintln!("GitHub addon stopped: {error}");
         std::process::exit(1);
     }

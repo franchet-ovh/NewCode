@@ -20,22 +20,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
-name = "focus-addon-github"
-version = "0.8.3"
-dependencies = [
- "focus-addon-sdk",
- "serde",
- "serde_json",
- "toml",
- "url",
-]
-
-[[package]]
 name = "focus-addon-gitlab"
 version = "0.1.1"
 dependencies = [
- "focus-addon-github",
  "focus-addon-sdk",
+ "focus-ci-cd-addon",
  "serde_json",
  "toml",
 ]
@@ -47,6 +36,16 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "focus-ci-cd-addon"
+version = "0.1.0"
+dependencies = [
+ "focus-addon-sdk",
+ "serde",
+ "serde_json",
+ "url",
 ]
 
 [[package]]

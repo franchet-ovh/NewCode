@@ -7,7 +7,14 @@ from changes import select, changed_paths
 
 class ChangeTests(unittest.TestCase):
     def test_addon_only(self):
-        self.assertEqual(select(['addons/github/src/main.rs'])[0], ['github', 'gitlab'])
+        for addon in ['github', 'gitlab']:
+            with self.subTest(addon=addon):
+                self.assertEqual(select([f'addons/{addon}/src/main.rs']), ([addon], False))
+
+    def test_shared_ci_cd_runtime(self):
+        selected, tooling = select(['crates/ci-cd-addon/src/lib.rs'])
+        self.assertTrue({'ci-cd-addon', 'github', 'gitlab'}.issubset(selected))
+        self.assertFalse(tooling)
 
     def test_index_updates_validate_tooling_without_compiling_every_addon(self):
         self.assertEqual(select(['addons.json']), ([], True))
@@ -49,7 +56,7 @@ class ChangeTests(unittest.TestCase):
 
     def test_docs_and_assets(self):
         self.assertEqual(select(['README.md', 'crates/addon-sdk/README.md']), ([], False))
-        self.assertEqual(select(['addons/github/icon.png'])[0], ['github', 'gitlab'])
+        self.assertEqual(select(['addons/github/icon.png'])[0], ['github'])
 
     def test_build_inputs_fail_closed(self):
         for path in ['.github/workflows/test.yml', 'scripts/addons.py', 'rust-toolchain.toml']:
@@ -83,7 +90,7 @@ class ChangeTests(unittest.TestCase):
             git('commit', '-m', 'editor')
             paths = changed_paths(base, root=root)
             self.assertEqual(set(paths), {'addons/github/old.rs', 'addons/codex/new.rs', 'src/main.rs'})
-            self.assertEqual(select(paths)[0], ['codex', 'editor', 'github', 'gitlab'])
+            self.assertEqual(select(paths)[0], ['codex', 'editor', 'github'])
             self.assertEqual(set(changed_paths(base, merge_base=True, root=root)), set(paths))
             self.assertEqual(set(changed_paths('0' * 40, root=root)), {'addons/codex/new.rs', 'src/main.rs'})
             with self.assertRaises(subprocess.CalledProcessError):
