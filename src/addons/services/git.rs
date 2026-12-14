@@ -4,23 +4,36 @@ fn git_command(
     workspace: &Path,
     runtime: Option<&Runtime>,
     args: &[String],
-    secret: Option<&str>,
+    auth: Option<(&str, &str)>,
     url: Option<&str>,
 ) -> Result<Command, String> {
     let mut env = vec![("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned())];
-    if let (Some(secret), Some(url)) = (secret, url) {
+    if let (Some((user, secret)), Some(url)) = (auth, url) {
         let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid Git remote")?;
         if parsed.scheme() == "https" && parsed.username().is_empty() {
-            let auth = base64::engine::general_purpose::STANDARD
-                .encode(format!("x-access-token:{secret}"));
+            let auth = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{secret}"));
             env.extend([
-                ("GIT_CONFIG_COUNT".into(), "1".into()),
+                (
+                    "GIT_CONFIG_COUNT".into(),
+                    if user == "oauth2" { "4" } else { "1" }.into(),
+                ),
                 ("GIT_CONFIG_KEY_0".into(), format!("http.{url}.extraHeader")),
                 (
                     "GIT_CONFIG_VALUE_0".into(),
                     format!("Authorization: Basic {auth}"),
                 ),
             ]);
+            if user == "oauth2" {
+                // Repository hooks and helpers must not inherit the host's GitLab token.
+                env.extend([
+                    ("GIT_CONFIG_KEY_1".into(), "http.followRedirects".into()),
+                    ("GIT_CONFIG_VALUE_1".into(), "false".into()),
+                    ("GIT_CONFIG_KEY_2".into(), "core.hooksPath".into()),
+                    ("GIT_CONFIG_VALUE_2".into(), "/dev/null".into()),
+                    ("GIT_CONFIG_KEY_3".into(), "credential.helper".into()),
+                    ("GIT_CONFIG_VALUE_3".into(), String::new()),
+                ]);
+            }
         }
     }
     let trace_variables = [
@@ -85,17 +98,47 @@ fn remote_url(workspace: &Path, runtime: Option<&Runtime>, remote: &str) -> Resu
     }
     git(workspace, runtime, &["remote", "get-url", remote]).map(|s| s.trim().to_owned())
 }
-fn push_url(workspace: &Path, runtime: Option<&Runtime>, remote: &str) -> Result<String, String> {
+fn push_url(
+    manifest: &Manifest,
+    workspace: &Path,
+    runtime: Option<&Runtime>,
+    remote: &str,
+) -> Result<String, String> {
     remote_url(workspace, runtime, remote)?;
-    git(workspace, runtime, &["remote", "get-url", "--push", remote]).map(|s| s.trim().to_owned())
+    let args = if manifest.id == "gitlab" {
+        vec!["remote", "get-url", "--push", "--all", remote]
+    } else {
+        vec!["remote", "get-url", "--push", remote]
+    };
+    let urls = git(workspace, runtime, &args)?;
+    if urls.lines().count() != 1 {
+        return Err("Select a remote with a single push destination".into());
+    }
+    Ok(urls.trim().into())
 }
 fn git_token(manifest: &Manifest, url: &str) -> Option<String> {
-    let expected =
-        reqwest::Url::parse(manifest.credential.as_ref()?.git_origin.as_deref()?).ok()?;
+    let expected = reqwest::Url::parse(&if manifest.id == "gitlab" {
+        credential_origin(manifest).ok()?
+    } else {
+        manifest.credential.as_ref()?.git_origin.clone()?
+    })
+    .ok()?;
     let actual = reqwest::Url::parse(url).ok()?;
-    (actual.scheme() == "https" && actual.origin() == expected.origin())
-        .then(|| token(manifest))
-        .flatten()
+    (actual.scheme() == "https"
+        && actual.origin() == expected.origin()
+        && actual.username().is_empty()
+        && actual.password().is_none())
+    .then(|| token(manifest))
+    .flatten()
+}
+
+fn git_auth<'a>(manifest: &Manifest, secret: Option<&'a str>) -> Option<(&'static str, &'a str)> {
+    let user = if manifest.id == "gitlab" {
+        "oauth2"
+    } else {
+        "x-access-token"
+    };
+    secret.map(|secret| (user, secret))
 }
 
 fn authenticated_git(
@@ -107,7 +150,13 @@ fn authenticated_git(
 ) -> Result<String, String> {
     let secret = git_token(manifest, url);
     run(
-        git_command(workspace, runtime, args, secret.as_deref(), Some(url))?,
+        git_command(
+            workspace,
+            runtime,
+            args,
+            git_auth(manifest, secret.as_deref()),
+            Some(url),
+        )?,
         None,
         secret.as_deref(),
     )
@@ -168,7 +217,7 @@ fn publish_rebased(
         );
     }
     let url = remote_url(workspace, None, remote)?;
-    let push_url = push_url(workspace, None, remote)?;
+    let push_url = push_url(manifest, workspace, None, remote)?;
     // Fetch only the configured base and resolve the commit from this fetch.
     authenticated_git(
         manifest,
@@ -263,6 +312,18 @@ pub(in crate::addons) fn execute_for_branch(
     fingerprint: Option<&str>,
 ) -> ServiceReply {
     let mut conflict = None;
+    let runtime = if manifest.id == "gitlab"
+        && match &operation {
+            GitOperation::Read { args } => args.first().is_some_and(|arg| arg == "remote"),
+            GitOperation::Fetch { .. }
+            | GitOperation::Push { .. }
+            | GitOperation::DeleteRemote { .. } => true,
+            _ => false,
+        } {
+        None
+    } else {
+        runtime
+    };
     let perform = || -> Result<String, String> {
         let _lease = if operation.mutation() {
             Some(crate::repository_jobs::acquire(workspace)?)
@@ -293,7 +354,7 @@ pub(in crate::addons) fn execute_for_branch(
                     return Err("Repair publication requires a validated agent worktree".into());
                 }
                 valid_branch(workspace, runtime, &branch)?;
-                if push_url(workspace, runtime, &remote)? != url {
+                if push_url(manifest, workspace, runtime, &remote)? != url {
                     return Err("Repair push destination changed; worktree retained".into());
                 }
                 let head = git(workspace, runtime, &["rev-parse", "HEAD"])?;
@@ -413,7 +474,7 @@ pub(in crate::addons) fn execute_for_branch(
             GitOperation::Fetch { remote, branch } | GitOperation::Push { remote, branch } => {
                 valid_branch(workspace, runtime, &branch)?;
                 let url = if pushing {
-                    push_url(workspace, runtime, &remote)?
+                    push_url(manifest, workspace, runtime, &remote)?
                 } else {
                     remote_url(workspace, runtime, &remote)?
                 };
@@ -515,7 +576,7 @@ pub(in crate::addons) fn execute_for_branch(
                 expected,
             } => {
                 valid_branch(workspace, runtime, &branch)?;
-                let url = push_url(workspace, runtime, &remote)?;
+                let url = push_url(manifest, workspace, runtime, &remote)?;
                 let args = vec![
                     "push".into(),
                     format!("--force-with-lease=refs/heads/{branch}:{expected}"),
@@ -525,7 +586,13 @@ pub(in crate::addons) fn execute_for_branch(
                 ];
                 let secret = git_token(manifest, &url);
                 run(
-                    git_command(workspace, runtime, &args, secret.as_deref(), Some(&url))?,
+                    git_command(
+                        workspace,
+                        runtime,
+                        &args,
+                        git_auth(manifest, secret.as_deref()),
+                        Some(&url),
+                    )?,
                     None,
                     secret.as_deref(),
                 )
@@ -563,7 +630,13 @@ pub(in crate::addons) fn fetch_agent(
         format!("refs/heads/{branch}:refs/remotes/{remote}/{branch}"),
     ];
     super::run_cancelled(
-        git_command(workspace, None, &args, secret.as_deref(), Some(&url))?,
+        git_command(
+            workspace,
+            None,
+            &args,
+            git_auth(manifest, secret.as_deref()),
+            Some(&url),
+        )?,
         None,
         secret.as_deref(),
         Some(cancel),

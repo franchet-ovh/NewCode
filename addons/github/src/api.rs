@@ -27,6 +27,9 @@ impl Api {
         endpoint: &str,
         body: Option<Value>,
     ) -> Result<Value, String> {
+        if crate::provider() == "gitlab" {
+            return crate::gitlab::request(host, generation, method, endpoint, body);
+        }
         let mut reply = None;
         if !self.no_gh {
             let mut args = vec![

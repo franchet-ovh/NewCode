@@ -66,6 +66,99 @@ fn only_explicit_background_preparation_survives_workspace_generations() {
     assert!(!task.background());
 }
 #[test]
+fn editor_routes_each_issue_queue_to_its_provider() {
+    use std::{fs, os::unix::fs::PermissionsExt, thread};
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .arg("init")
+            .arg("--quiet")
+            .current_dir(&workspace)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let ctx = egui::Context::default();
+    let mut host = Addons::default();
+    host.sync(Some(&workspace), None);
+    for id in ["agents", "github", "gitlab"] {
+        let mut entry = addon(id, "Tools", true);
+        entry.directory = workspace.join("addons").join(id);
+        entry.storage = entry.directory.join("data");
+        entry.incarnation = 0;
+        fs::create_dir_all(&entry.directory).unwrap();
+        let script = entry.directory.join("worker");
+        fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys
+provider = pathlib.Path.cwd().name
+for line in sys.stdin:
+    value = json.loads(line)
+    method = value.get('method')
+    def send(result):
+        print(json.dumps(dict(jsonrpc='2.0', id=value['id'], result=result)), flush=True)
+    if method == 'initialize':
+        send(dict(protocol=1))
+    elif method == provider + '.agents':
+        send(dict(ok=True, code='', output=provider))
+    elif method == 'shutdown':
+        break
+    elif method is None:
+        with pathlib.Path('replies').open('a') as file:
+            print(json.dumps(value), file=file)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        host.entries.push(entry);
+    }
+    host.activate("agents".into(), &ctx);
+    for (request, (provider, service)) in [
+        ("github", Service::GithubQueue { cursor: 0 }),
+        ("gitlab", Service::GitlabQueue { cursor: 0 }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = 300 + request as u64;
+        host.spawn(
+            Task {
+                addon: "agents".into(),
+                process_generation: host.entries[0].incarnation,
+                request,
+                call: ServiceCall {
+                    generation: host.context.generation,
+                    service,
+                },
+            },
+            &ctx,
+        );
+        let replies = workspace.join("addons/agents/replies");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            host.tick(&ctx, false, false);
+            let file = fs::read_to_string(&replies).unwrap_or_default();
+            if let Some(reply) = file
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .find(|reply| reply["id"].as_u64() == Some(request))
+            {
+                assert_eq!(reply["result"]["output"], provider, "{reply}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Missing queue response from {provider}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
 fn background_session_keeps_its_harness_across_workspace_switches() {
     use focus_addon_sdk::{AgentSessionCommand, Execution};
     use std::{fs, os::unix::fs::PermissionsExt, thread};

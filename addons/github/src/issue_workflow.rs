@@ -19,7 +19,7 @@ pub(crate) struct WorkflowLabels {
 pub(crate) type LabelChecks = BTreeMap<IssueKey, (Repo, WorkflowLabels, Option<Instant>)>;
 
 fn target(record: &AgentRecord) -> Option<(Repo, u64)> {
-    if record.owner != "github" {
+    if record.owner != crate::provider() {
         return None;
     }
     let repo = serde_json::from_value(record.request.metadata["repo"].clone()).ok()?;
@@ -27,7 +27,7 @@ fn target(record: &AgentRecord) -> Option<(Repo, u64)> {
 }
 
 fn issue_key(repo: &Repo, number: u64) -> IssueKey {
-    (repo.slug().to_ascii_lowercase(), number)
+    (repo.scope().to_ascii_lowercase(), number)
 }
 
 fn attempt(record: &AgentRecord) -> u64 {

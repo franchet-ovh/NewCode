@@ -86,6 +86,7 @@ impl Queue {
 
     pub fn candidate(
         &mut self,
+        owner: &str,
         request_service: impl Fn(Service) -> Receiver<ServiceReply>,
         jobs: &crate::jobs::Manager,
     ) -> Option<AgentRequest> {
@@ -112,7 +113,7 @@ impl Queue {
         }
         if self.prepared.as_ref().is_some_and(|request| {
             jobs.records
-                .contains_key(&agent::job_id("github", &request.key))
+                .contains_key(&agent::job_id(owner, &request.key))
         }) {
             self.dispatched();
         }
@@ -122,7 +123,7 @@ impl Queue {
         self.pending.retain(|request| {
             !jobs
                 .records
-                .contains_key(&agent::job_id("github", &request.key))
+                .contains_key(&agent::job_id(owner, &request.key))
         });
         if let Some(request) = self.pending.front() {
             self.preparing = Some(request_service(Service::PrepareGithubIssue {

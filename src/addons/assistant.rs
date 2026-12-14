@@ -9,7 +9,7 @@ pub(super) struct Broker {
     pub(super) capabilities: BTreeMap<String, (u64, u64, AssistantCapabilities)>,
     pending: BTreeMap<u64, Pending>,
     next_id: u64,
-    published: String,
+    published: BTreeMap<u64, String>,
     pub reveal: Option<String>,
 }
 struct Pending {
@@ -186,23 +186,30 @@ impl Addons {
         }
         let entries = self.installed_assistants();
         let published = serde_json::to_string(&(self.context.generation, &entries)).unwrap();
-        if published != self.assistants.published {
-            if let Some(process) = self
-                .entries
+        self.assistants.published.retain(|incarnation, _| {
+            self.entries
                 .iter()
-                .find(|a| a.manifest.id == "github")
-                .and_then(|a| a.process.as_ref())
-                .filter(|p| p.ready)
-            {
-                if process
+                .any(|entry| entry.incarnation == *incarnation && entry.process.is_some())
+        });
+        for addon in self
+            .entries
+            .iter()
+            .filter(|a| focus_addon_sdk::ISSUE_PROVIDERS.contains(&a.manifest.id.as_str()))
+        {
+            let Some(process) = addon.process.as_ref().filter(|process| process.ready) else {
+                continue;
+            };
+            if self.assistants.published.get(&addon.incarnation) != Some(&published)
+                && process
                     .send(Message::notification(
                         "assistants.changed",
                         json!({"generation":self.context.generation,"assistants":entries}),
                     ))
                     .is_ok()
-                {
-                    self.assistants.published = published;
-                }
+            {
+                self.assistants
+                    .published
+                    .insert(addon.incarnation, published.clone());
             }
         }
     }

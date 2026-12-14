@@ -42,9 +42,13 @@ impl App {
     pub(crate) fn view(&self, busy: bool) -> View {
         let mut sidebar = Vec::new();
         if self.context.workspace.is_none() {
-            sidebar.push(W::muted("Open a workspace to see GitHub issues."));
+            sidebar.push(W::muted(crate::provider_text(
+                "Open a workspace to see GitHub issues.",
+            )));
         } else if self.repos.is_empty() {
-            sidebar.push(W::muted("No GitHub.com remote found in this workspace."));
+            sidebar.push(W::muted(crate::provider_text(
+                "No GitHub.com remote found in this workspace.",
+            )));
         }
         if let Ok(repo) = self.repo() {
             sidebar.extend([
@@ -64,7 +68,8 @@ impl App {
                     L::Wrap,
                     vec![
                         W::button("issues", "Issues").selected(!self.pulls),
-                        W::button("pulls", "Pull requests").selected(self.pulls),
+                        W::button("pulls", crate::provider_text("Pull requests"))
+                            .selected(self.pulls),
                     ],
                 ),
                 W::input("query", "Filter loaded items", &self.query).input_options(
@@ -128,7 +133,8 @@ impl App {
                     L::Wrap,
                     vec![
                         W::button("refresh", "Refresh"),
-                        W::button("new_pr", "Create pull request…").styled(B::Primary),
+                        W::button("new_pr", crate::provider_text("Create pull request…"))
+                            .styled(B::Primary),
                     ],
                 ),
             ]);
@@ -158,9 +164,9 @@ impl App {
                 enabled: !busy && self.automation_enabled() && cooldown.is_none(),
                 style: ButtonStyle::default(),
             });
-            sidebar.push(W::muted(
+            sidebar.push(W::muted(crate::provider_text(
                 "See Agents for worktree paths, sessions, and pull requests.",
-            ));
+            )));
             let pending = self
                 .stored
                 .cleanup
@@ -176,15 +182,17 @@ impl App {
             }
         }
         sidebar.push(W::Separator);
-        sidebar.push(W::muted(if self.api.no_gh {
-            "GitHub HTTPS API · OS keyring"
-        } else {
-            "gh login · OS keyring"
-        }));
+        sidebar.push(W::muted(
+            if self.api.no_gh || crate::provider() == "gitlab" {
+                crate::provider_text("GitHub HTTPS API · OS keyring")
+            } else {
+                "gh login · OS keyring".into()
+            },
+        ));
         sidebar.push(W::button("host.credentials", "Manage connection…").styled(B::Quiet));
         if !self.notice.is_empty() {
             sidebar.push(W::status(
-                &self.notice,
+                crate::provider_text(&self.notice),
                 if self.notice_error {
                     TextRole::Error
                 } else {
@@ -195,7 +203,7 @@ impl App {
         let base = string(&self.metadata, "_base");
         let mut view = View {
             generation: self.context.generation,
-            title: "GitHub".into(),
+            title: crate::provider_text("GitHub").into(),
             form: self.form_key(),
             sidebar,
             detail: Vec::new(),
@@ -215,7 +223,7 @@ impl App {
                             W::status(string(value, "state"), TextRole::Success),
                             W::muted(format!("Opened by {}", string(&value["user"], "login"))),
                             W::Link {
-                                label: "Open on GitHub".into(),
+                                label: crate::provider_text("Open on GitHub").into(),
                                 url: string(value, "html_url"),
                             },
                         ],
@@ -246,7 +254,7 @@ impl App {
                         },
                     ];
                     if self.metadata["delete_branch_on_merge"].as_bool() == Some(true) {
-                        review.push(W::muted("GitHub also has automatic branch deletion enabled for this repository."));
+                        review.push(W::muted(crate::provider_text("GitHub also has automatic branch deletion enabled for this repository.")));
                     }
                     review.push(W::Button {
                         id: "merge".into(),
@@ -285,7 +293,7 @@ impl App {
                 }
             }
             Detail::CreatePr { head, title, body } => {
-                view.title = "Create pull request".into();
+                view.title = crate::provider_text("Create pull request").into();
                 let remote = self
                     .repo()
                     .map(|r| format!("{} ({})", r.remote, r.slug()))
@@ -313,7 +321,11 @@ impl App {
                                 ..Default::default()
                             },
                         },
-                        W::button("create_pr", "Push & create pull request").styled(B::Primary),
+                        W::button(
+                            "create_pr",
+                            crate::provider_text("Push & create pull request"),
+                        )
+                        .styled(B::Primary),
                     ],
                 ));
             }
@@ -324,7 +336,7 @@ impl App {
             }
             if !self.notice.is_empty() {
                 view.detail.push(W::status(
-                    &self.notice,
+                    crate::provider_text(&self.notice),
                     if self.notice_error {
                         TextRole::Error
                     } else {

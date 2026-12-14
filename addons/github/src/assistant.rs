@@ -131,8 +131,9 @@ impl App {
         let mut session = AssistantSession {
             selection,
             prompt: format!(
-                "Work on this GitHub issue in the current workspace using the selected mode.\n\nRepository: {}\nIssue #{}: {}\nURL: {}\n\nIssue description:\n{}",
-                self.repo()?.slug(),
+                "Work on this {} issue in the current workspace using the selected mode.\n\nRepository: {}\nIssue #{}: {}\nURL: {}\n\nIssue description:\n{}",
+                crate::provider_text("GitHub"),
+                self.repo()?.scope(),
                 value["number"],
                 string(value, "title"),
                 string(value, "html_url"),
@@ -169,12 +170,12 @@ impl App {
             }
             self.prepare_issue_branch(host, action, false)?;
             let request = focus_addon_sdk::AgentRequest {
-                key: format!("{}#{number}", repo.slug()),
+                key: repo.issue_key(number),
                 assistant: self.assistant.clone(),
                 remote: repo.remote,
                 branch: action.text("branch"),
                 session,
-                skill: crate::automation::SKILL.into(),
+                skill: crate::provider_text(crate::automation::SKILL),
                 metadata,
                 retry: false,
             };

@@ -69,13 +69,13 @@ fn fetches_all_pages_while_busy_then_drains_without_refetching() {
     assert!(queue.pending().is_empty());
     assert!(!queue.poll(host));
     assert_eq!(queue.pending().len(), 2);
-    assert!(queue.candidate(host, &jobs).is_none());
+    assert!(queue.candidate("github", host, &jobs).is_none());
     assert_eq!(*calls.borrow(), ["page 0", "page 50"]);
 
     jobs.records.clear();
     for key in ["owner/repo#2", "owner/repo#1:plan"] {
-        assert!(queue.candidate(host, &jobs).is_none());
-        assert_eq!(queue.candidate(host, &jobs).unwrap().key, key);
+        assert!(queue.candidate("github", host, &jobs).is_none());
+        assert_eq!(queue.candidate("github", host, &jobs).unwrap().key, key);
         queue.dispatched();
     }
     assert!(queue.pending().is_empty());
@@ -102,7 +102,7 @@ fn incomplete_refresh_keeps_the_old_queue_visible_and_pauses_dispatch() {
     assert_eq!(queue.error.as_deref(), Some("Connection reset"));
     assert!(
         queue
-            .candidate(|_| unreachable!(), &Default::default())
+            .candidate("github", |_| unreachable!(), &Default::default())
             .is_none()
     );
     queue.refresh(true);

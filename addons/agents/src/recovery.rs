@@ -44,7 +44,12 @@ impl Recovery {
             return;
         };
         for record in jobs.records.values().filter(|record| {
-            record.owner == "github"
+            focus_addon_sdk::ISSUE_PROVIDERS.contains(&record.owner.as_str())
+                && jobs
+                    .environment
+                    .sources
+                    .iter()
+                    .any(|source| source.id == record.owner)
                 && record.workspace == workspace
                 && !jobs.owns(&record.id)
                 && !jobs.is_removing(&record.id)
@@ -84,10 +89,15 @@ impl Recovery {
             let phase = match &check.phase {
                 Phase::Pending if available > 0 => {
                     available -= 1;
-                    Phase::Github(host.request(Service::PrepareGithubIssue {
-                        request: check.record.request.clone(),
-                        recovery: Some(check.failure),
-                    }))
+                    Phase::Github(
+                        host.request(
+                            Service::PrepareGithubIssue {
+                                request: check.record.request.clone(),
+                                recovery: Some(check.failure),
+                            }
+                            .with_issue_provider(&check.record.owner),
+                        ),
+                    )
                 }
                 Phase::Github(reply) => match receive(reply, |text| {
                     serde_json::from_str::<Option<AgentRequest>>(text)
@@ -235,7 +245,7 @@ impl Check {
             Ok(Service::AgentSession {
                 assistant: self.record.request.assistant.clone(),
                 workspace: self.record.workspace.clone(),
-                job: agent::job_id("github", &self.record.request.key),
+                job: agent::job_id(&self.record.owner, &self.record.request.key),
                 command: AgentSessionCommand::CheckRecovery {
                     check: self.check,
                     session: self.record.session_id.clone(),

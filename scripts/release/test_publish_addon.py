@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import tomllib
-from addon_release import release_targets, build_matrix, CONTAINER_TARGETS, NATIVE_ADDON_TARGETS, MACOS_TARGETS, assets, manifests, package_addons, editor_compatibility, version_files
+from addon_release import release_targets, build_matrix, CONTAINER_TARGETS, NATIVE_ADDON_TARGETS, MACOS_TARGETS, assets, manifests, package_addons, editor_compatibility, version_files, embedded_only
 from addon_index import planned, encode
 import publish_addon as publisher
 
@@ -114,7 +114,7 @@ class AddonReleaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             definitions = manifests(repo)
-            self.assertTrue({'lsp-python', 'lsp-rust'}.issubset({m['id'] for _, m in definitions}))
+            self.assertTrue({'gitlab', 'lsp-python', 'lsp-rust'}.issubset({m['id'] for _, m in definitions}))
             for path, manifest in definitions:
                 for target in release_targets(manifest):
                     with self.subTest(addon=manifest['id'], target=target):
@@ -128,7 +128,12 @@ class AddonReleaseTests(unittest.TestCase):
                             destination = stage / asset
                             destination.parent.mkdir(parents=True, exist_ok=True)
                             if asset == manifest['executable']:
-                                destination.write_bytes(b'fixture executable')
+                                if embedded_only(manifest['editor_version_req']):
+                                    info = json.dumps({'schema': 1, 'manifest': dict(manifest, target=target)})
+                                    destination.write_text(f'#!/usr/bin/env python3\nprint({info!r})\n')
+                                    destination.chmod(0o755)
+                                else:
+                                    destination.write_bytes(b'fixture executable')
                             else:
                                 source = path.parent / asset
                                 shutil.copyfile(source if source.is_file() else repo / asset, destination)
@@ -140,8 +145,15 @@ class AddonReleaseTests(unittest.TestCase):
                         self.assertEqual(package['editor_version_req'], manifest['editor_version_req'])
                         self.assertTrue(package['editor_version_req'].strip())
                         with tarfile.open(output / package['archive']) as archive:
-                            packaged = tomllib.loads(archive.extractfile('addon.toml').read().decode())
-                        self.assertEqual(packaged['editor_version_req'], manifest['editor_version_req'])
+                            if embedded_only(manifest['editor_version_req']):
+                                self.assertNotIn('addon.toml', archive.getnames())
+                                executable = manifest['executable']
+                                self.assertEqual(
+                                    archive.extractfile(executable).read(), (stage / executable).read_bytes()
+                                )
+                            else:
+                                packaged = tomllib.loads(archive.extractfile('addon.toml').read().decode())
+                                self.assertEqual(packaged['editor_version_req'], manifest['editor_version_req'])
                         # Keep rejecting a staged manifest that changes compatibility.
                         text = (stage / 'addon.toml').read_text().replace(manifest['editor_version_req'], '>=9.0.0')
                         (stage / 'addon.toml').write_text(text)
