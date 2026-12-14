@@ -185,7 +185,7 @@ impl Host {
         self.registration.update(
             renderer.title(),
             renderer.workspace(),
-            renderer.task_summary(),
+            renderer.task_summary().as_ref(),
         );
     }
 

@@ -187,8 +187,8 @@ fn authenticated_catalog_and_private_proxy() {
     let workspace_id = initial[0]["id"].clone();
     assert_eq!(initial[0]["task_summaries"], serde_json::json!({}));
 
-    let running = serde_json::json!({"total": 2, "running": 1, "by_status": {
-        "running": 1, "completed": 1
+    let mut running = serde_json::json!({"total": 6, "running": 1, "max_parallel_tasks": 2, "by_status": {
+        "running": 1, "completed": 5
     }});
     let summary = serde_json::from_value(running.clone()).unwrap();
     registration.update(
@@ -207,6 +207,15 @@ fn authenticated_catalog_and_private_proxy() {
     assert_eq!(active[0]["editors"].as_array().unwrap().len(), 2);
     assert_eq!(active[0]["task_summaries"][&id], running);
     assert_eq!(active[0]["task_summaries"][&sibling_id], empty);
+
+    running["max_parallel_tasks"] = serde_json::json!(1);
+    let summary = serde_json::from_value(running.clone()).unwrap();
+    registration.update(
+        "Running".into(),
+        Some(workspace_path.clone()),
+        Some(&summary),
+    );
+    assert_eq!(workspace_catalog()[0]["task_summaries"][&id], running);
 
     let new_workspace = workspace_path.join("another");
     std::fs::create_dir(&new_workspace).unwrap();

@@ -91,12 +91,14 @@ const taskStatusLabels = {
 function taskGauge(label, count, total) {
   const gauge = document.createElement('div'); gauge.className = 'task-gauge';
   const caption = document.createElement('span'); caption.textContent = label;
-  const ratio = document.createElement('span'); ratio.textContent = `${count}/${total}`;
+  const ratio = document.createElement('span'); ratio.textContent = total == null ? count : `${count}/${total}`;
+  gauge.append(caption, ratio);
+  if (total == null) return gauge;
   const meter = document.createElement('meter');
-  meter.max = Math.max(total, 1); meter.value = count;
+  meter.max = Math.max(total, 1); meter.value = Math.min(count, meter.max);
   meter.setAttribute('aria-label', label);
   meter.setAttribute('aria-valuetext', `${count} of ${total} tasks`);
-  gauge.append(caption, ratio, meter);
+  gauge.append(meter);
   return gauge;
 }
 function renderTaskSummaries() {
@@ -115,7 +117,7 @@ function renderTaskSummaries() {
         running.textContent = 'Task status unavailable';
         continue;
       }
-      running.replaceChildren(taskGauge('Running tasks', summary.running, summary.total));
+      running.replaceChildren(taskGauge('Running tasks', summary.running, summary.max_parallel_tasks));
       for (const [status, label] of Object.entries(taskStatusLabels)) {
         const count = summary.by_status[status];
         if (count) statuses.append(taskGauge(label, count, summary.total));

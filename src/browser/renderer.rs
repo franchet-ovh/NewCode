@@ -94,7 +94,7 @@ impl Renderer {
         self.app.workspace()
     }
 
-    pub fn task_summary(&self) -> Option<&focus_addon_sdk::AgentTaskSummary> {
+    pub fn task_summary(&self) -> Option<focus_addon_sdk::AgentTaskSummary> {
         self.app.task_summary()
     }
 

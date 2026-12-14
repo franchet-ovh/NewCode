@@ -117,12 +117,14 @@ pub struct AgentRecord {
     pub tree_fingerprint: Option<String>,
 }
 
-/// Counts of the Agents records for one workspace. Contains no record details.
+/// Counts of the Agents records for one workspace and its host worker limit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTaskSummary {
     total: usize,
     running: usize,
     by_status: BTreeMap<TaskStatus, usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel_tasks: Option<std::num::NonZeroUsize>,
 }
 
 #[derive(Clone, Copy, Debug, Ord, PartialOrd, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +152,7 @@ impl AgentTaskSummary {
         total: 0,
         running: 0,
         by_status: BTreeMap::new(),
+        max_parallel_tasks: None,
     };
 
     pub fn for_workspace<'a>(

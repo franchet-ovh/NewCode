@@ -8,7 +8,6 @@ pub(super) use removal::{delete_issue, remove_published};
 use std::time::Instant;
 
 const TASK_POLL_INTERVAL: Duration = Duration::from_secs(5);
-static EMPTY_TASKS: AgentTaskSummary = AgentTaskSummary::EMPTY;
 
 #[derive(Default)]
 pub(super) struct Broker {
@@ -537,21 +536,26 @@ impl Addons {
         Some((self.context.generation, addon.incarnation))
     }
 
-    pub(crate) fn task_summary(&self) -> Option<&AgentTaskSummary> {
+    pub(crate) fn task_summary(&self) -> Option<AgentTaskSummary> {
         self.context.workspace.as_ref()?;
-        if !self
+        let mut summary = if self
             .entries
             .iter()
             .any(|addon| addon.manifest.id == "agents")
         {
-            return Some(&EMPTY_TASKS);
-        }
-        let poll = self.agent_broker.task_poll.as_ref()?;
-        if self.task_scope() == Some(poll.scope) {
-            poll.summary.as_ref()
+            let poll = self.agent_broker.task_poll.as_ref()?;
+            if self.task_scope() != Some(poll.scope) {
+                return None;
+            }
+            poll.summary.clone()?
         } else {
-            None
-        }
+            AgentTaskSummary::EMPTY
+        };
+        summary.max_parallel_tasks = Some(
+            self.max_parallel_agent_tasks()
+                .unwrap_or(std::num::NonZeroUsize::MIN),
+        );
+        Some(summary)
     }
 
     fn poll_workspace_tasks(&mut self) {

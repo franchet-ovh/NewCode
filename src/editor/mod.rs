@@ -247,7 +247,7 @@ impl EditorApp {
         self.settings.workspace.clone()
     }
 
-    pub(crate) fn task_summary(&self) -> Option<&focus_addon_sdk::AgentTaskSummary> {
+    pub(crate) fn task_summary(&self) -> Option<focus_addon_sdk::AgentTaskSummary> {
         self.addons.task_summary()
     }
 
