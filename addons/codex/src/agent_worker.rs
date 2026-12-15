@@ -1,5 +1,7 @@
 //! Noninteractive Codex worker. The editor owns process lifetime and GitHub publication.
-use focus_addon_sdk::{AgentResult, AgentWorkerEvent, AgentWorkerInput};
+use focus_addon_sdk::{
+    AgentResult, AgentTokenUsage, AgentUsageSnapshot, AgentWorkerEvent, AgentWorkerInput,
+};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
@@ -9,6 +11,71 @@ use std::{
 
 use crate::app_server::{AppServer, LaunchSecurity};
 use focus_addon_support::agent::{diagnostic, emit, plan_schema, prompt, schema, validate};
+
+/// Thread totals include prior turns. Start with the first update's increment,
+/// then use changes in the cumulative counters to ignore repeated snapshots.
+#[derive(Default)]
+pub(crate) struct TurnUsage {
+    turn: Option<String>,
+    previous: AgentTokenUsage,
+    latest: AgentTokenUsage,
+}
+
+impl TurnUsage {
+    pub(crate) fn update(
+        &mut self,
+        params: &Value,
+        active: Option<&str>,
+    ) -> Option<AgentUsageSnapshot> {
+        let id = params["turnId"].as_str()?;
+        if active != Some(id) {
+            return None;
+        }
+        let counts = |key| {
+            let usage = &params["tokenUsage"][key];
+            AgentTokenUsage::from_counts(&usage["inputTokens"], &usage["outputTokens"])
+        };
+        let total = counts("total");
+        let delta = counts("last");
+        let new_turn = self.turn.as_deref() != Some(id);
+        let previous_snapshot = self.latest;
+        if new_turn {
+            self.turn = Some(id.into());
+            self.previous = AgentTokenUsage::default();
+            self.latest = AgentTokenUsage::default();
+        }
+        let accumulate =
+            |previous: &mut Option<u64>, accumulated: &mut Option<u64>, total, delta| {
+                if let Some(total) = total {
+                    let old = previous.replace(total);
+                    if let Some(increment) = old.map(|old| total.saturating_sub(old)).or(delta) {
+                        // Compaction can reset the counters. Retain the usage recorded before it.
+                        *accumulated = Some(accumulated.unwrap_or(0).saturating_add(increment));
+                    }
+                }
+            };
+        accumulate(
+            &mut self.previous.input_tokens,
+            &mut self.latest.input_tokens,
+            total.input_tokens,
+            delta.input_tokens,
+        );
+        accumulate(
+            &mut self.previous.output_tokens,
+            &mut self.latest.output_tokens,
+            total.output_tokens,
+            delta.output_tokens,
+        );
+        (new_turn || previous_snapshot != self.latest).then(|| AgentUsageSnapshot {
+            id: Some(id.into()),
+            tokens: self.latest,
+        })
+    }
+
+    pub(crate) fn latest_for(&self, id: &str) -> Option<AgentTokenUsage> {
+        (self.turn.as_deref() == Some(id)).then_some(self.latest)
+    }
+}
 
 pub fn delete_sessions(input: focus_addon_sdk::AgentSessionDeletion) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
@@ -123,6 +190,9 @@ fn plan_session(
     let mut start = None;
     let mut thread_id = None;
     let mut final_text = String::new();
+    let mut turn_request = None;
+    let mut turn = None;
+    let mut usage = TurnUsage::default();
     let until = Instant::now() + Duration::from_secs(3600);
     loop {
         for event in server.drain() {
@@ -163,11 +233,30 @@ fn plan_session(
                 {
                     emit(naming_diagnostic())?;
                 }
-                server.request("turn/start", plan_turn(input, id))?;
+                turn_request = Some(server.request("turn/start", plan_turn(input, id))?);
+            } else if turn_request.is_some() && event["id"].as_u64() == turn_request {
+                turn = event["result"]["turn"]["id"].as_str().map(str::to_owned);
             } else if event["params"]["threadId"].as_str() == thread_id.as_deref()
                 && thread_id.is_some()
             {
-                if event["method"] == "item/completed" {
+                let params = &event["params"];
+                if params["turnId"]
+                    .as_str()
+                    .or_else(|| params["turn"]["id"].as_str())
+                    .is_some_and(|id| turn.as_deref().is_some_and(|active| active != id))
+                {
+                    continue;
+                }
+                if event["method"] == "turn/started" {
+                    turn = params["turn"]["id"].as_str().map(str::to_owned);
+                } else if event["method"] == "thread/tokenUsage/updated" {
+                    if let Some(snapshot) = usage.update(params, turn.as_deref()) {
+                        emit(AgentWorkerEvent {
+                            usage: Some(snapshot),
+                            ..Default::default()
+                        })?;
+                    }
+                } else if event["method"] == "item/completed" {
                     let item = &event["params"]["item"];
                     if item["type"] == "commandExecution"
                         && (item["status"] == "failed"
@@ -343,6 +432,21 @@ pub fn run() -> Result<(), String> {
                 message: Some("Codex is implementing and validating the issue".into()),
                 ..Default::default()
             },
+            // Older exec versions only expose thread totals. A resumed process has
+            // no baseline in that event stream, so its counts are unavailable.
+            "turn.completed" if input.resume.is_none() && value["usage"].is_object() => {
+                let usage = &value["usage"];
+                AgentWorkerEvent {
+                    usage: Some(AgentUsageSnapshot {
+                        id: None,
+                        tokens: AgentTokenUsage::from_counts(
+                            &usage["input_tokens"],
+                            &usage["output_tokens"],
+                        ),
+                    }),
+                    ..Default::default()
+                }
+            }
             "turn.failed" | "error" => {
                 let message = value["error"]["message"]
                     .as_str()

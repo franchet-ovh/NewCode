@@ -18,7 +18,7 @@ pub(crate) struct WorkflowLabels {
 }
 pub(crate) type LabelChecks = BTreeMap<IssueKey, (Repo, WorkflowLabels, Option<Instant>)>;
 
-fn target(record: &AgentRecord) -> Option<(Repo, u64)> {
+pub(crate) fn target(record: &AgentRecord) -> Option<(Repo, u64)> {
     if record.owner != crate::provider() {
         return None;
     }

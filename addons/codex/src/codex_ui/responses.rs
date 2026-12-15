@@ -110,6 +110,7 @@ impl CodexUi {
                     self.turn_id = None;
                     self.messages.clear();
                     self.token_usage = Value::Null;
+                    self.turn_usage = Default::default();
                     if let Some(turns) = result.pointer("/thread/turns").and_then(Value::as_array) {
                         for turn in turns {
                             if let Some(items) = turn.get("items").and_then(Value::as_array) {

@@ -212,6 +212,19 @@ fn routes_streamed_items_without_duplicates_or_cross_thread_updates() {
     assert_eq!(codex.messages.len(), 2);
     codex.handle_event(
         notification(
+            "thread/tokenUsage/updated",
+            json!({
+                "turnId":"turn1",
+                "tokenUsage":{
+                    "total":{"inputTokens":50,"outputTokens":6},
+                    "last":{"inputTokens":12,"outputTokens":0}
+                }
+            }),
+        ),
+        None,
+    );
+    codex.handle_event(
+        notification(
             "turn/completed",
             json!({"turn":{"id":"turn1","status":"completed"}}),
         ),
@@ -219,7 +232,10 @@ fn routes_streamed_items_without_duplicates_or_cross_thread_updates() {
     );
     assert!(!codex.busy);
     assert!(codex.turn_id.is_none());
-    assert_eq!(codex.messages.last().unwrap().text, "Plan ready");
+    assert_eq!(
+        codex.messages.last().unwrap().text,
+        "Plan ready · Input tokens: 12 · Output tokens: 0"
+    );
 }
 
 #[test]

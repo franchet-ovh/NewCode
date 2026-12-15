@@ -69,6 +69,7 @@ fn job(id: &str, status: &str, message: &str) -> AgentRecord {
         failure: None,
         result: None,
         pr_url: None,
+        usage_attempts: vec![],
         tree_fingerprint: None,
     }
 }

@@ -111,6 +111,9 @@ impl OpenCodeUi {
                                     _ => {}
                                 });
                             }
+                            if let Some(usage) = crate::agent_worker::message_usage(&message.info) {
+                                ui.weak(usage.display());
+                            }
                             if let Some(error) = message
                                 .info
                                 .pointer("/error/data/message")

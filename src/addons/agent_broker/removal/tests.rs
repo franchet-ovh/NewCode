@@ -72,6 +72,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, AgentRecord) {
         failure: None,
         result: None,
         pr_url: Some("https://example.test/pr/1".into()),
+        usage_attempts: vec![],
         tree_fingerprint: None,
     };
     save(&root, &record).unwrap();
