@@ -106,9 +106,12 @@ fn digest(path: &Path) -> Result<String, String> {
         .collect())
 }
 fn cache_root() -> Result<PathBuf, String> {
-    Ok(crate::app_paths::data_root()
-        .map_err(|e| e.to_string())?
-        .join("container-addons"))
+    Ok(cache_directory(
+        &crate::app_paths::data_root().map_err(|e| e.to_string())?,
+    ))
+}
+fn cache_directory(data_root: &Path) -> PathBuf {
+    data_root.join("container-addons")
 }
 fn package_directory(root: &Path, manifest: &Manifest, target: &str) -> Result<PathBuf, String> {
     semver::Version::parse(&manifest.version).map_err(|e| e.to_string())?;
@@ -120,8 +123,16 @@ fn package_directory(root: &Path, manifest: &Manifest, target: &str) -> Result<P
 
 /// The normal local-addon picker also accepts matching portable runtime archives.
 pub(super) fn import(source: &Path) -> Result<Option<String>, String> {
-    let root = cache_root()?;
-    let prepared = packages::prepare_archive_for_target(&root, source, None, None)?;
+    import_into(&cache_root()?, source)
+}
+
+pub(crate) fn import_for_install(data_root: &Path, source: &Path) -> Result<String, String> {
+    import_into(&cache_directory(data_root), source)?
+        .ok_or_else(|| "Expected a Linux musl container addon archive".into())
+}
+
+fn import_into(root: &Path, source: &Path) -> Result<Option<String>, String> {
+    let prepared = packages::prepare_archive_for_target(root, source, None, None)?;
     let manifest = &prepared.manifest;
     let Some(target) = manifest.target.as_deref().filter(|t| TARGETS.contains(t)) else {
         return Ok(None);
@@ -129,7 +140,7 @@ pub(super) fn import(source: &Path) -> Result<Option<String>, String> {
     if manifest.execution != focus_addon_sdk::Execution::Workspace {
         return Err("Container package must declare workspace execution".into());
     }
-    let directory = package_directory(&root, manifest, target)?;
+    let directory = package_directory(root, manifest, target)?;
     fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
     let _lease = packages::Lease::acquire(&directory, "package", false)?;
     let package = Package {

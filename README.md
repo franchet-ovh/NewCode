@@ -465,6 +465,22 @@ The host saves the selected session, draft, and composer choices in workspace-sp
 
 For offline use or local development, build a matching portable addon package with the musl target and import its `.tar.gz` through **Install local addon…**. The package is cached for container launches without replacing the host installation. Its addon ID and version must match the installed addon. Changing an existing workspace binary setting still takes effect after restarting that addon.
 
+When installing from source on macOS or Linux, use `--container-target` to build and cache matching Codex and OpenCode packages as part of the install. This requires Zig on `PATH`, `cargo-zigbuild`, and the Rust target for the **container's** architecture. The cached packages work without a published addon release.
+
+```sh
+cargo install --locked cargo-zigbuild
+
+# ARM64 Linux containers
+rustup target add aarch64-unknown-linux-musl
+bash scripts/install.sh --container-target aarch64-unknown-linux-musl
+
+# x86-64 Linux containers
+rustup target add x86_64-unknown-linux-musl
+bash scripts/install.sh --container-target x86_64-unknown-linux-musl
+```
+
+Repeat `--container-target` in one invocation to install packages for both architectures. This option is available only for source installs.
+
 Dev Container failure details are written to the application log at **Warn** level. Its toolbar menu shows a short failure message and offers **Retry**, **Rebuild**, and **Rebuild without cache**; opening the menu does not repeat diagnostics. Configuration, start/rebuild/reconnect, and stop errors include operation context. Failure records include the Compose exit status and captured stdout/stderr, with long output bounded while retaining its tail. Each diagnostic line gets its own timestamped record. Sensitive values and build-command payloads are redacted while surrounding failure explanations and exit codes remain visible.
 
 The bottom panel has **Terminal** and **Logs** tabs. Switching to Logs leaves the terminal running and processing output, while keyboard input belongs to the log controls. Select **All**, **Editor**, **Git**, **Dev Container**, **Docker Compose**, **Terminal**, or **Addons** to view a component. Use search and severity filters, select/copy text, **Copy visible logs**, **Clear**, and **Follow latest**. Scrolling upward pauses following. **Dev Container → Show logs** opens the viewer with that source selected.
