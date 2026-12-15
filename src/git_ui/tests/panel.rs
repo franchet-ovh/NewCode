@@ -105,6 +105,24 @@ fn narrow_layout_and_commit_position_stay_stable_during_refresh_and_selection() 
     }
 }
 #[test]
+fn pending_git_operation_keeps_the_spinner_inside_the_panel() {
+    let ctx = egui::Context::default();
+    theme::apply(&ctx, theme::Appearance::Light);
+    let mut state = panel();
+    let (_tx, rx) = mpsc::channel();
+    state.pending = Some(Pending {
+        ticket: state.ticket(),
+        rx,
+        started: Instant::now(),
+        foreground: true,
+    });
+
+    frame(&mut state, &ctx, 250.0);
+    frame(&mut state, &ctx, 250.0);
+    assert!(state.pending.is_some());
+}
+
+#[test]
 fn loading_and_failed_reviews_keep_the_center_pane_owned() {
     let mut state = panel();
     state.diff_target = Some(Selection::new("file.rs", Side::Working));

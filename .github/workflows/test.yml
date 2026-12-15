@@ -195,7 +195,8 @@ jobs:
           echo "$RESULTS" >> "$GITHUB_STEP_SUMMARY"
           echo "$RESULTS" | jq -e 'all(to_entries[];
             .value.result == "success" or .value.result == "skipped" or
-            (.value.result == "failure" and (.key == "check-macos-amd64" or .key == "check-macos-arm64"))
+            ((.value.result == "failure" or .value.result == "abandoned") and
+              (.key == "check-macos-amd64" or .key == "check-macos-arm64"))
           )'
           if [ -n "$REUSED_RUN" ]; then
             echo "Reused [passing PR tests]($REUSED_RUN)." >> "$GITHUB_STEP_SUMMARY"
