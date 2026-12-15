@@ -1,8 +1,8 @@
 id = "agents"
 name = "Agents"
 category = "IA Tools"
-version = "0.8.4"
-editor_version_req = ">=0.7.4, <0.8.0"
+version = "0.8.5"
+editor_version_req = ">=0.8.0, <0.9.0"
 protocol = 1
 execution = "host"
 executable = "focus-addon-agents"
