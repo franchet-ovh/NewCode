@@ -606,6 +606,17 @@ impl Manager {
             }
         }
         let planning = request.session.selection.mode == "plan";
+        if owner == "github"
+            && !planning
+            && !request.retry
+            && request.metadata["repair"] != true
+            && request.metadata["open_draft"] == true
+        {
+            request.metadata["draft_marker"] = serde_json::json!(format!(
+                "Focus Agent draft {id}/{}",
+                request.metadata["workflow_attempt"]
+            ));
+        }
         let rebase_repair = request.metadata["rebase_repair_pending"] == true;
         let record = AgentRecord {
             id: id.clone(),
@@ -829,6 +840,30 @@ impl Manager {
             return Err("Another editor has already claimed or published this job".into());
         }
         match checkpoint {
+            Some(AgentCheckpoint::LeasedPush { head })
+                if owner == "github"
+                    && self.publishing.contains_key(id)
+                    && record.status == status
+                    && matches!(status.as_str(), "publishing" | "merging") =>
+            {
+                let git = |args: &[&str]| {
+                    let mut command = Command::new("git");
+                    command.current_dir(&record.worktree).args(args);
+                    services::run_cancelled(command, None, None, None).result()
+                };
+                if git(&["rev-parse", "HEAD"])?.trim() != head
+                    || !git(&["status", "--porcelain", "--untracked-files=all"])?
+                        .trim()
+                        .is_empty()
+                {
+                    return Err("Worktree changed after the leased push".into());
+                }
+                record.tree_fingerprint = Some(worktree_fingerprint(&record.worktree)?);
+                if status == "publishing" {
+                    record.request.metadata["published_head"] = serde_json::json!(head);
+                }
+            }
+
             Some(AgentCheckpoint::RebaseConflict { attempt, conflict })
                 if focus_addon_sdk::ISSUE_PROVIDERS.contains(&owner)
                     && self.publishing.contains_key(id)
@@ -969,6 +1004,28 @@ impl Manager {
                 && branch == &record.request.branch
                 && record.request.metadata["repair"] == true
                 && record.request.metadata["expected_head"].as_str() == Some(expected) => {}
+            GitOperation::PublishLeased {
+                remote,
+                branch,
+                base,
+                expected,
+                before_merge,
+                ..
+            } if owner == "github"
+                && remote == &record.request.remote
+                && branch == &record.request.branch
+                && record.request.metadata["base"].as_str() == Some(base.as_str())
+                && if *before_merge {
+                    record.status == "merging"
+                } else {
+                    record.status == "publishing"
+                        && record.request.metadata["repair"] != true
+                        && record.request.metadata["starter_sha"].is_string()
+                        && record.request.metadata["published_head"]
+                            .as_str()
+                            .or_else(|| record.request.metadata["starter_sha"].as_str())
+                            == Some(expected)
+                } => {}
             GitOperation::PublishRebased {
                 remote,
                 branch,
@@ -1286,13 +1343,13 @@ fn prepare_publication_rebase(
         }
         record.request.metadata["rebase_repair_started"] = serde_json::json!(true);
         save(root, record)?;
-        if let Err(error) = worktree_git(&[
-            "-c",
-            "rebase.updateRefs=false",
-            "rebase",
-            "--no-autostash",
-            &conflict.base_commit,
-        ]) && worktree_git(&["ls-files", "--unmerged"])?.is_empty()
+        let mut args = vec!["-c", "rebase.updateRefs=false", "rebase", "--no-autostash"];
+        if record.request.metadata["starter_sha"].is_string() {
+            args.extend(["--no-keep-empty", "--force-rebase"]);
+        }
+        args.push(&conflict.base_commit);
+        if let Err(error) = worktree_git(&args)
+            && worktree_git(&["ls-files", "--unmerged"])?.is_empty()
         {
             return Err(format!("Could not prepare conflict resolution: {error}"));
         }
@@ -1409,10 +1466,58 @@ fn run(
             prepare_publication_rebase(root, record, &git)?;
             break 'prepare;
         }
+        if record.request.metadata["draft_marker"].is_string()
+            && record.request.metadata["published_head"].is_null()
+            && record.request.metadata["repair"] != true
+        {
+            let reply =
+                host.ok_or("Host service unavailable")?
+                    .request(Service::PrepareGithubDraft {
+                        workspace: record.workspace.clone(),
+                        request: record.request.clone(),
+                    });
+            let identity: serde_json::Value = loop {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("Cancelled".into());
+                }
+                match reply.recv_timeout(Duration::from_millis(25)) {
+                    Ok(reply) => {
+                        break serde_json::from_str(&reply.result()?)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => (),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("Host service closed".into());
+                    }
+                }
+            };
+            for key in ["starter_sha", "pr_number", "pr_node_id", "pr_url"] {
+                record.request.metadata[key] = identity[key].clone();
+            }
+            record.pr_url = identity["pr_url"].as_str().map(str::to_owned);
+            save(root, record)?;
+            update(record);
+        }
         if let Some(base) = record.request.metadata["base"].as_str() {
             fetch(host, manifest, record, base, cancel)?;
         }
+
         fetch(host, manifest, record, &branch, cancel)?;
+        if let Some(starter) = record.request.metadata["starter_sha"].as_str()
+            && record.request.metadata["repair"] != true
+            && git(
+                &record.workspace,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/remotes/{}/{branch}", record.request.remote),
+                ],
+            )? != record.request.metadata["published_head"]
+                .as_str()
+                .unwrap_or(starter)
+        {
+            return Err("The draft branch changed before implementation; worktree retained".into());
+        }
         if !record.worktree.exists() {
             let reference = format!("{}/{}", record.request.remote, branch);
             let branch_exists = git(
@@ -1437,6 +1542,20 @@ fn run(
             };
             let path = path.to_str().ok_or("Unsupported worktree path")?;
             if branch_exists {
+                if let Some(starter) = record.request.metadata["starter_sha"].as_str()
+                    && record.request.metadata["repair"] != true
+                    && git(
+                        &record.workspace,
+                        &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+                    )? != record.request.metadata["published_head"]
+                        .as_str()
+                        .unwrap_or(starter)
+                {
+                    return Err(
+                        "An existing local branch has a different tip; inspect it before retrying"
+                            .into(),
+                    );
+                }
                 args.extend([path, &branch]);
             } else {
                 args.extend(["--track", "-b", &branch, path, &reference]);

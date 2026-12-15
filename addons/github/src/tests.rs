@@ -1097,9 +1097,6 @@ fn validated_queue_uses_label_settings_and_the_reviewed_plan() {
             label_event(5, "ai:validated", 83),
             label_event(3, "ai:validated", 71)
         ])),
-        text(""),
-        text(""),
-        ok(json!({"name":"ai/issue-42"})),
     ]);
     let page = app.queue_page(&mut host, 0).unwrap();
     assert_eq!(page.next, Some(50));
@@ -1122,6 +1119,7 @@ fn validated_queue_uses_label_settings_and_the_reviewed_plan() {
             .prompt
             .contains("Validated implementation plan:\nFixed the issue")
     );
+    assert_eq!(request.metadata["open_draft"], true);
     assert_eq!(request.metadata["phase"], "implementation");
     assert_eq!(request.metadata["workflow_launcher"], 83);
     assert_eq!(app.form_key(), previous);
@@ -1650,7 +1648,7 @@ fn merge_issue() -> Value {
 }
 fn merge_pr(merged: bool) -> Value {
     json!({
-        "number":43,"state":if merged {"closed"} else {"open"},"node_id":"pr-43",
+        "number":43,"state":if merged {"closed"} else {"open"},"node_id":"pr-43","draft":false,
         "html_url":"https://github.com/owner/project/pull/43",
         "head":{"sha":"head-sha","ref":"ai/issue-42","repo":{"full_name":"owner/project"}},
         "base":{"ref":"main","repo":{"full_name":"owner/project"}},
@@ -1689,6 +1687,8 @@ fn merge_requires_opt_in_and_pending_checks_prevent_merge_and_cleanup() {
         ok(merge_pr(false)),
         text("merging"),
         checks("MERGEABLE", "PENDING"),
+        text("https://github.com/owner/project.git"),
+        text(""),
         text("waiting"),
     ]);
     assert!(!app.monitor_agent(&mut host, &merge_record(), true).unwrap());
@@ -1696,7 +1696,7 @@ fn merge_requires_opt_in_and_pending_checks_prevent_merge_and_cleanup() {
         !host
             .requests
             .iter()
-            .any(|r| matches!(r, Service::AgentGit { .. } | Service::StartAgent { .. }))
+            .any(|r| matches!(r, Service::StartAgent { .. }))
     );
     assert!(
         !host
@@ -1713,6 +1713,8 @@ fn successful_checks_request_guarded_auto_merge() {
         ok(merge_pr(false)),
         text("merging"),
         checks("MERGEABLE", "SUCCESS"),
+        text("https://github.com/owner/project.git"),
+        text(""),
         text("merge requested"),
         text("waiting"),
     ]);
@@ -1741,7 +1743,7 @@ fn conflicts_and_failed_checks_resume_a_bounded_repair_job() {
         }
         let mut started = record.clone();
         started.status = "preparing".into();
-        let mut host = Fake::from(vec![
+        let mut replies = vec![
             ok(json!([record])),
             ok(if mergeable == "CONFLICTING" {
                 validated_issue()
@@ -1751,11 +1753,17 @@ fn conflicts_and_failed_checks_resume_a_bounded_repair_job() {
             ok(merge_pr(false)),
             text("merging"),
             checks(mergeable, state),
+        ];
+        if mergeable == "MERGEABLE" {
+            replies.extend([text("https://github.com/owner/project.git"), text("")]);
+        }
+        replies.extend([
             text("released"),
             ok(json!(started)),
             ok(json!({})),
             ok(json!({})),
         ]);
+        let mut host = Fake::from(replies);
         app.automation_tick(&mut host).unwrap();
         let Service::StartAgent { request } = start_request(&host) else {
             panic!("No repair")
@@ -1933,6 +1941,8 @@ fn repair_receives_private_check_output_and_logs_without_the_addon_credential() 
         ok(merge_pr(false)),
         text("merging"),
         ok(state),
+        text("https://github.com/owner/project.git"),
+        text(""),
         ok(json!({"output":{"summary":"Test suite failed"}})),
         ok(json!([{"message":"assertion failed"}])),
         text("error: compiler diagnostic"),
@@ -2029,5 +2039,122 @@ fn ready_queue_plans_with_the_configured_opencode_harness() {
     assert_eq!(request.assistant, "opencode");
     assert_eq!(request.session.selection.mode, "plan");
     assert!(request.branch.is_empty());
+    assert!(host.replies.is_empty());
+}
+
+#[test]
+fn claimed_job_reconciles_its_draft_after_a_lost_create_response() {
+    let mut app = app();
+    let mut request = merge_record().request;
+    let marker = "Focus Agent draft job-42/123";
+    request.metadata["draft_marker"] = json!(marker);
+    let mut draft = merge_pr(false);
+    draft["draft"] = json!(true);
+    draft["body"] = json!(format!("Implementing #42.\n\n<!-- {marker} -->"));
+    let mut first = Fake::from(vec![
+        ok(validated_issue()),
+        text("https://github.com/owner/project.git"),
+        ok(json!([])),
+        ServiceReply::error("command", "HTTP 404"),
+        text("head-sha"),
+        ServiceReply::error("timeout", "Response lost"),
+    ]);
+    assert!(app.prepare_draft(&mut first, request.clone()).is_err());
+    assert!(matches!(first.requests.as_slice(), [
+        ..,
+        Service::Git { operation: GitOperation::PushDraftStarter { base, .. } },
+        Service::Run { input: Some(body), .. }
+    ] if base == "main" && body.contains("\"draft\":true")));
+    let branch = ok(json!({"commit":{"sha":"head-sha","commit":{"message":marker}}}));
+    let mut retry = Fake::from(vec![
+        ok(validated_issue()),
+        text("https://github.com/owner/project.git"),
+        ok(json!([draft.clone()])),
+        branch.clone(),
+    ]);
+    let identity = app.prepare_draft(&mut retry, request.clone()).unwrap();
+    assert_eq!(
+        identity,
+        json!({
+            "starter_sha":"head-sha","pr_number":43,"pr_node_id":"pr-43",
+            "pr_url":"https://github.com/owner/project/pull/43"
+        })
+    );
+    assert!(retry.replies.is_empty());
+    assert_eq!(retry.requests.len(), 4);
+    draft["body"] = json!("Another job's draft");
+    let mut unrelated = Fake::from(vec![
+        ok(validated_issue()),
+        text("https://github.com/owner/project.git"),
+        ok(json!([draft])),
+        branch,
+    ]);
+    assert!(app.prepare_draft(&mut unrelated, request).is_err());
+    assert_eq!(unrelated.requests.len(), 4);
+}
+
+#[test]
+fn automated_merge_waits_after_pushing_a_rebased_head() {
+    let mut app = app();
+    let mut host = Fake::from(vec![
+        ok(merge_issue()),
+        ok(merge_pr(false)),
+        text("merging"),
+        checks("MERGEABLE", "SUCCESS"),
+        text("https://github.com/owner/project.git"),
+        text("rebased-head"),
+        text("checkpoint"),
+    ]);
+    assert!(!app.monitor_agent(&mut host, &merge_record(), true).unwrap());
+    assert!(matches!(host.requests.last(), Some(Service::AgentUpdate {
+        checkpoint: Some(focus_addon_sdk::AgentCheckpoint::LeasedPush { head }), ..
+    }) if head == "rebased-head"));
+    assert!(host.replies.is_empty());
+}
+
+#[test]
+fn verified_result_marks_the_tracked_draft_ready_after_its_leased_push() {
+    let mut app = app();
+    app.stored.automation.insert(repo().slug(), false);
+    let mut record = merge_record();
+    record.status = "completed".into();
+    record.request.metadata["pr_number"] = json!(43);
+    record.request.metadata["pr_node_id"] = json!("pr-43");
+    record.request.metadata["starter_sha"] = json!("head-sha");
+    let mut draft = merge_pr(false);
+    draft["draft"] = json!(true);
+    let mut updated = draft.clone();
+    updated["head"]["sha"] = json!("verified-head");
+    let mut host = Fake::from(vec![
+        ok(json!([record])),
+        text("claimed"),
+        ok(validated_issue()),
+        text("https://github.com/owner/project.git"),
+        ok(draft),
+        text("publishing"),
+        text("committed"),
+        text("verified-head"),
+        text("checkpoint"),
+        ok(updated),
+        ok(
+            json!({"data":{"markPullRequestReadyForReview":{"pullRequest":{
+                "isDraft":false,"headRefOid":"verified-head"
+            }}}}),
+        ),
+        text("published"),
+    ]);
+    app.automation_tick(&mut host).unwrap();
+    assert!(matches!(host.requests.as_slice(), [
+        ..,
+        Service::AgentGit { operation: GitOperation::PublishLeased { expected, before_merge: false, .. }, .. },
+        Service::AgentUpdate { checkpoint: Some(focus_addon_sdk::AgentCheckpoint::LeasedPush { .. }), .. },
+        Service::Run { input: Some(details), .. },
+        Service::Run { input: Some(ready), .. },
+        Service::AgentUpdate { status, .. },
+    ] if expected == "head-sha"
+        && details.contains("Closes #42")
+        && details.contains("cargo test")
+        && ready.contains("markPullRequestReadyForReview")
+        && status == "published"));
     assert!(host.replies.is_empty());
 }

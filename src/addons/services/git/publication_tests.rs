@@ -205,3 +205,99 @@ fn rebased_publication_handles_advanced_base_conflict_empty_range_and_push_rejec
         }
     }
 }
+
+#[test]
+fn draft_starter_is_removed_and_rebases_are_leased() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let remote = temp.path().join("remote.git");
+    let url = remote.to_str().unwrap();
+    std::fs::create_dir(&repo).unwrap();
+    let command = |args: &[&str]| git(&repo, None, args).unwrap().trim().to_owned();
+    let remote_head = || {
+        git(&remote, None, &["rev-parse", "refs/heads/job"])
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    command(&["init", "-b", "main"]);
+    command(&["config", "user.name", "Agent test"]);
+    command(&["config", "user.email", "agent@example.test"]);
+    command(&["commit", "--allow-empty", "-m", "base"]);
+    let base = command(&["rev-parse", "HEAD"]);
+    command(&["clone", "--bare", ".", url]);
+    command(&["remote", "add", "origin", url]);
+    let manifest = Manifest {
+        id: "github".into(),
+        ..Manifest::default()
+    };
+    let starter_operation = GitOperation::PushDraftStarter {
+        remote: "origin".into(),
+        branch: "job".into(),
+        base: "main".into(),
+        message: "Draft starter".into(),
+        url: url.into(),
+    };
+    let reply = execute(&manifest, &repo, None, starter_operation.clone());
+    assert!(reply.ok, "{}", reply.output);
+    let starter = reply.output;
+    assert_eq!(remote_head(), starter);
+    assert_eq!(command(&["rev-parse", &format!("{starter}^")]), base);
+    command(&["diff-tree", "--quiet", &base, &starter]);
+    let mut competing_starter = starter_operation;
+    if let GitOperation::PushDraftStarter { message, .. } = &mut competing_starter {
+        *message = "Competing draft starter".into();
+    }
+    assert!(!execute(&manifest, &repo, None, competing_starter).ok);
+    assert_eq!(remote_head(), starter);
+
+    let publish = |expected: &str, before_merge| {
+        execute_for_branch(
+            &manifest,
+            &repo,
+            None,
+            GitOperation::PublishLeased {
+                remote: "origin".into(),
+                branch: "job".into(),
+                base: "main".into(),
+                expected: expected.into(),
+                url: url.into(),
+                before_merge,
+            },
+            Some("job"),
+            Some(&focus_addon_support::agent::worktree_fingerprint(&repo).unwrap()),
+        )
+    };
+    command(&["switch", "-c", "job", &starter]);
+    let reply = publish(&starter, false);
+    assert!(!reply.ok && reply.output.contains("No commits remain"));
+    assert_eq!(command(&["rev-parse", "HEAD"]), starter);
+    std::fs::write(repo.join("fix"), "implementation").unwrap();
+    command(&["add", "fix"]);
+    command(&["commit", "-m", "Implement issue"]);
+    let original = command(&["rev-parse", "HEAD"]);
+    git(&remote, None, &["update-ref", "refs/heads/job", &base]).unwrap();
+    assert!(!publish(&starter, false).ok);
+    assert_eq!(remote_head(), base);
+    assert_eq!(command(&["rev-parse", "HEAD"]), original);
+    git(&remote, None, &["update-ref", "refs/heads/job", &starter]).unwrap();
+    let reply = publish(&starter, false);
+    assert!(reply.ok, "{}", reply.output);
+    let published = reply.output;
+    assert_eq!(command(&["rev-parse", "HEAD^"]), base);
+    assert_eq!(remote_head(), published);
+
+    command(&["switch", "main"]);
+    std::fs::write(repo.join("new-base"), "advanced").unwrap();
+    command(&["add", "new-base"]);
+    command(&["commit", "-m", "Advance base"]);
+    let advanced = command(&["rev-parse", "HEAD"]);
+    command(&["push", "origin", "main"]);
+    command(&["switch", "job"]);
+    let reply = publish(&published, true);
+    assert!(reply.ok, "{}", reply.output);
+    assert_eq!(command(&["rev-parse", "HEAD^"]), advanced);
+    assert_eq!(remote_head(), reply.output);
+    let current = publish(&reply.output, true);
+    assert!(current.ok && current.output.is_empty());
+}

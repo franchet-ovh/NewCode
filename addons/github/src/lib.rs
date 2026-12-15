@@ -591,6 +591,12 @@ pub fn run(gitlab: bool) -> Result<(), String> {
                                             .map_err(|error| error.to_string())
                                     })
                                 }
+                                Service::PrepareGithubDraft { request, .. } => app
+                                    .prepare_draft(&mut connection, request)
+                                    .and_then(|identity| {
+                                        serde_json::to_string(&identity)
+                                            .map_err(|error| error.to_string())
+                                    }),
                                 Service::PrepareGithubIssue { request, recovery }
                                 | Service::PrepareGitlabIssue { request, recovery } => app
                                     .prepare_queued_issue(&mut connection, request, recovery)

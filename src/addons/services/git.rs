@@ -185,6 +185,24 @@ fn publish_rebased(
     base: &str,
     conflict: &mut Option<focus_addon_sdk::AgentRebaseConflict>,
 ) -> Result<String, String> {
+    publish_branch(manifest, workspace, remote, branch, base, None, conflict)
+}
+
+struct LeasedHead<'a> {
+    expected: &'a str,
+    url: &'a str,
+    before_merge: bool,
+}
+
+fn publish_branch(
+    manifest: &Manifest,
+    workspace: &Path,
+    remote: &str,
+    branch: &str,
+    base: &str,
+    lease: Option<LeasedHead<'_>>,
+    conflict: &mut Option<focus_addon_sdk::AgentRebaseConflict>,
+) -> Result<String, String> {
     let base_ref = format!("refs/heads/{base}");
     git(workspace, None, &["check-ref-format", &base_ref])?;
     valid_branch(workspace, None, branch)?;
@@ -218,41 +236,64 @@ fn publish_rebased(
     }
     let url = remote_url(workspace, None, remote)?;
     let push_url = push_url(manifest, workspace, None, remote)?;
-    // Fetch only the configured base and resolve the commit from this fetch.
-    authenticated_git(
+    if let Some(lease) = &lease
+        && (lease.url != push_url || !valid_oid(lease.expected))
+    {
+        return Err("PR push destination or expected head is invalid".into());
+    }
+    let base_commit = fetch_commit(
         manifest,
         workspace,
-        None,
-        &[
-            "fetch".into(),
-            "--no-tags".into(),
-            "--no-prune".into(),
-            "--no-recurse-submodules".into(),
-            "--refmap=".into(),
-            "--".into(),
-            remote.into(),
-            base_ref,
-        ],
-        &url,
+        if lease.is_some() { &push_url } else { remote },
+        if lease.is_some() { &push_url } else { &url },
+        &base_ref,
     )
     .map_err(|error| format!("Could not fetch {remote}/{base}: {error}"))?;
-    let base_commit = git(
-        workspace,
-        None,
-        &["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
-    )?;
     let original_head = git(workspace, None, &["rev-parse", "HEAD"])?;
-    if let Err(error) = git(
-        workspace,
-        None,
-        &[
-            "-c",
-            "rebase.updateRefs=false",
-            "rebase",
-            "--no-autostash",
-            base_commit.trim(),
-        ],
-    ) {
+    let mut args = vec!["-c", "rebase.updateRefs=false", "rebase", "--no-autostash"];
+    if let Some(lease) = &lease {
+        if lease.before_merge {
+            if original_head.trim() != lease.expected {
+                return Err("Local branch no longer matches the tracked PR head".into());
+            }
+            if git(
+                workspace,
+                None,
+                &[
+                    "merge-base",
+                    "--is-ancestor",
+                    base_commit.trim(),
+                    lease.expected,
+                ],
+            )
+            .is_ok()
+            {
+                return Ok(String::new());
+            }
+        } else if git(
+            workspace,
+            None,
+            &["merge-base", "--is-ancestor", lease.expected, "HEAD"],
+        )
+        .is_ok()
+            && git(
+                workspace,
+                None,
+                &[
+                    "diff-tree",
+                    "--quiet",
+                    &format!("{}^", lease.expected),
+                    lease.expected,
+                ],
+            )
+            .is_ok()
+        {
+            // The starter is deliberately empty. Force replay even when the base is unchanged.
+            args.extend(["--no-keep-empty", "--force-rebase"]);
+        }
+    }
+    args.push(base_commit.trim());
+    if let Err(error) = git(workspace, None, &args) {
         let recovery = git_state_exists(workspace, REBASE_STATE).and_then(|in_progress| {
             if in_progress {
                 let unmerged = git(workspace, None, &["ls-files", "--unmerged"]);
@@ -275,8 +316,59 @@ fn publish_rebased(
         });
     }
     let range = format!("{}..HEAD", base_commit.trim());
-    if git(workspace, None, &["rev-list", "--count", &range])?.trim() == "0" {
+    let empty = if lease.is_some() {
+        git(workspace, None, &["rev-parse", "HEAD^{tree}"])?
+            == git(
+                workspace,
+                None,
+                &["rev-parse", &format!("{}^{{tree}}", base_commit.trim())],
+            )?
+    } else {
+        git(workspace, None, &["rev-list", "--count", &range])?.trim() == "0"
+    };
+    if empty {
+        if lease.is_some() {
+            git(workspace, None, &["reset", "--keep", original_head.trim()])?;
+            return Err("No commits remain above the PR base after rebase; draft retained".into());
+        }
         return Err("No commits remain above the PR base after rebase; no PR created".into());
+    }
+    if let Some(lease) = lease {
+        let head = git(workspace, None, &["rev-parse", "HEAD"])?;
+        if let Err(error) = push_leased(
+            manifest,
+            workspace,
+            lease.url,
+            branch,
+            lease.expected,
+            head.trim(),
+        ) {
+            let reference = format!("refs/heads/{branch}");
+            let remote = authenticated_git(
+                manifest,
+                workspace,
+                None,
+                &[
+                    "ls-remote".into(),
+                    "--refs".into(),
+                    "--".into(),
+                    lease.url.into(),
+                    reference.clone(),
+                ],
+                lease.url,
+            );
+            match remote {
+                Ok(remote) if remote.trim() == format!("{}\t{reference}", head.trim()) => (),
+                Ok(_) => {
+                    git(workspace, None, &["reset", "--keep", original_head.trim()])?;
+                    return Err(format!(
+                        "Could not push {branch} with its PR head lease: {error}"
+                    ));
+                }
+                Err(_) => return Err(format!("Could not confirm the push to {branch}: {error}")),
+            }
+        }
+        return Ok(head.trim().into());
     }
     authenticated_git(
         manifest,
@@ -293,6 +385,66 @@ fn publish_rebased(
         &push_url,
     )
     .map_err(|error| format!("Could not push {branch} to {remote} after rebase: {error}"))
+}
+
+fn valid_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn fetch_commit(
+    manifest: &Manifest,
+    workspace: &Path,
+    source: &str,
+    url: &str,
+    reference: &str,
+) -> Result<String, String> {
+    authenticated_git(
+        manifest,
+        workspace,
+        None,
+        &[
+            "fetch".into(),
+            "--no-tags".into(),
+            "--no-prune".into(),
+            "--no-recurse-submodules".into(),
+            "--refmap=".into(),
+            "--".into(),
+            source.into(),
+            reference.into(),
+        ],
+        url,
+    )?;
+    git(
+        workspace,
+        None,
+        &["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+    )
+}
+
+fn push_leased(
+    manifest: &Manifest,
+    workspace: &Path,
+    url: &str,
+    branch: &str,
+    expected: &str,
+    head: &str,
+) -> Result<String, String> {
+    let reference = format!("refs/heads/{branch}");
+    authenticated_git(
+        manifest,
+        workspace,
+        None,
+        &[
+            "push".into(),
+            format!("--force-with-lease={reference}:{expected}"),
+            "--no-follow-tags".into(),
+            "--recurse-submodules=no".into(),
+            "--".into(),
+            url.into(),
+            format!("{head}:{reference}"),
+        ],
+        url,
+    )
 }
 
 pub(super) fn execute(
@@ -392,6 +544,68 @@ pub(in crate::addons) fn execute_for_branch(
                     format!("{head}:{reference}"),
                 ];
                 authenticated_git(manifest, workspace, runtime, &args, &url)
+            }
+            GitOperation::PushDraftStarter {
+                remote,
+                branch,
+                base,
+                message,
+                url,
+            } => {
+                if manifest.id != "github" || expected_branch.is_some() || branch == base {
+                    return Err("Invalid draft starter request".into());
+                }
+                valid_branch(workspace, None, &branch)?;
+                valid_branch(workspace, None, &base)?;
+                if push_url(manifest, workspace, None, &remote)? != url {
+                    return Err("Draft push destination changed".into());
+                }
+                let base = fetch_commit(
+                    manifest,
+                    workspace,
+                    &url,
+                    &url,
+                    &format!("refs/heads/{base}"),
+                )?;
+                let parent = base.trim();
+                let tree = format!("{parent}^{{tree}}");
+                let head = git(
+                    workspace,
+                    None,
+                    &["commit-tree", &tree, "-p", parent, "-m", &message],
+                )?;
+                push_leased(manifest, workspace, &url, &branch, "", head.trim())?;
+                Ok(head.trim().into())
+            }
+            GitOperation::PublishLeased {
+                remote,
+                branch,
+                base,
+                expected,
+                url,
+                before_merge,
+            } => {
+                if manifest.id != "github"
+                    || expected_branch != Some(branch.as_str())
+                    || fingerprint.is_none()
+                    || runtime.is_some()
+                    || branch == base
+                {
+                    return Err("Leased rebase requires a validated GitHub agent worktree".into());
+                }
+                publish_branch(
+                    manifest,
+                    workspace,
+                    &remote,
+                    &branch,
+                    &base,
+                    Some(LeasedHead {
+                        expected: &expected,
+                        url: &url,
+                        before_merge,
+                    }),
+                    &mut conflict,
+                )
             }
             GitOperation::PublishRebased {
                 remote,
