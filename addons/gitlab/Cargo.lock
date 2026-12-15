@@ -27,6 +27,7 @@ dependencies = [
  "focus-ci-cd-addon",
  "serde_json",
  "toml",
+ "url",
 ]
 
 [[package]]
@@ -45,7 +46,6 @@ dependencies = [
  "focus-addon-sdk",
  "serde",
  "serde_json",
- "url",
 ]
 
 [[package]]

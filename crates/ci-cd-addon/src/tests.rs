@@ -1,7 +1,8 @@
 use super::*;
-use crate::api::Host;
+mod strategy;
 use focus_addon_sdk::{AgentCheckpoint, GitOperation, Service, ServiceReply, View, Widget};
 use std::collections::VecDeque;
+use strategy::{Strategy, fixtures_item};
 
 #[derive(Default)]
 struct Fake {
@@ -49,24 +50,27 @@ fn repo() -> Repo {
 }
 fn app() -> App {
     let root = std::env::temp_dir().join(format!(
-        "focus-github-test-{}-{}",
+        "focus-fixture-test-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    App {
-        repos: vec![repo()],
-        metadata: json!({"default_branch":"main","_base":"main"}),
-        context: Context {
-            generation: 1,
-            workspace: Some(root.clone()),
-            storage: root,
-            ..Default::default()
-        },
+    let mut app = App::new(Strategy);
+    app.state.repos = vec![repo()];
+    app.state.metadata = Repository {
+        default_branch: "main".into(),
+        preferred_base: "main".into(),
+        ..Repository::default()
+    };
+    app.state.context = Context {
+        generation: 1,
+        workspace: Some(root.clone()),
+        storage: root,
         ..Default::default()
-    }
+    };
+    app
 }
 fn action(id: &str, values: Value) -> Action {
     Action {
@@ -76,54 +80,7 @@ fn action(id: &str, values: Value) -> Action {
     }
 }
 fn pr(sha: &str, merged: bool) -> Value {
-    json!({"number":42,"node_id":"pr-id","state":"open","head":{"sha":sha,"ref":"issue-42","repo":{"full_name":"owner/project"}},"base":{"ref":"main"},"merged_at":if merged {json!("today")} else {Value::Null}})
-}
-#[test]
-fn recognizes_github_remotes_without_confusing_other_hosts() {
-    for url in [
-        "git@github.com:owner/project.git",
-        "https://github.com/owner/project.git",
-        "ssh://git@github.com/owner/project",
-    ] {
-        assert_eq!(parse_remote("origin", url), Some(repo()));
-    }
-    assert!(parse_remote("origin", "https://github.com.example/owner/project.git").is_none());
-    assert!(parse_remote("origin", "https://github.com/owner/project/extra").is_none());
-}
-#[test]
-fn falls_back_only_when_gh_is_missing() {
-    let mut api = Api::default();
-    let mut host = Fake::from(vec![
-        ServiceReply::error("missing_tool", "missing"),
-        ok(json!({"id":1})),
-    ]);
-    assert_eq!(
-        api.request(&mut host, 1, "GET", "repos/owner/project", None)
-            .unwrap()["id"],
-        1
-    );
-    assert!(
-        matches!(&host.requests[1], Service::Http { url, .. } if url == "https://api.github.com/repos/owner/project")
-    );
-    let mut api = Api::default();
-    let mut host = Fake::from(vec![ServiceReply::error("command", "HTTP 403")]);
-    assert!(
-        api.request(&mut host, 1, "GET", "repos/owner/project", None)
-            .is_err()
-    );
-    assert!(!api.no_gh);
-    assert_eq!(host.requests.len(), 1);
-}
-#[test]
-fn issue_list_excludes_pull_requests() {
-    let mut app = app();
-    let mut host = Fake::from(vec![
-        ok(json!([{"number":1,"title":"Issue"},{"number":2,"pull_request":{}}])),
-        text("main\n"),
-    ]);
-    app.refresh(&mut host, false).unwrap();
-    assert_eq!(app.items.len(), 1);
-    assert_eq!(app.items[0]["number"], 1);
+    json!({"number":42,"id":"pr-id","state":"open","source":{"sha":sha,"branch":"issue-42","repository":"owner/project"},"target":{"branch":"main"},"merged":merged,"cleanup_ready":merged})
 }
 
 #[test]
@@ -133,17 +90,17 @@ fn issue_list_displays_ordered_labels_from_the_list_response() {
         "number": 3,
         "title": "Multiple labels",
         "labels": [
-            {"name": "light", "color": "F0f0f0"},
-            {"name": "dark", "color": "13203a"},
-            {"name": "invalid", "color": "#ffffff"},
+            {"name": "light", "color": [240,240,240]},
+            {"name": "dark", "color": [19,32,58]},
+            {"name": "invalid", "color": null},
             {"name": "missing color"},
-            {"name": "signed", "color": "+12345"}
+            {"name": "signed", "color": null}
         ]
     });
     let mut host = Fake::from(vec![
         ok(json!([
             {"number": 1, "title": "Missing labels"},
-            {"number": 2, "title": "One label", "labels": [{"name": "bug", "color": "ff0000"}]},
+            {"number": 2, "title": "One label", "labels": [{"name": "bug", "color": [255,0,0]}]},
             labeled,
             {"number": 4, "title": "Empty labels", "labels": []}
         ])),
@@ -154,7 +111,7 @@ fn issue_list_displays_ordered_labels_from_the_list_response() {
     app.refresh(&mut host, false).unwrap();
     assert!(matches!(
         host.requests.as_slice(),
-        [Service::Run { args, .. }, Service::Git { .. }] if args[5].contains("/issues?")
+        [Service::Run { args, .. }, Service::Git { .. }] if args[0] == "list_issues"
     ));
 
     let view: View =
@@ -201,16 +158,16 @@ fn issue_list_displays_ordered_labels_from_the_list_response() {
 #[test]
 fn issue_branch_links_fetches_and_checks_out_without_creating_pr() {
     let mut app = app();
-    app.detail = Detail::Item {
-        value: json!({"number":42,"node_id":"issue-id"}),
+    app.state.detail = Detail::Item {
+        value: Box::new(fixtures_item(json!({"number":42,"id":"issue-id"}))),
         pull: false,
     };
     let mut host = Fake::from(vec![
         text(""),
         text(""),
-        ServiceReply::error("command", "HTTP 404"),
-        ok(json!({"commit":{"sha":"base-sha"}})),
-        ok(json!({"data":{"createLinkedBranch":{}}})),
+        ServiceReply::error("missing", "Resource absent"),
+        ok(json!({"sha":"base-sha"})),
+        text("created"),
         text("fetched"),
         text("switched"),
     ]);
@@ -222,20 +179,22 @@ fn issue_branch_links_fetches_and_checks_out_without_creating_pr() {
         ),
     )
     .unwrap();
-    assert!(host.requests.iter().any(
-        |r| matches!(r, Service::Run{input:Some(body),..} if body.contains("createLinkedBranch"))
-    ));
+    assert!(
+        host.requests
+            .iter()
+            .any(|r| matches!(r, Service::Run{input:Some(body),..} if body.contains("base-sha")))
+    );
     assert!(
         matches!(host.requests.last().unwrap(), Service::Git {operation: GitOperation::Checkout {branch,..}} if branch == "issue-42")
     );
-    assert_eq!(app.branch, "issue-42");
-    let _ = fs::remove_dir_all(&app.context.storage);
+    assert_eq!(app.state.branch, "issue-42");
+    let _ = fs::remove_dir_all(&app.state.context.storage);
 }
 #[test]
 fn existing_issue_branch_requires_explicit_reuse() {
     let mut app = app();
-    app.detail = Detail::Item {
-        value: json!({"number":42,"node_id":"issue-id"}),
+    app.state.detail = Detail::Item {
+        value: Box::new(fixtures_item(json!({"number":42,"id":"issue-id"}))),
         pull: false,
     };
     let mut host = Fake::from(vec![text(""), text(""), ok(json!({"name":"issue-42"}))]);
@@ -252,12 +211,12 @@ fn existing_issue_branch_requires_explicit_reuse() {
 #[test]
 fn different_push_repository_is_rejected_before_push() {
     let mut app = app();
-    app.detail = Detail::CreatePr {
+    app.state.detail = Detail::CreatePr {
         head: "issue-42".into(),
         title: "Fix".into(),
         body: String::new(),
     };
-    let mut host = Fake::from(vec![text("git@github.com:other/project.git")]);
+    let mut host = Fake::from(vec![text("https://forge.example/other/project.git")]);
     let error = app
         .create_pr(
             &mut host,
@@ -270,16 +229,17 @@ fn different_push_repository_is_rejected_before_push() {
 #[test]
 fn pushes_before_creating_pr_and_links_associated_issue() {
     let mut app = app();
-    app.detail = Detail::CreatePr {
+    app.state.detail = Detail::CreatePr {
         head: "issue-42".into(),
         title: "Fix".into(),
         body: String::new(),
     };
-    app.stored
+    app.state
+        .stored
         .associations
         .insert(app.association(&repo(), "issue-42"), 42);
     let mut host = Fake::from(vec![
-        text("git@github.com:owner/project.git\n"),
+        text("https://forge.example/owner/project.git\n"),
         text("issue-42\n"),
         ok(json!({})),
         text("pushed"),
@@ -307,8 +267,8 @@ fn pushes_before_creating_pr_and_links_associated_issue() {
 #[test]
 fn changed_pr_head_blocks_merge_and_cleanup_is_opt_in() {
     let mut app = app();
-    app.detail = Detail::Item {
-        value: pr("old", false),
+    app.state.detail = Detail::Item {
+        value: Box::new(fixtures_item(pr("old", false))),
         pull: true,
     };
     assert!(
@@ -323,8 +283,8 @@ fn changed_pr_head_blocks_merge_and_cleanup_is_opt_in() {
             .contains("head changed")
     );
     assert_eq!(host.requests.len(), 1);
-    app.detail = Detail::Item {
-        value: pr("sha", false),
+    app.state.detail = Detail::Item {
+        value: Box::new(fixtures_item(pr("sha", false))),
         pull: true,
     };
     let mut host = Fake::from(vec![
@@ -334,38 +294,15 @@ fn changed_pr_head_blocks_merge_and_cleanup_is_opt_in() {
     ]);
     app.merge(&mut host, &action("merge", json!({"delete":false})))
         .unwrap();
-    assert!(app.stored.cleanup.is_empty());
-    assert!(
-        matches!(&host.requests[1], Service::Run { args,..} if args.contains(&"--match-head-commit".into()) && !args.contains(&"--delete-branch".into()))
-    );
-}
-#[test]
-fn direct_api_respects_merge_queue_and_expected_head() {
-    let mut app = app();
-    app.api.no_gh = true;
-    app.detail = Detail::Item {
-        value: pr("sha", false),
-        pull: true,
-    };
-    let mut host = Fake::from(vec![
-        ok(pr("sha", false)),
-        ok(
-            json!({"data":{"node":{"isMergeQueueEnabled":true,"isInMergeQueue":false,"mergeStateStatus":"CLEAN"}}}),
-        ),
-        ok(json!({"data":{}})),
-        ok(pr("sha", false)),
-    ]);
-    app.merge(&mut host, &action("merge", json!({}))).unwrap();
-    assert!(
-        matches!(&host.requests[2], Service::Http {body:Some(body),..} if body["query"].as_str().unwrap().contains("enqueuePullRequest") && body["variables"]["sha"] == "sha")
-    );
+    assert!(app.state.stored.cleanup.is_empty());
+    assert!(matches!(&host.requests[1], Service::Run { args,..} if args == &["merge", "sha"]));
 }
 #[test]
 fn cleanup_waits_for_merge_and_preserves_remote_new_commits() {
     let mut app = app();
-    app.stored.cleanup.push(Cleanup {
+    app.state.stored.cleanup.push(Cleanup {
         repo: repo(),
-        workspace: app.context.workspace.clone().unwrap(),
+        workspace: app.state.context.workspace.clone().unwrap(),
         number: 42,
         branch: "issue-42".into(),
         sha: "sha".into(),
@@ -376,21 +313,21 @@ fn cleanup_waits_for_merge_and_preserves_remote_new_commits() {
     let mut host = Fake::from(vec![ok(pr("sha", false))]);
     app.check_cleanup(&mut host).unwrap();
     assert_eq!(host.requests.len(), 1);
-    assert_eq!(app.stored.cleanup.len(), 1);
+    assert_eq!(app.state.stored.cleanup.len(), 1);
     let mut host = Fake::from(vec![
         ok(pr("sha", true)),
-        ok(json!({"default_branch":"main"})),
-        ok(json!({"commit":{"sha":"new-work"}})),
+        ok(json!({"default_branch":"main","preferred_base":"main"})),
+        ok(json!({"sha":"new-work"})),
     ]);
     app.check_cleanup(&mut host).unwrap();
-    assert_eq!(app.stored.cleanup.len(), 1);
+    assert_eq!(app.state.stored.cleanup.len(), 1);
     assert!(
         !host
             .requests
             .iter()
             .any(|r| matches!(r, Service::Git { .. }))
     );
-    let _ = fs::remove_dir_all(&app.context.storage);
+    let _ = fs::remove_dir_all(&app.state.context.storage);
 }
 
 fn assistant_ready(app: &mut App, id: &str) {
@@ -424,10 +361,10 @@ fn assistant_ready(app: &mut App, id: &str) {
             ..Default::default()
         }),
     }]);
-    app.detail = Detail::Item {
+    app.state.detail = Detail::Item {
         pull: false,
-        value: json!({"number":42,"node_id":"issue-id",
-        "title":"Fix startup", "body":"The container fails", "html_url":"https://github.com/owner/project/issues/42"}),
+        value: Box::new(fixtures_item(json!({"number":42,"id":"issue-id",
+        "title":"Fix startup", "body":"The container fails", "url":"https://forge.example/owner/project/issues/42"}))),
     };
 }
 fn assistant_action() -> Action {
@@ -441,8 +378,11 @@ fn assistant_action() -> Action {
 fn issue_session_uses_live_plan_high_choices_after_successful_checkout() {
     let mut app = app();
     assistant_ready(&mut app, "codex");
-    assert_eq!(app.assistant_selection.mode, "plan");
-    assert_eq!(app.assistant_selection.reasoning.as_deref(), Some("high"));
+    assert_eq!(app.state.assistant_selection.mode, "plan");
+    assert_eq!(
+        app.state.assistant_selection.reasoning.as_deref(),
+        Some("high")
+    );
     let mut host = Fake::from(vec![
         text(""),
         text(""),
@@ -470,9 +410,9 @@ fn issue_session_uses_live_plan_high_choices_after_successful_checkout() {
     assert!(
         session
             .prompt
-            .contains("https://github.com/owner/project/issues/42")
+            .contains("https://forge.example/owner/project/issues/42")
     );
-    let _ = fs::remove_dir_all(&app.context.storage);
+    let _ = fs::remove_dir_all(&app.state.context.storage);
 }
 #[test]
 fn missing_disabled_or_stale_assistant_options_do_not_change_branches() {
@@ -480,14 +420,19 @@ fn missing_disabled_or_stale_assistant_options_do_not_change_branches() {
     let mut host = Fake::default();
     assert!(app.issue_assistant(&mut host, &assistant_action()).is_err());
     assistant_ready(&mut app, "codex");
-    app.assistants[0].enabled = false;
+    app.state.assistants[0].enabled = false;
     assert!(
         app.issue_assistant(&mut host, &assistant_action())
             .unwrap_err()
             .contains("Enable")
     );
-    app.assistants[0].enabled = true;
-    app.assistants[0].capabilities.as_mut().unwrap().models[0].reasoning = vec!["low".into()];
+    app.state.assistants[0].enabled = true;
+    app.state.assistants[0]
+        .capabilities
+        .as_mut()
+        .unwrap()
+        .models[0]
+        .reasoning = vec!["low".into()];
     assert!(
         app.issue_assistant(&mut host, &assistant_action())
             .unwrap_err()
@@ -517,13 +462,13 @@ fn cancelled_checkout_never_starts_an_assistant_session() {
             .iter()
             .any(|s| matches!(s, Service::StartAssistant { .. }))
     );
-    let _ = fs::remove_dir_all(&app.context.storage);
+    let _ = fs::remove_dir_all(&app.state.context.storage);
 }
 #[test]
 fn switching_assistants_exposes_only_their_supported_options() {
     let mut app = app();
     assistant_ready(&mut app, "codex");
-    let mut other = app.assistants[0].clone();
+    let mut other = app.state.assistants[0].clone();
     other.id = "opencode".into();
     other.name = "OpenCode".into();
     let caps = other.capabilities.as_mut().unwrap();
@@ -531,14 +476,14 @@ fn switching_assistants_exposes_only_their_supported_options() {
     caps.models[0].reasoning.clear();
     caps.models[0].default_reasoning = None;
     caps.modes.retain(|m| m.id == "default");
-    app.assistants.push(other);
+    app.state.assistants.push(other);
     app.assistant_options(&action(
         "assistant_options",
         json!({"assistant":"opencode"}),
     ));
-    assert_eq!(app.assistant_selection.model, "other");
-    assert_eq!(app.assistant_selection.mode, "default");
-    assert!(app.assistant_selection.reasoning.is_none());
+    assert_eq!(app.state.assistant_selection.model, "other");
+    assert_eq!(app.state.assistant_selection.mode, "default");
+    assert!(app.state.assistant_selection.reasoning.is_none());
     assert!(
         app.issue_assistant_widgets()
             .iter()
@@ -561,7 +506,7 @@ fn all_widgets(widgets: &[Widget]) -> Vec<&Widget> {
 #[test]
 fn pr_drafts_survive_navigation_and_do_not_cross_repositories() {
     let mut app = app();
-    app.detail = Detail::CreatePr {
+    app.state.detail = Detail::CreatePr {
         head: "feature".into(),
         title: "Generated".into(),
         body: "Generated body".into(),
@@ -575,33 +520,35 @@ fn pr_drafts_survive_navigation_and_do_not_cross_repositories() {
         ),
     )
     .unwrap();
-    app.detail = Detail::None;
-    app.detail = Detail::CreatePr {
+    app.state.detail = Detail::None;
+    app.state.detail = Detail::CreatePr {
         head: "feature".into(),
         title: "Generated".into(),
         body: "Generated body".into(),
     };
     let view = app.view(false);
     assert!(all_widgets(&view.detail).iter().any(|w| matches!(w, Widget::Input { id, value, .. } if id == "body" && value == "Unfinished description")));
-    app.repos[0].name = "other".into();
+    app.state.repos[0].name = "other".into();
     let view = app.view(false);
     assert!(all_widgets(&view.detail).iter().any(
         |w| matches!(w, Widget::Input { id, value, .. } if id == "title" && value == "Generated")
     ));
     assert!(
         host.requests.is_empty(),
-        "Local filtering must not use GitHub API calls"
+        "Local filtering must not use Forge API calls"
     );
 }
 
 #[test]
-fn github_navigation_and_primary_actions_have_semantic_presentation() {
+fn fixture_navigation_and_primary_actions_have_semantic_presentation() {
     let mut app = app();
-    app.detail = Detail::Item {
-        value: json!({"number":75,"title":"UI upgrade","body":"Details"}),
+    app.state.detail = Detail::Item {
+        value: Box::new(fixtures_item(
+            json!({"number":75,"title":"UI upgrade","body":"Details"}),
+        )),
         pull: false,
     };
-    app.items = vec![json!({"number":75,"title":"UI upgrade"})];
+    app.state.items = vec![fixtures_item(json!({"number":75,"title":"UI upgrade"}))];
     let view = app.view(false);
     assert!(all_widgets(&view.sidebar).iter().any(
         |w| matches!(w, Widget::Button { id, style, .. } if id == "item:75" && style.selected)
@@ -612,7 +559,7 @@ fn github_navigation_and_primary_actions_have_semantic_presentation() {
 fn agent_record(status: &str) -> focus_addon_sdk::AgentRecord {
     focus_addon_sdk::AgentRecord {
         id: "job-42".into(),
-        owner: "github".into(),
+        owner: "fixture".into(),
         workspace: "/tmp/source".into(),
         worktree: "/tmp/worktree".into(),
         request: focus_addon_sdk::AgentRequest {
@@ -647,11 +594,11 @@ fn agent_record(status: &str) -> focus_addon_sdk::AgentRecord {
     }
 }
 fn queued_issue() -> Value {
-    json!({"number":42,"node_id":"issue-id","title":"Fix startup","body":"The container fails","state":"open","labels":[{"name":"ai:ready"}],"html_url":"https://github.com/owner/project/issues/42"})
+    json!({"number":42,"id":"issue-id","title":"Fix startup","body":"The container fails","state":"open","labels":[{"name":"ai:ready"}],"url":"https://forge.example/owner/project/issues/42"})
 }
 
 #[test]
-fn github_tick_leaves_discovery_to_agents() {
+fn fixture_tick_leaves_discovery_to_agents() {
     let mut app = app();
     assistant_ready(&mut app, "codex");
     let mut host = Fake::from(vec![ok(json!([]))]);
@@ -671,14 +618,17 @@ fn github_tick_leaves_discovery_to_agents() {
 fn discovery_and_sync_respect_pause_and_cooldown() {
     let mut app = app();
     let mut host = Fake::default();
-    app.stored.automation.insert(repo().slug(), false);
+    app.state.stored.automation.insert(repo().slug(), false);
     assert!(app.queue_page(&mut host, 0).unwrap().requests.is_empty());
     assert!(app.queue_page(&mut host, 0).unwrap().next.is_none());
     assert!(app.view(false).sidebar.iter().any(|widget| matches!(
         widget, Widget::Text { text, .. } if text == "Queue paused"
     )));
-    app.stored.automation.insert(repo().slug(), true);
-    app.cooldown = Some(Instant::now() + Duration::from_secs(120));
+    app.state.stored.automation.insert(repo().slug(), true);
+    let mut limited = Fake::from(vec![ServiceReply::error("limited", "Please wait")]);
+    assert_eq!(app.refresh(&mut limited, false).unwrap_err(), "Please wait");
+    let retry = app.queue_cooldown_remaining().unwrap().as_secs();
+    assert!((119..=120).contains(&retry));
     assert!(
         app.queue_page(&mut host, 0)
             .unwrap_err()
@@ -693,15 +643,15 @@ fn discovery_and_sync_respect_pause_and_cooldown() {
 #[test]
 fn changing_repository_invalidates_the_old_lifecycle_check() {
     let mut app = app();
-    app.repos.push(Repo {
+    app.state.repos.push(Repo {
         remote: "fork".into(),
         instance: String::new(),
         owner: "contributor".into(),
         ..repo()
     });
-    app.automation_checked = Some(Instant::now());
+    app.state.automation_checked = Some(Instant::now());
     let mut host = Fake::from(vec![
-        ok(json!({"default_branch":"main"})),
+        ok(json!({"default_branch":"main","preferred_base":"main"})),
         text("main"),
         ok(json!([])),
         text("main"),
@@ -709,8 +659,8 @@ fn changing_repository_invalidates_the_old_lifecycle_check() {
     app.perform(&mut host, action("repository", json!({"remote":"fork"})))
         .unwrap();
     assert_eq!(app.repo().unwrap().remote, "fork");
-    assert!(app.automation_checked.is_none());
-    fs::remove_dir_all(&app.context.storage).unwrap();
+    assert!(app.state.automation_checked.is_none());
+    fs::remove_dir_all(&app.state.context.storage).unwrap();
 }
 
 #[test]
@@ -718,8 +668,8 @@ fn discovery_returns_all_candidates_even_when_every_slot_is_occupied() {
     for limit in [1, 3, 5] {
         let mut app = app();
         assistant_ready(&mut app, "codex");
-        app.max_parallel_tasks = std::num::NonZeroUsize::new(limit).unwrap();
-        app.automation_workers = 3;
+        app.state.max_parallel_tasks = std::num::NonZeroUsize::new(limit).unwrap();
+        app.state.automation_workers = 3;
         let running = agent_record("running");
         let issues: Vec<_> = (43..=45)
             .map(|number| {
@@ -763,21 +713,21 @@ fn discovery_returns_all_candidates_even_when_every_slot_is_occupied() {
 #[test]
 fn completion_reopens_the_queue_while_another_worker_is_active() {
     let mut app = app();
-    app.automation_workers = 2;
-    app.automation_checked = Some(Instant::now());
+    app.state.automation_workers = 2;
+    app.state.automation_checked = Some(Instant::now());
     let mut running = agent_record("running");
     running.owner = "other-source".into();
     let mut host = Fake::from(vec![ok(json!([running]))]);
     app.issue_workflow_tick(&mut host).unwrap();
-    assert_eq!(app.automation_workers, 1);
-    assert!(app.automation_checked.is_none());
+    assert_eq!(app.state.automation_workers, 1);
+    assert!(app.state.automation_checked.is_none());
 }
 
 #[test]
 fn ready_queue_plans_without_creating_a_branch_or_worktree() {
     let mut app = app();
     assistant_ready(&mut app, "codex");
-    app.branch = "my-work".into();
+    app.state.branch = "my-work".into();
     let previous = app.form_key();
     let mut host = Fake::from(vec![
         ok(json!([])),
@@ -796,7 +746,7 @@ fn ready_queue_plans_without_creating_a_branch_or_worktree() {
         .prepare_queued_issue(&mut host, request, None)
         .unwrap()
         .unwrap();
-    assert_eq!(app.branch, "my-work");
+    assert_eq!(app.state.branch, "my-work");
     assert_eq!(app.form_key(), previous);
     assert!(
         !host
@@ -817,18 +767,18 @@ fn ready_queue_plans_without_creating_a_branch_or_worktree() {
 #[test]
 fn completed_agent_pushes_before_creating_a_non_draft_pr() {
     let mut app = app();
-    app.stored.automation.insert(repo().slug(), false);
+    app.state.stored.automation.insert(repo().slug(), false);
     let record = agent_record("completed");
     let mut host = Fake::from(vec![
         ok(json!([record])),
         text("claimed"),
         ok(queued_issue()),
-        text("https://github.com/owner/project.git"),
+        text("https://forge.example/owner/project.git"),
         ok(json!([])),
         text("publishing"),
         text("committed"),
         text("pushed"),
-        ok(json!({"html_url":"https://github.com/owner/project/pull/43"})),
+        ok(json!({"url":"https://forge.example/owner/project/pull/43"})),
         text("published"),
     ]);
     app.automation_tick(&mut host).unwrap();
@@ -861,12 +811,12 @@ fn completed_agent_pushes_before_creating_a_non_draft_pr() {
 #[test]
 fn failed_rebased_publication_blocks_without_creating_a_pr() {
     let mut app = app();
-    app.stored.automation.insert(repo().slug(), false);
+    app.state.stored.automation.insert(repo().slug(), false);
     let mut host = Fake::from(vec![
         ok(json!([agent_record("completed")])),
         text("claimed"),
         ok(queued_issue()),
-        text("https://github.com/owner/project.git"),
+        text("https://forge.example/owner/project.git"),
         ok(json!([])),
         text("publishing"),
         text("committed"),
@@ -888,7 +838,7 @@ fn failed_rebased_publication_blocks_without_creating_a_pr() {
 #[test]
 fn publication_conflict_is_checkpointed_and_queued_until_an_agent_is_available() {
     let mut app = app();
-    app.stored.automation.insert(repo().slug(), false);
+    app.state.stored.automation.insert(repo().slug(), false);
     let mut record = agent_record("completed");
     let conflict = focus_addon_sdk::AgentRebaseConflict {
         original_head: "1".repeat(40),
@@ -898,7 +848,7 @@ fn publication_conflict_is_checkpointed_and_queued_until_an_agent_is_available()
         ok(json!([record])),
         text("claimed"),
         ok(queued_issue()),
-        text("https://github.com/owner/project.git"),
+        text("https://forge.example/owner/project.git"),
         ok(json!([])),
         text("publishing"),
         text("committed"),
@@ -927,7 +877,7 @@ fn publication_conflict_is_checkpointed_and_queued_until_an_agent_is_available()
             "Maximum parallel tasks reached; waiting for a worker slot",
         ),
     ]);
-    app.automation_checked = None;
+    app.state.automation_checked = None;
     app.automation_tick(&mut busy).unwrap();
     assert!(matches!(
         busy.requests.as_slice(),
@@ -942,7 +892,7 @@ fn publication_conflict_is_checkpointed_and_queued_until_an_agent_is_available()
         ok(json!({})),
         ok(json!([])),
     ]);
-    app.automation_checked = None;
+    app.state.automation_checked = None;
     app.automation_tick(&mut available).unwrap();
     assert!(matches!(
         available.requests.get(1),
@@ -961,15 +911,15 @@ fn publication_conflict_is_checkpointed_and_queued_until_an_agent_is_available()
         ok(json!([record])),
         text("claimed"),
         ok(queued_issue()),
-        text("https://github.com/owner/project.git"),
+        text("https://forge.example/owner/project.git"),
         ok(json!([])),
         text("publishing"),
         text("clean"),
         text("pushed"),
-        ok(json!({"html_url":"https://github.com/owner/project/pull/43"})),
+        ok(json!({"url":"https://forge.example/owner/project/pull/43"})),
         text("published"),
     ]);
-    app.automation_checked = None;
+    app.state.automation_checked = None;
     app.automation_tick(&mut recovered).unwrap();
     assert!(matches!(
         recovered.requests.as_slice(),
@@ -982,14 +932,14 @@ fn publication_conflict_is_checkpointed_and_queued_until_an_agent_is_available()
 #[test]
 fn publication_recovery_finds_existing_pr_without_committing_or_pushing_again() {
     let mut app = app();
-    app.stored.automation.insert(repo().slug(), false);
+    app.state.stored.automation.insert(repo().slug(), false);
     let record = agent_record("publishing");
     let mut host = Fake::from(vec![
         ok(json!([record])),
         text("claimed"),
         ok(queued_issue()),
-        text("https://github.com/owner/project.git"),
-        ok(json!([{"html_url":"https://github.com/owner/project/pull/43"}])),
+        text("https://forge.example/owner/project.git"),
+        ok(json!([{"url":"https://forge.example/owner/project/pull/43"}])),
         text("published"),
     ]);
     app.automation_tick(&mut host).unwrap();
@@ -1021,7 +971,7 @@ fn removing_ready_label_stops_publication_and_blocked_jobs_are_not_restarted() {
     assert!(
         host.requests.iter().any(|r| matches!(r, Service::AgentUpdate{status,message,..} if status=="blocked" && message.contains("label was removed")))
     );
-    app.automation_checked = None;
+    app.state.automation_checked = None;
     assistant_ready(&mut app, "codex");
     let mut host = Fake::from(vec![
         ok(json!([agent_record("blocked")])),
@@ -1072,11 +1022,7 @@ fn validated_issue() -> Value {
     issue
 }
 fn linked_pulls(nodes: Value) -> ServiceReply {
-    ok(
-        json!({"data":{"repository":{"issue":{"closedByPullRequestsReferences":{
-            "nodes":nodes,"pageInfo":{"hasNextPage":false}
-        }}}}}),
-    )
+    ok(nodes)
 }
 
 #[test]
@@ -1132,8 +1078,7 @@ fn validated_queue_uses_label_settings_and_the_reviewed_plan() {
 }
 
 fn linked_pr(number: u64) -> Value {
-    json!({"id":format!("pr-{number}"),"number":number,"state":"OPEN",
-        "repository":{"nameWithOwner":"owner/project"}})
+    json!({"id":format!("pr-{number}"),"number":number,"same_repository":true})
 }
 
 #[test]
@@ -1141,9 +1086,9 @@ fn validated_queue_adopts_one_conflicting_pr_without_a_saved_plan() {
     let mut app = app();
     assistant_ready(&mut app, "codex");
     let mut pr = merge_pr(false);
-    pr["head"]["ref"] = json!("contributor-fix");
-    pr["base"]["ref"] = json!("release");
-    pr["mergeable"] = json!(false);
+    pr["source"]["branch"] = json!("contributor-fix");
+    pr["target"]["branch"] = json!("release");
+    pr["conflicts"] = json!(true);
     let mut host = Fake::from(vec![
         ok(json!([])),
         ok(json!([validated_issue()])),
@@ -1200,10 +1145,10 @@ fn existing_prs_prevent_fresh_implementation_when_unsafe_or_unknown() {
             // The same PR can appear in both lookups.
             replies.push(linked_pulls(json!([linked_pr(43)])));
             if scenario == "fork" {
-                pr["head"]["repo"]["full_name"] = json!("fork/project");
-                pr["mergeable"] = json!(false);
+                pr["source"]["repository"] = json!("fork/project");
+                pr["conflicts"] = json!(true);
             } else if scenario == "not conflicting" {
-                pr["mergeable"] = json!(true);
+                pr["conflicts"] = json!(false);
             }
             replies.push(ok(pr));
         }
@@ -1271,8 +1216,8 @@ fn completed_worker_publishes_without_scanning_for_more_work() {
         ok(json!([finished])),
         text("claimed"),
         ok(validated_issue()),
-        text("https://github.com/owner/project.git"),
-        ok(json!([{"html_url":"https://github.com/owner/project/pull/44"}])),
+        text("https://forge.example/owner/project.git"),
+        ok(json!([{"url":"https://forge.example/owner/project/pull/44"}])),
         text("published"),
         ok(json!([published])),
     ]);
@@ -1281,7 +1226,7 @@ fn completed_worker_publishes_without_scanning_for_more_work() {
     assert!(host.requests.iter().any(|service| matches!(service,
         Service::AgentUpdate { status, .. } if status == "published")));
     assert!(!host.requests.iter().any(|service| matches!(service,
-        Service::Run { args, .. } if args.iter().any(|arg| arg.contains("&labels=")))));
+        Service::Run { args, .. } if args.iter().any(|arg| arg == "list_queued"))));
     assert!(host.replies.is_empty());
 }
 
@@ -1323,7 +1268,7 @@ fn start_request(host: &Fake) -> &Service {
 }
 
 fn label_event(id: u64, label: &str, user: u64) -> Value {
-    json!({"id": id, "event": "labeled", "label": {"name": label}, "actor": {"id": user, "type":"User"}})
+    json!({"id":id,"label":label,"human_actor":user})
 }
 
 fn issue_with_labels(labels: &[&str]) -> Value {
@@ -1376,7 +1321,7 @@ fn clarification_is_persisted_before_asking_and_reconciled_after_restart() {
                     args,
                     input: Some(input),
                     ..
-                } if args.iter().any(|arg| arg.ends_with("/comments")) => {
+                } if args.iter().any(|arg| arg == "post_comment") => {
                     Some(serde_json::from_str::<Value>(input).unwrap())
                 }
                 _ => None,
@@ -1389,14 +1334,14 @@ fn clarification_is_persisted_before_asking_and_reconciled_after_restart() {
             checkpoint: Some(AgentCheckpoint::Question { id: 20, .. }), status, ..
         } if status == "needs_input"));
         assert!(matches!(&host.requests[7], Service::Run { args, .. }
-            if args[4] == "DELETE" && args[5].ends_with("/labels/ai%3Arunning")));
+            if args == &["remove_label", "ai:running"]));
         assert!(
             matches!(host.requests.last().unwrap(), Service::Run { input: Some(input), .. }
             if input == r#"{"labels":["ai:asking"]}"#)
         );
 
         job.status = "publishing".into();
-        let mut restarted = App::default();
+        let mut restarted = App::new(Strategy);
         let mut host = Fake::from(vec![
             ok(json!([job])),
             text("claimed"),
@@ -1423,13 +1368,13 @@ fn first_launcher_reply_is_saved_and_label_failure_defers_resume() {
     job.request.metadata["workflow_attempt"] = json!(1);
     job.request.metadata["workflow_launcher"] = json!(71);
     job.request.metadata["workflow_question_id"] = json!(20);
-    let launcher = json!({"id":71, "type":"User"});
+    let launcher = 71;
     let comments = json!([
-        {"id":19,"user":launcher,"body":"An older comment"},
-        {"id":21,"user":{"id":90,"type":"User"},"body":"Another user's comment"},
-        {"id":22,"user":launcher,"body":"<!-- focus-agent-plan:plan-42 -->\nAddon's comment"},
-        {"id":23,"user":launcher,"body":"Support Linux"},
-        {"id":24,"user":launcher,"body":"Also support Windows"}
+        {"id":19,"human_author":launcher,"body":"An older comment"},
+        {"id":21,"human_author":90,"body":"Another user's comment"},
+        {"id":22,"human_author":launcher,"body":"<!-- focus-agent-plan:plan-42 -->\nAddon's comment"},
+        {"id":23,"human_author":launcher,"body":"Support Linux"},
+        {"id":24,"human_author":launcher,"body":"Also support Windows"}
     ]);
     let mut host = Fake::from(vec![
         ok(json!([job])),
@@ -1454,7 +1399,7 @@ fn first_launcher_reply_is_saved_and_label_failure_defers_resume() {
     );
 
     job.request.metadata["workflow_reply"] = json!({"id":23,"body":"Support Linux"});
-    let mut restarted = App::default();
+    let mut restarted = App::new(Strategy);
     let mut host = Fake::from(vec![
         ok(json!([job])),
         ok(issue_with_labels(&["ai:asking", "bug"])),
@@ -1465,7 +1410,7 @@ fn first_launcher_reply_is_saved_and_label_failure_defers_resume() {
     ]);
     restarted.issue_workflow_tick(&mut host).unwrap();
     assert!(matches!(&host.requests[2], Service::Run { args, .. }
-        if args[4] == "DELETE" && args[5].ends_with("/labels/ai%3Aasking")));
+        if args == &["remove_label", "ai:asking"]));
     assert!(matches!(&host.requests[3], Service::StartAgent { request }
         if request.retry && request.metadata["resume_reply_id"] == 23));
 }
@@ -1490,7 +1435,7 @@ fn waiting_issues_poll_for_replies_every_five_minutes() {
     app.issue_workflow_tick(&mut host).unwrap();
     app.issue_workflow_tick(&mut host).unwrap();
     assert_eq!(host.requests.len(), 4);
-    *app.reply_checks.values_mut().next().unwrap() =
+    *app.state.reply_checks.values_mut().next().unwrap() =
         Instant::now() - issue_workflow::ISSUE_POLL_INTERVAL;
     app.issue_workflow_tick(&mut host).unwrap();
     assert_eq!(host.requests.len(), 6);
@@ -1502,7 +1447,10 @@ fn finished_issues_are_hidden_from_the_issue_list_after_restart() {
     let finished = agent_record("published");
     let mut failed = agent_record("blocked");
     failed.request.metadata["number"] = json!(43);
-    app.items = vec![queued_issue(), json!({"number":43,"title":"Failed"})];
+    app.state.items = vec![
+        fixtures_item(queued_issue()),
+        fixtures_item(json!({"number":43,"title":"Failed"})),
+    ];
     let mut host = Fake::from(vec![
         ok(json!([finished, failed])),
         ok(issue_with_labels(&["ai:asking", "ai:running", "bug"])),
@@ -1553,17 +1501,17 @@ fn plan_publication_is_reconciled_and_preserves_unrelated_labels() {
         text("planned"),
     ]);
     app.publish_plan(&mut host, &record).unwrap();
-    assert!(!host.requests.iter().any(|r| matches!(r, Service::Run {args,input:Some(_),..} if args.iter().any(|a| a.ends_with("/comments")))));
+    assert!(!host.requests.iter().any(|r| matches!(r, Service::Run {args,input:Some(_),..} if args.iter().any(|a| a == "post_comment"))));
     let deleted: Vec<_> = host
         .requests
         .iter()
         .filter_map(|r| match r {
-            Service::Run { args, .. } if args.iter().any(|a| a == "DELETE") => args.last(),
+            Service::Run { args, .. } if args.iter().any(|a| a == "remove_label") => args.last(),
             _ => None,
         })
         .collect();
     assert_eq!(deleted.len(), 1);
-    assert!(deleted[0].ends_with("ai%3Amodel%3Aold"));
+    assert!(deleted[0].ends_with("ai:model:old"));
     assert!(
         matches!(host.requests.last(), Some(Service::AgentUpdate {status,..}) if status == "planned")
     );
@@ -1575,14 +1523,14 @@ fn plan_is_posted_once_and_missing_recommendation_labels_are_created() {
     let mut host = Fake::from(vec![
         text("claimed"),
         ok(queued_issue()),
-        ServiceReply::error("command", "HTTP 404"),
-        ServiceReply::error("command", "HTTP 422"),
+        ServiceReply::error("missing", "Resource absent"),
+        ServiceReply::error("conflict", "Already exists"),
         ok(json!({})),
         ok(json!([])),
         ok(json!({})),
-        ServiceReply::error("command", "HTTP 404"),
+        ServiceReply::error("missing", "Resource absent"),
         ok(json!({})),
-        ServiceReply::error("command", "HTTP 404"),
+        ServiceReply::error("missing", "Resource absent"),
         ok(json!({})),
         ok(json!([])),
         text("planned"),
@@ -1590,7 +1538,13 @@ fn plan_is_posted_once_and_missing_recommendation_labels_are_created() {
     app.publish_plan(&mut host, &planned_record("completed"))
         .unwrap();
     assert!(host.requests.iter().any(|r| matches!(r, Service::Run {input:Some(body),..} if body.contains("focus-agent-plan:plan-42") && body.contains("ai:validated"))));
-    assert_eq!(host.requests.iter().filter(|r| matches!(r, Service::Run {input:Some(body),..} if body.contains("\"color\":\"c5def5\""))).count(), 3);
+    assert_eq!(
+        host.requests
+            .iter()
+            .filter(|r| matches!(r, Service::Run {args,..} if args[0] == "create_label"))
+            .count(),
+        3
+    );
     assert!(
         !host
             .requests
@@ -1635,7 +1589,7 @@ fn planning_and_implementation_share_the_single_dispatch_slot() {
 fn merge_record() -> focus_addon_sdk::AgentRecord {
     let mut record = agent_record("published");
     record.request.metadata["phase"] = json!("implementation");
-    record.pr_url = Some("https://github.com/owner/project/pull/43".into());
+    record.pr_url = Some("https://forge.example/owner/project/pull/43".into());
     record
 }
 fn fix_tests_issue() -> Value {
@@ -1656,24 +1610,25 @@ fn merge_issue() -> Value {
 }
 fn merge_pr(merged: bool) -> Value {
     json!({
-        "number":43,"state":if merged {"closed"} else {"open"},"node_id":"pr-43","draft":false,
-        "html_url":"https://github.com/owner/project/pull/43",
-        "head":{"sha":"head-sha","ref":"ai/issue-42","repo":{"full_name":"owner/project"}},
-        "base":{"ref":"main","repo":{"full_name":"owner/project"}},
-        "merged_at":if merged {json!("today")} else {Value::Null}
+        "number":43,"state":if merged {"closed"} else {"open"},"id":"pr-43","draft":false,
+        "url":"https://forge.example/owner/project/pull/43",
+        "source":{"sha":"head-sha","branch":"ai/issue-42","repository":"owner/project"},
+        "target":{"branch":"main","repository":"owner/project"},
+        "merged":merged,"cleanup_ready":merged
     })
 }
-fn checks(mergeable: &str, state: &str) -> ServiceReply {
-    ok(
-        json!({"data":{"node":{"mergeable":mergeable,"commits":{"nodes":[{"commit":{"oid":"head-sha","statusCheckRollup":{"state":state,"contexts":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}]}}}}),
-    )
+fn checks(mergeability: &str, status: &str) -> ServiceReply {
+    ok(json!({
+        "head":"head-sha","mergeability":mergeability,"behind":false,"checks":status,
+        "incomplete":false,"summary":"","failures":[]
+    }))
 }
 fn repair_record() -> focus_addon_sdk::AgentRecord {
     let mut record = merge_record();
     record.status = "completed".into();
     crate::automation_lifecycle::prepare_repair(
         &mut record.request,
-        &merge_pr(false),
+        &fixtures_item(merge_pr(false)),
         crate::automation_lifecycle::RepairReason::Conflict,
         "",
     )
@@ -1684,7 +1639,7 @@ fn repair_record() -> focus_addon_sdk::AgentRecord {
 #[test]
 fn merge_requires_opt_in_and_pending_checks_prevent_merge_and_cleanup() {
     let mut app = app();
-    for (mergeable, state) in [("MERGEABLE", "FAILURE"), ("UNKNOWN", "FAILURE")] {
+    for (mergeable, state) in [("Mergeable", "Failed"), ("Unknown", "Failed")] {
         let mut host = Fake::from(vec![
             ok(validated_issue()),
             ok(merge_pr(false)),
@@ -1699,7 +1654,7 @@ fn merge_requires_opt_in_and_pending_checks_prevent_merge_and_cleanup() {
         ok(merge_issue()),
         ok(merge_pr(false)),
         text("merging"),
-        checks("MERGEABLE", "PENDING"),
+        checks("Mergeable", "Pending"),
         text("waiting"),
     ]);
     assert!(!app.monitor_agent(&mut host, &merge_record(), true).unwrap());
@@ -1733,8 +1688,8 @@ fn both_auto_merge_labels_add_fix_tests_and_request_a_guarded_merge() {
                 json!([{"name":"ai:validated"},{"name":label},{"name":"keep-me"},{"name":"ai:fix_tests"}]),
             ),
             text("merging"),
-            checks("MERGEABLE", "SUCCESS"),
-            text("https://github.com/owner/project.git"),
+            checks("Mergeable", "Passed"),
+            text("https://forge.example/owner/project.git"),
             text(""),
             ok(issue),
             text("merge requested"),
@@ -1746,43 +1701,40 @@ fn both_auto_merge_labels_add_fix_tests_and_request_a_guarded_merge() {
             host.requests
                 .iter()
                 .any(|r| matches!(r, Service::Run {args,input:Some(body),..}
-            if args.iter().any(|a| a == "POST")
-                && args.iter().any(|a| a.ends_with("/issues/42/labels"))
+            if args == &["add_labels"]
                 && body == r#"{"labels":["ai:fix_tests"]}"#))
         );
-        assert!(host.requests.iter().any(|r| matches!(r, Service::Run {args,..} if args.windows(2).any(|a| a == ["--match-head-commit", "head-sha"]) && args.iter().any(|a| a == "--auto"))));
+        assert!(
+            host.requests
+                .iter()
+                .any(|r| matches!(r, Service::Run {args,..} if args == &["merge", "head-sha"]))
+        );
     }
 }
 
 #[test]
-fn pending_checks_keep_worker_capacity_even_when_the_rollup_failed() {
-    for pending in [json!({"status":"IN_PROGRESS"}), json!({"state":"PENDING"})] {
-        let mut app = app();
-        let mut state: Value =
-            serde_json::from_str(&checks("MERGEABLE", "FAILURE").result().unwrap()).unwrap();
-        state["data"]["node"]["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"] =
-            json!([{"status":"COMPLETED","conclusion":"FAILURE"}, pending]);
-        let mut host = Fake::from(vec![
-            ok(json!([merge_record()])),
-            ok(fix_tests_issue()),
-            ok(merge_pr(false)),
-            text("claimed"),
-            ok(state),
-            text("waiting"),
-        ]);
-        app.automation_tick(&mut host).unwrap();
-        assert_eq!(app.automation_workers, 0);
-        assert!(host.replies.is_empty());
-        assert!(
-            matches!(host.requests.last(), Some(Service::AgentUpdate {message,..}) if message == "Waiting for PR checks")
-        );
-        assert!(
-            !host
-                .requests
-                .iter()
-                .any(|r| matches!(r, Service::StartAgent { .. } | Service::AgentGit { .. }))
-        );
-    }
+fn pending_checks_keep_worker_capacity() {
+    let mut app = app();
+    let mut host = Fake::from(vec![
+        ok(json!([merge_record()])),
+        ok(fix_tests_issue()),
+        ok(merge_pr(false)),
+        text("claimed"),
+        checks("Mergeable", "Pending"),
+        text("waiting"),
+    ]);
+    app.automation_tick(&mut host).unwrap();
+    assert_eq!(app.state.automation_workers, 0);
+    assert!(host.replies.is_empty());
+    assert!(
+        matches!(host.requests.last(), Some(Service::AgentUpdate {message,..}) if message == "Waiting for review checks")
+    );
+    assert!(
+        !host
+            .requests
+            .iter()
+            .any(|r| matches!(r, Service::StartAgent { .. } | Service::AgentGit { .. }))
+    );
 }
 
 #[test]
@@ -1794,7 +1746,8 @@ fn fix_tests_repairs_failures_and_leaves_successful_checks_for_review() {
         ok(fix_tests_issue()),
         ok(merge_pr(false)),
         text("claimed"),
-        checks("MERGEABLE", "FAILURE"),
+        checks("Mergeable", "Failed"),
+        text("failed check details"),
         ok(fix_tests_issue()),
         ok(merge_pr(false)),
         text("released"),
@@ -1816,15 +1769,15 @@ fn fix_tests_repairs_failures_and_leaves_successful_checks_for_review() {
     assert!(host.replies.is_empty());
 
     let mut pr = merge_pr(false);
-    pr["head"]["sha"] = json!("repaired-head");
+    pr["source"]["sha"] = json!("repaired-head");
     let mut successful: Value =
-        serde_json::from_str(&checks("MERGEABLE", "SUCCESS").result().unwrap()).unwrap();
-    successful["data"]["node"]["commits"]["nodes"][0]["commit"]["oid"] = json!("repaired-head");
+        serde_json::from_str(&checks("Mergeable", "Passed").result().unwrap()).unwrap();
+    successful["head"] = json!("repaired-head");
     let mut host = Fake::from(vec![
         ok(fix_tests_issue()),
         ok(pr.clone()),
         text("claimed"),
-        checks("MERGEABLE", "FAILURE"),
+        checks("Mergeable", "Failed"),
         text("waiting for current head"),
         ok(fix_tests_issue()),
         ok(pr),
@@ -1837,7 +1790,7 @@ fn fix_tests_repairs_failures_and_leaves_successful_checks_for_review() {
     }
     assert!(host.replies.is_empty());
     assert!(
-        matches!(host.requests.last(), Some(Service::AgentUpdate {message,..}) if message == "Pull request available for review")
+        matches!(host.requests.last(), Some(Service::AgentUpdate {message,..}) if message == "Review request available for review")
     );
     assert!(
         !host
@@ -1850,7 +1803,7 @@ fn fix_tests_repairs_failures_and_leaves_successful_checks_for_review() {
 #[test]
 fn check_repair_revalidates_labels_and_head_before_dispatch() {
     let mut changed = merge_pr(false);
-    changed["head"]["sha"] = json!("new-head");
+    changed["source"]["sha"] = json!("new-head");
     for (issue, pr) in [
         (validated_issue(), merge_pr(false)),
         (fix_tests_issue(), changed),
@@ -1860,7 +1813,8 @@ fn check_repair_revalidates_labels_and_head_before_dispatch() {
             ok(fix_tests_issue()),
             ok(merge_pr(false)),
             text("claimed"),
-            checks("MERGEABLE", "FAILURE"),
+            checks("Mergeable", "Failed"),
+            text("failed check details"),
             ok(issue),
             ok(pr),
             text("waiting"),
@@ -1879,7 +1833,7 @@ fn check_repair_revalidates_labels_and_head_before_dispatch() {
 #[test]
 fn check_repair_requires_its_label_before_push() {
     let mut app = app();
-    app.stored.automation.insert(repo().slug(), false);
+    app.state.stored.automation.insert(repo().slug(), false);
     let mut record = repair_record();
     record.request.metadata["repair_reason"] = json!("checks");
     record.request.metadata["conflict_repair"] = json!(false);
@@ -1887,7 +1841,7 @@ fn check_repair_requires_its_label_before_push() {
         ok(json!([record])),
         text("claimed"),
         ok(fix_tests_issue()),
-        text("https://github.com/owner/project.git"),
+        text("https://forge.example/owner/project.git"),
         ok(merge_pr(false)),
         text("publishing"),
         text("committed"),
@@ -1913,13 +1867,13 @@ fn check_repair_requires_its_label_before_push() {
 #[test]
 fn conflicts_and_failed_checks_resume_a_bounded_repair_job() {
     for (mergeable, state) in [
-        ("CONFLICTING", "SUCCESS"),
-        ("CONFLICTING", "PENDING"),
-        ("MERGEABLE", "FAILURE"),
+        ("Conflicting", "Passed"),
+        ("Conflicting", "Pending"),
+        ("Mergeable", "Failed"),
     ] {
         let mut app = app();
         let mut record = merge_record();
-        if state == "PENDING" {
+        if state == "Pending" {
             record.request.metadata["phase"] = json!("manual");
             record.request.metadata["queued"] = json!(false);
         }
@@ -1927,7 +1881,7 @@ fn conflicts_and_failed_checks_resume_a_bounded_repair_job() {
         started.status = "preparing".into();
         let mut replies = vec![
             ok(json!([record])),
-            ok(if mergeable == "CONFLICTING" {
+            ok(if mergeable == "Conflicting" {
                 validated_issue()
             } else {
                 merge_issue()
@@ -1936,10 +1890,11 @@ fn conflicts_and_failed_checks_resume_a_bounded_repair_job() {
             text("merging"),
             checks(mergeable, state),
         ];
-        if mergeable == "MERGEABLE" {
+        if mergeable == "Mergeable" {
             replies.extend([
-                text("https://github.com/owner/project.git"),
+                text("https://forge.example/owner/project.git"),
                 text(""),
+                text("failed check details"),
                 ok(merge_issue()),
                 ok(merge_pr(false)),
             ]);
@@ -1973,11 +1928,13 @@ fn repairs_wait_for_the_single_worker_and_stop_after_repeated_failure() {
             ok(merge_issue()),
             ok(merge_pr(false)),
             text("merging"),
-            checks("CONFLICTING", "FAILURE"),
+            checks("Conflicting", "Failed"),
         ];
-        if !allowed {
-            replies.push(text("waiting"));
-        }
+        replies.push(text(if allowed {
+            "failed check details"
+        } else {
+            "waiting"
+        }));
         let mut host = Fake::from(replies);
         let result = app.monitor_agent(&mut host, &record, allowed);
         if allowed {
@@ -1996,13 +1953,13 @@ fn repairs_wait_for_the_single_worker_and_stop_after_repeated_failure() {
 #[test]
 fn repaired_results_push_the_existing_pr_instead_of_skipping_publication() {
     let mut app = app();
-    app.stored.automation.insert(repo().slug(), false);
+    app.state.stored.automation.insert(repo().slug(), false);
     let record = repair_record();
     let mut host = Fake::from(vec![
         ok(json!([record])),
         text("claimed"),
         ok(validated_issue()),
-        text("https://github.com/owner/project.git"),
+        text("https://forge.example/owner/project.git"),
         ok(merge_pr(false)),
         text("publishing"),
         text("committed"),
@@ -2028,18 +1985,18 @@ fn repaired_results_push_the_existing_pr_instead_of_skipping_publication() {
 fn repair_publication_stops_if_the_pr_changes_after_the_commit() {
     for (field, value) in [
         (
-            "head",
-            json!({"sha":"new-sha","ref":"ai/issue-42","repo":{"full_name":"owner/project"}}),
+            "source",
+            json!({"sha":"new-sha","branch":"ai/issue-42","repository":"owner/project"}),
         ),
         (
-            "base",
-            json!({"ref":"release","repo":{"full_name":"owner/project"}}),
+            "target",
+            json!({"branch":"release","repository":"owner/project"}),
         ),
         ("state", json!("closed")),
-        ("node_id", json!("other-pr")),
+        ("id", json!("other-pr")),
     ] {
         let mut app = app();
-        app.stored.automation.insert(repo().slug(), false);
+        app.state.stored.automation.insert(repo().slug(), false);
         let record = repair_record();
         let mut changed = merge_pr(false);
         changed[field] = value;
@@ -2047,7 +2004,7 @@ fn repair_publication_stops_if_the_pr_changes_after_the_commit() {
             ok(json!([record])),
             text("claimed"),
             ok(validated_issue()),
-            text("https://github.com/owner/project.git"),
+            text("https://forge.example/owner/project.git"),
             ok(merge_pr(false)),
             text("publishing"),
             text("committed"),
@@ -2077,14 +2034,14 @@ fn repair_publication_stops_if_the_pr_changes_after_the_commit() {
 fn merged_pr_removes_only_its_worktree_after_successful_checks() {
     let mut app = app();
     let mut record = merge_record();
-    let path = app.context.storage.join("worktree");
+    let path = app.state.context.storage.join("worktree");
     fs::create_dir_all(&path).unwrap();
     record.worktree = path;
     let mut host = Fake::from(vec![
         ok(merge_issue()),
         ok(merge_pr(true)),
         text("merging"),
-        checks("MERGEABLE", "SUCCESS"),
+        checks("Mergeable", "Passed"),
         text("removed"),
         text("merged"),
     ]);
@@ -2093,7 +2050,7 @@ fn merged_pr_removes_only_its_worktree_after_successful_checks() {
     assert!(
         matches!(host.requests.last(), Some(Service::AgentUpdate {status,..}) if status == "merged")
     );
-    fs::remove_dir_all(&app.context.storage).unwrap();
+    fs::remove_dir_all(&app.state.context.storage).unwrap();
 }
 #[test]
 fn merged_pr_with_errors_retains_the_worktree() {
@@ -2102,7 +2059,7 @@ fn merged_pr_with_errors_retains_the_worktree() {
         ok(merge_issue()),
         ok(merge_pr(true)),
         text("merging"),
-        checks("MERGEABLE", "FAILURE"),
+        checks("Mergeable", "Failed"),
     ]);
     assert!(
         app.monitor_agent(&mut host, &merge_record(), true)
@@ -2122,17 +2079,14 @@ fn repair_receives_private_check_output_and_logs_without_the_addon_credential() 
     let mut app = app();
     let mut started = merge_record();
     started.status = "preparing".into();
-    let state = json!({"data":{"node":{"mergeable":"MERGEABLE","commits":{"nodes":[{"commit":{"oid":"head-sha","statusCheckRollup":{"state":"FAILURE","contexts":{"nodes":[{"databaseId":99,"name":"Tests","conclusion":"FAILURE","detailsUrl":"https://github.com/owner/project/actions/runs/123/job/99"}],"pageInfo":{"hasNextPage":false}}}}}]}}}});
     let mut host = Fake::from(vec![
         ok(merge_issue()),
         ok(merge_pr(false)),
         text("merging"),
-        ok(state),
-        text("https://github.com/owner/project.git"),
+        checks("Mergeable", "Failed"),
+        text("https://forge.example/owner/project.git"),
         text(""),
-        ok(json!({"output":{"summary":"Test suite failed"}})),
-        ok(json!([{"message":"assertion failed"}])),
-        text("error: compiler diagnostic"),
+        text("Test suite failed: assertion failed\nerror: compiler diagnostic"),
         ok(merge_issue()),
         ok(merge_pr(false)),
         text("released"),
@@ -2147,7 +2101,7 @@ fn repair_receives_private_check_output_and_logs_without_the_addon_credential() 
     assert!(request.session.prompt.contains("Test suite failed"));
     assert!(request.session.prompt.contains("assertion failed"));
     assert!(request.session.prompt.contains("compiler diagnostic"));
-    assert!(host.requests.iter().any(|r| matches!(r, Service::Run {args,credential:true,..} if args.iter().any(|a| a == "--log-failed"))));
+    assert!(host.requests.iter().any(|r| matches!(r, Service::Run {args,credential:true,..} if args.iter().any(|a| a == "failure_details"))));
 }
 
 #[test]
@@ -2157,7 +2111,7 @@ fn a_manual_merge_also_completes_worktree_cleanup_without_requesting_a_merge() {
         ok(validated_issue()),
         ok(merge_pr(true)),
         text("claimed"),
-        checks("MERGEABLE", "SUCCESS"),
+        checks("Mergeable", "Passed"),
         text("merged"),
     ]);
     assert!(!app.monitor_agent(&mut host, &merge_record(), true).unwrap());
@@ -2183,13 +2137,13 @@ fn recovered_plans_wait_for_the_live_catalog_before_publication() {
 #[test]
 fn a_noop_repair_stops_before_pushing_and_retains_its_pr_link() {
     let mut app = app();
-    app.stored.automation.insert(repo().slug(), false);
+    app.state.stored.automation.insert(repo().slug(), false);
     let record = repair_record();
     let mut host = Fake::from(vec![
         ok(json!([record])),
         text("claimed"),
         ok(validated_issue()),
-        text("https://github.com/owner/project.git"),
+        text("https://forge.example/owner/project.git"),
         ok(merge_pr(false)),
         text("publishing"),
         text("no changes"),
@@ -2242,9 +2196,9 @@ fn claimed_job_reconciles_its_draft_after_a_lost_create_response() {
     draft["body"] = json!(format!("Implementing #42.\n\n<!-- {marker} -->"));
     let mut first = Fake::from(vec![
         ok(validated_issue()),
-        text("https://github.com/owner/project.git"),
+        text("https://forge.example/owner/project.git"),
         ok(json!([])),
-        ServiceReply::error("command", "HTTP 404"),
+        ServiceReply::error("missing", "Resource absent"),
         text("head-sha"),
         ServiceReply::error("timeout", "Response lost"),
     ]);
@@ -2254,10 +2208,10 @@ fn claimed_job_reconciles_its_draft_after_a_lost_create_response() {
         Service::Git { operation: GitOperation::PushDraftStarter { base, .. } },
         Service::Run { input: Some(body), .. }
     ] if base == "main" && body.contains("\"draft\":true")));
-    let branch = ok(json!({"commit":{"sha":"head-sha","commit":{"message":marker}}}));
+    let branch = ok(json!({"sha":"head-sha","message":marker}));
     let mut retry = Fake::from(vec![
         ok(validated_issue()),
-        text("https://github.com/owner/project.git"),
+        text("https://forge.example/owner/project.git"),
         ok(json!([draft.clone()])),
         branch.clone(),
     ]);
@@ -2266,7 +2220,7 @@ fn claimed_job_reconciles_its_draft_after_a_lost_create_response() {
         identity,
         json!({
             "starter_sha":"head-sha","pr_number":43,"pr_node_id":"pr-43",
-            "pr_url":"https://github.com/owner/project/pull/43"
+            "pr_url":"https://forge.example/owner/project/pull/43"
         })
     );
     assert!(retry.replies.is_empty());
@@ -2274,7 +2228,7 @@ fn claimed_job_reconciles_its_draft_after_a_lost_create_response() {
     draft["body"] = json!("Another job's draft");
     let mut unrelated = Fake::from(vec![
         ok(validated_issue()),
-        text("https://github.com/owner/project.git"),
+        text("https://forge.example/owner/project.git"),
         ok(json!([draft])),
         branch,
     ]);
@@ -2289,8 +2243,8 @@ fn automated_merge_waits_after_pushing_a_rebased_head() {
         ok(merge_issue()),
         ok(merge_pr(false)),
         text("merging"),
-        checks("MERGEABLE", "SUCCESS"),
-        text("https://github.com/owner/project.git"),
+        checks("Mergeable", "Passed"),
+        text("https://forge.example/owner/project.git"),
         text("rebased-head"),
         text("checkpoint"),
     ]);
@@ -2304,7 +2258,7 @@ fn automated_merge_waits_after_pushing_a_rebased_head() {
 #[test]
 fn verified_result_marks_the_tracked_draft_ready_after_its_leased_push() {
     let mut app = app();
-    app.stored.automation.insert(repo().slug(), false);
+    app.state.stored.automation.insert(repo().slug(), false);
     let mut record = merge_record();
     record.status = "completed".into();
     record.request.metadata["pr_number"] = json!(43);
@@ -2313,23 +2267,19 @@ fn verified_result_marks_the_tracked_draft_ready_after_its_leased_push() {
     let mut draft = merge_pr(false);
     draft["draft"] = json!(true);
     let mut updated = draft.clone();
-    updated["head"]["sha"] = json!("verified-head");
+    updated["source"]["sha"] = json!("verified-head");
     let mut host = Fake::from(vec![
         ok(json!([record])),
         text("claimed"),
         ok(validated_issue()),
-        text("https://github.com/owner/project.git"),
+        text("https://forge.example/owner/project.git"),
         ok(draft),
         text("publishing"),
         text("committed"),
         text("verified-head"),
         text("checkpoint"),
         ok(updated),
-        ok(
-            json!({"data":{"markPullRequestReadyForReview":{"pullRequest":{
-                "isDraft":false,"headRefOid":"verified-head"
-            }}}}),
-        ),
+        text("ready"),
         text("published"),
     ]);
     app.automation_tick(&mut host).unwrap();
@@ -2343,7 +2293,75 @@ fn verified_result_marks_the_tracked_draft_ready_after_its_leased_push() {
     ] if expected == "head-sha"
         && details.contains("Closes #42")
         && details.contains("cargo test")
-        && ready.contains("markPullRequestReadyForReview")
+        && ready.contains("verified-head")
         && status == "published"));
+    assert!(host.replies.is_empty());
+}
+
+#[test]
+fn context_reload_preserves_legacy_state_and_rejects_stale_actions() {
+    let mut app = app();
+    let workspace = app.state.context.workspace.clone().unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let state_path = workspace.join("state.json");
+    let association = format!("{}:owner/project:issue-42", workspace.display());
+    let state = json!({
+        "automation": {"owner/project":false},
+        "associations": {(&association):42},
+        "cleanup": [
+            {"repo":{"remote":"origin","owner":"owner","name":"project"},"workspace":workspace,
+             "number":42,"branch":"issue-42","sha":"old-head","base":"main"}
+        ],
+        "remotes": {(workspace.display().to_string()):"origin"}
+    });
+    fs::write(&state_path, state.to_string()).unwrap();
+    let mut context = app.state.context.clone();
+    context.generation = 2;
+    let mut host = Fake::from(vec![
+        text("origin"),
+        text("https://forge.example/owner/project.git"),
+        ok(json!({"default_branch":"main","preferred_base":"main"})),
+        text("main"),
+        ok(json!([])),
+        text("main"),
+    ]);
+    app.reset(context, &mut host).unwrap();
+    assert!(!app.automation_enabled());
+    assert_eq!(app.state.stored.associations[&association], 42);
+    let cleanup = &app.state.stored.cleanup[0];
+    assert_eq!(cleanup.repo, repo());
+    assert_eq!(cleanup.sha, "old-head");
+    assert!(!cleanup.remote_done && !cleanup.local_done);
+
+    let mut unused = Fake::default();
+    app.perform(&mut unused, action("automation_toggle", json!({})))
+        .unwrap();
+    app.perform(&mut unused, action("item:42", json!({})))
+        .unwrap();
+    assert!(unused.requests.is_empty());
+    assert!(!app.automation_enabled());
+    let saved: Value = serde_json::from_slice(&fs::read(state_path).unwrap()).unwrap();
+    assert_eq!(saved["cleanup"][0]["repo"], state["cleanup"][0]["repo"]);
+    assert_eq!(saved["remotes"], state["remotes"]);
+    fs::remove_dir_all(workspace).unwrap();
+}
+
+#[test]
+fn finishing_a_merge_can_recover_after_the_issue_has_closed() {
+    let mut app = app();
+    app.state.stored.automation.insert(repo().scope(), false);
+    let request = merge_record().request;
+    let mut closed = merge_issue();
+    closed["state"] = json!("closed");
+
+    let mut host = Fake::from(vec![ok(closed.clone()), ok(closed)]);
+    let merged = app
+        .prepare_queued_issue(&mut host, request.clone(), Some(Recovery::Merge))
+        .unwrap();
+    assert_eq!(merged.unwrap().key, request.key);
+    let publishing = app
+        .prepare_queued_issue(&mut host, request, Some(Recovery::Publication))
+        .unwrap();
+    assert!(publishing.is_none());
     assert!(host.replies.is_empty());
 }

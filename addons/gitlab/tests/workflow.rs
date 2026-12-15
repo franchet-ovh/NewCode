@@ -116,11 +116,15 @@ impl Fixture {
     }
 
     fn queue_call(&mut self, service: Service) -> ServiceReply {
+        self.queue_call_at(1, service)
+    }
+
+    fn queue_call_at(&mut self, generation: u64, service: Service) -> ServiceReply {
         self.send(Message::request(
             102,
             "gitlab.agents",
             ServiceCall {
-                generation: 1,
+                generation,
                 service,
             },
         ));
@@ -416,4 +420,17 @@ fn failed_pipeline_starts_a_bounded_repair_for_the_tracked_head() {
             .iter()
             .any(|(_, path, _)| path.contains("/merge"))
     );
+}
+
+#[test]
+fn queue_rejects_stale_generation_and_other_addons_services() {
+    let mut fixture = Fixture::new();
+    let stale = fixture.queue_call_at(0, Service::GitlabQueue { cursor: 50 });
+    assert_eq!(stale.code, "github_queue");
+    assert_eq!(stale.result().unwrap_err(), "Workspace changed");
+
+    let foreign = fixture.queue_call(Service::GithubQueue { cursor: 50 });
+    assert_eq!(foreign.code, "github_queue");
+    assert!(foreign.result().is_err());
+    assert!(fixture.writes.is_empty());
 }

@@ -1,8 +1,7 @@
-use crate::{App, Detail, api::string};
+use crate::{App, Detail, Item};
 use focus_addon_sdk::{
     Badge, ButtonRole as B, ButtonStyle, RowLayout as L, TextRole, View, Widget as W,
 };
-use serde_json::Value;
 use std::time::Duration;
 
 fn countdown(remaining: Duration) -> String {
@@ -10,21 +9,14 @@ fn countdown(remaining: Duration) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-fn issue_badges(issue: &Value) -> Vec<Badge> {
-    issue["labels"]
-        .as_array()
-        .into_iter()
+fn issue_badges(issue: &Item) -> Vec<Badge> {
+    issue
+        .labels
+        .iter()
         .flatten()
-        .filter_map(|label| {
-            let text = label["name"].as_str()?.to_owned();
-            let color = label["color"].as_str().and_then(|hex| {
-                if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                    return None;
-                }
-                let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
-                Some([r, g, b])
-            });
-            Some(Badge { text, color })
+        .map(|label| Badge {
+            text: label.name.clone(),
+            color: label.color,
         })
         .collect()
 }
@@ -32,22 +24,27 @@ fn issue_badges(issue: &Value) -> Vec<Badge> {
 impl App {
     pub(crate) fn form_key(&self) -> String {
         let repo = self.repo().map(|r| r.slug()).unwrap_or_default();
-        match &self.detail {
-            Detail::None => format!("{repo}:{}:list", self.pulls),
-            Detail::Item { value, pull } => format!("{repo}:{pull}:{}", value["number"]),
+        match &self.state.detail {
+            Detail::None => format!("{repo}:{}:list", self.state.pulls),
+            Detail::Item { value, pull } => {
+                format!("{repo}:{pull}:{}", value.number.unwrap_or_default())
+            }
             Detail::CreatePr { head, .. } => format!("{repo}:create:{head}"),
         }
     }
 
     pub(crate) fn view(&self, busy: bool) -> View {
+        let identity = self.provider.identity();
         let mut sidebar = Vec::new();
-        if self.context.workspace.is_none() {
-            sidebar.push(W::muted(crate::provider_text(
-                "Open a workspace to see GitHub issues.",
+        if self.state.context.workspace.is_none() {
+            sidebar.push(W::muted(format!(
+                "Open a workspace to see {} issues.",
+                identity.name
             )));
-        } else if self.repos.is_empty() {
-            sidebar.push(W::muted(crate::provider_text(
-                "No GitHub.com remote found in this workspace.",
+        } else if self.state.repos.is_empty() {
+            sidebar.push(W::muted(format!(
+                "No {} remote found in this workspace.",
+                identity.remote_name
             )));
         }
         if let Ok(repo) = self.repo() {
@@ -58,56 +55,58 @@ impl App {
                     label: "Repository".into(),
                     value: repo.remote.clone(),
                     options: self
+                        .state
                         .repos
                         .iter()
                         .map(|r| (r.remote.clone(), format!("{} ({})", r.slug(), r.remote)))
                         .collect(),
                 },
-                W::muted(format!("Branch: {}", self.branch)),
+                W::muted(format!("Branch: {}", self.state.branch)),
                 W::row(
                     L::Wrap,
                     vec![
-                        W::button("issues", "Issues").selected(!self.pulls),
-                        W::button("pulls", crate::provider_text("Pull requests"))
-                            .selected(self.pulls),
+                        W::button("issues", "Issues").selected(!self.state.pulls),
+                        W::button("pulls", identity.reviews_title).selected(self.state.pulls),
                     ],
                 ),
-                W::input("query", "Filter loaded items", &self.query).input_options(
+                W::input("query", "Filter loaded items", &self.state.query).input_options(
                     "Search by title or number…",
                     "Filters the loaded results only.",
                     Some("filter"),
                 ),
             ]);
-            let needle = self.query.to_lowercase();
+            let needle = self.state.query.to_lowercase();
             let items: Vec<_> = self
+                .state
                 .items
                 .iter()
                 .filter(|item| {
-                    self.pulls
-                        || item["number"]
-                            .as_u64()
+                    self.state.pulls
+                        || item
+                            .number
                             .is_none_or(|number| !self.issue_finished(&repo, number))
                 })
                 .filter(|item| {
-                    format!("{} {}", item["number"], string(item, "title"))
+                    format!("{} {}", item.number.unwrap_or_default(), item.title.clone())
                         .to_lowercase()
                         .contains(&needle)
                 })
                 .collect();
             if items.is_empty() && !busy {
-                sidebar.push(W::muted(if self.query.is_empty() {
+                sidebar.push(W::muted(if self.state.query.is_empty() {
                     "No open items in the loaded results."
                 } else {
                     "No matching items. Try another title or number."
                 }));
             }
             for item in items {
-                let number = item["number"].as_u64().unwrap_or_default();
-                let selected = matches!(&self.detail, Detail::Item { value, pull } if *pull == self.pulls && value["number"].as_u64() == Some(number));
-                let current = self.pulls && item["head"]["ref"].as_str() == Some(&self.branch);
+                let number = item.number.unwrap_or_default();
+                let selected = matches!(&self.state.detail, Detail::Item { value, pull } if *pull == self.state.pulls && value.number == Some(number));
+                let current =
+                    self.state.pulls && item.source.branch.as_deref() == Some(&self.state.branch);
                 sidebar.push(W::Button {
                     id: format!("item:{number}"),
-                    label: string(item, "title"),
+                    label: item.title.clone(),
                     enabled: true,
                     style: ButtonStyle {
                         selected,
@@ -115,7 +114,7 @@ impl App {
                             "#{number}{}",
                             if current { " · current branch" } else { "" }
                         ),
-                        badges: if self.pulls {
+                        badges: if self.state.pulls {
                             Vec::new()
                         } else {
                             issue_badges(item)
@@ -124,7 +123,7 @@ impl App {
                     },
                 });
             }
-            if self.more {
+            if self.state.more {
                 sidebar.push(W::button("more", "Load more"));
             }
             sidebar.extend([
@@ -133,7 +132,7 @@ impl App {
                     L::Wrap,
                     vec![
                         W::button("refresh", "Refresh"),
-                        W::button("new_pr", crate::provider_text("Create pull request…"))
+                        W::button("new_pr", format!("Create {}…", identity.review))
                             .styled(B::Primary),
                     ],
                 ),
@@ -154,7 +153,8 @@ impl App {
             let cooldown = self.queue_cooldown_remaining();
             if let Some(remaining) = cooldown {
                 sidebar.push(W::muted(format!(
-                    "GitHub rate limit · retry in {}",
+                    "{} rate limit · retry in {}",
+                    identity.name,
                     countdown(remaining)
                 )));
             }
@@ -164,14 +164,16 @@ impl App {
                 enabled: !busy && self.automation_enabled() && cooldown.is_none(),
                 style: ButtonStyle::default(),
             });
-            sidebar.push(W::muted(crate::provider_text(
-                "See Agents for worktree paths, sessions, and pull requests.",
+            sidebar.push(W::muted(format!(
+                "See Agents for worktree paths, sessions, and {}s.",
+                identity.review
             )));
             let pending = self
+                .state
                 .stored
                 .cleanup
                 .iter()
-                .filter(|i| Some(&i.workspace) == self.context.workspace.as_ref())
+                .filter(|i| Some(&i.workspace) == self.state.context.workspace.as_ref())
                 .count();
             if pending > 0 {
                 sidebar.push(W::status(
@@ -182,49 +184,43 @@ impl App {
             }
         }
         sidebar.push(W::Separator);
-        sidebar.push(W::muted(
-            if self.api.no_gh || crate::provider() == "gitlab" {
-                crate::provider_text("GitHub HTTPS API · OS keyring")
-            } else {
-                "gh login · OS keyring".into()
-            },
-        ));
+        sidebar.push(W::muted(self.provider.connection_label()));
         sidebar.push(W::button("host.credentials", "Manage connection…").styled(B::Quiet));
-        if !self.notice.is_empty() {
+        if !self.state.notice.is_empty() {
             sidebar.push(W::status(
-                crate::provider_text(&self.notice),
-                if self.notice_error {
+                &self.state.notice,
+                if self.state.notice_error {
                     TextRole::Error
                 } else {
                     TextRole::Success
                 },
             ));
         }
-        let base = string(&self.metadata, "_base");
+        let base = self.state.metadata.preferred_base.clone();
         let mut view = View {
-            generation: self.context.generation,
-            title: crate::provider_text("GitHub"),
+            generation: self.state.context.generation,
+            title: identity.name.into(),
             form: self.form_key(),
             sidebar,
             detail: Vec::new(),
             busy,
             reveal_detail: false,
         };
-        match &self.detail {
+        match &self.state.detail {
             Detail::None => (),
             Detail::Item { value, pull } => {
-                let number = value["number"].as_u64().unwrap_or_default();
-                view.title = format!("#{number} {}", string(value, "title"));
+                let number = value.number.unwrap_or_default();
+                view.title = format!("#{number} {}", value.title);
                 view.detail.extend([
                     W::muted(self.repo().map(|r| r.slug()).unwrap_or_default()),
                     W::row(
                         L::Wrap,
                         vec![
-                            W::status(string(value, "state"), TextRole::Success),
-                            W::muted(format!("Opened by {}", string(&value["user"], "login"))),
+                            W::status(&value.state, TextRole::Success),
+                            W::muted(format!("Opened by {}", value.author)),
                             W::Link {
-                                label: crate::provider_text("Open on GitHub"),
-                                url: string(value, "html_url"),
+                                label: format!("Open on {}", identity.name),
+                                url: value.url.clone().unwrap_or_default(),
                             },
                         ],
                     ),
@@ -233,7 +229,7 @@ impl App {
                         vec![
                             W::heading("About this item"),
                             W::Markdown {
-                                text: string(value, "body"),
+                                text: value.body.clone().unwrap_or_default(),
                             },
                         ],
                     ),
@@ -243,9 +239,9 @@ impl App {
                         W::heading("Review & merge"),
                         W::muted(format!(
                             "{} → {} · head {}",
-                            string(&value["head"], "ref"),
-                            string(&value["base"], "ref"),
-                            string(&value["head"], "sha")
+                            value.source.branch.as_deref().unwrap_or_default(),
+                            value.target.branch.as_deref().unwrap_or_default(),
+                            value.source.sha.as_deref().unwrap_or_default()
                         )),
                         W::Checkbox {
                             id: "delete".into(),
@@ -253,14 +249,16 @@ impl App {
                             checked: false,
                         },
                     ];
-                    if self.metadata["delete_branch_on_merge"].as_bool() == Some(true) {
-                        review.push(W::muted(crate::provider_text("GitHub also has automatic branch deletion enabled for this repository.")));
+                    if self.state.metadata.deletes_merged_branches {
+                        review.push(W::muted(format!(
+                            "{} also has automatic branch deletion enabled for this repository.",
+                            identity.name
+                        )));
                     }
                     review.push(W::Button {
                         id: "merge".into(),
                         label: "Auto-merge (squash)".into(),
-                        enabled: value["state"].as_str() == Some("open")
-                            && value["draft"].as_bool() != Some(true),
+                        enabled: value.is_open() && value.draft != Some(true),
                         style: focus_addon_sdk::ButtonStyle {
                             role: B::Primary,
                             ..Default::default()
@@ -293,7 +291,7 @@ impl App {
                 }
             }
             Detail::CreatePr { head, title, body } => {
-                view.title = crate::provider_text("Create pull request");
+                view.title = format!("Create {}", identity.review);
                 let remote = self
                     .repo()
                     .map(|r| format!("{} ({})", r.remote, r.slug()))
@@ -321,11 +319,8 @@ impl App {
                                 ..Default::default()
                             },
                         },
-                        W::button(
-                            "create_pr",
-                            crate::provider_text("Push & create pull request"),
-                        )
-                        .styled(B::Primary),
+                        W::button("create_pr", format!("Push & create {}", identity.review))
+                            .styled(B::Primary),
                     ],
                 ));
             }
@@ -334,10 +329,10 @@ impl App {
             if busy {
                 view.detail.insert(0, W::muted("Working…"));
             }
-            if !self.notice.is_empty() {
+            if !self.state.notice.is_empty() {
                 view.detail.push(W::status(
-                    crate::provider_text(&self.notice),
-                    if self.notice_error {
+                    &self.state.notice,
+                    if self.state.notice_error {
                         TextRole::Error
                     } else {
                         TextRole::Success
@@ -345,7 +340,7 @@ impl App {
                 ));
             }
         }
-        if let Some(draft) = self.drafts.get(&view.form) {
+        if let Some(draft) = self.state.drafts.get(&view.form) {
             restore_draft(&mut view.detail, draft);
         }
         view

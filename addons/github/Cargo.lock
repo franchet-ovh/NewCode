@@ -23,9 +23,11 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 name = "focus-addon-github"
 version = "0.8.4"
 dependencies = [
+ "focus-addon-sdk",
  "focus-ci-cd-addon",
  "serde_json",
  "toml",
+ "url",
 ]
 
 [[package]]
@@ -44,7 +46,6 @@ dependencies = [
  "focus-addon-sdk",
  "serde",
  "serde_json",
- "url",
 ]
 
 [[package]]
