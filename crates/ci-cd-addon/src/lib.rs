@@ -2,6 +2,7 @@ mod api;
 mod assistant;
 mod automation;
 mod automation_lifecycle;
+mod github;
 mod gitlab;
 mod issue_workflow;
 #[cfg(test)]
@@ -87,34 +88,12 @@ fn parse_remote(remote: &str, url: &str) -> Option<Repo> {
             name,
         });
     }
-    let path = if let Some(path) = url.strip_prefix("git@github.com:") {
-        path.to_owned()
-    } else {
-        let parsed = url::Url::parse(url).ok()?;
-        if parsed.host_str()? != "github.com" || !matches!(parsed.scheme(), "https" | "ssh") {
-            return None;
-        }
-        parsed.path().trim_start_matches('/').to_owned()
-    };
-    let path = path.trim_end_matches('/').trim_end_matches(".git");
-    let (owner, name) = path.split_once('/')?;
-    if owner.is_empty()
-        || name.is_empty()
-        || name.contains('/')
-        || !owner
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-    {
-        return None;
-    }
+    let (owner, name) = github::project_path(url)?;
     Some(Repo {
         remote: remote.into(),
         instance: String::new(),
-        owner: owner.into(),
-        name: name.into(),
+        owner,
+        name,
     })
 }
 
@@ -495,8 +474,16 @@ impl App {
     }
 }
 
-pub fn run(gitlab: bool) -> Result<(), String> {
-    if gitlab {
+/// The CI/CD provider served by the addon process.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Provider {
+    GitHub,
+    GitLab,
+}
+
+/// Serve the selected provider over the editor's addon protocol on stdin and stdout.
+pub fn run(selected_provider: Provider) -> Result<(), String> {
+    if selected_provider == Provider::GitLab {
         let origin = gitlab::configured_origin()?;
         GITLAB_ORIGIN
             .set(origin)

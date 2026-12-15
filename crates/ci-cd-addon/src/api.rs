@@ -30,59 +30,7 @@ impl Api {
         if crate::provider() == "gitlab" {
             return crate::gitlab::request(host, generation, method, endpoint, body);
         }
-        let mut reply = None;
-        if !self.no_gh {
-            let mut args = vec![
-                "api".into(),
-                "--hostname".into(),
-                "github.com".into(),
-                "--method".into(),
-                method.into(),
-                endpoint.into(),
-            ];
-            if body.is_some() {
-                args.extend(["--input".into(), "-".into()]);
-            }
-            let result = host.service(
-                generation,
-                Service::Run {
-                    program: "gh".into(),
-                    args,
-                    input: body.as_ref().map(Value::to_string),
-                    credential: true,
-                },
-            )?;
-            if result.code == "missing_tool" {
-                self.no_gh = true;
-            } else {
-                reply = Some(result);
-            }
-        }
-        let reply = match reply {
-            Some(reply) => reply,
-            None => host.service(
-                generation,
-                Service::Http {
-                    method: method.into(),
-                    url: format!(
-                        "https://api.github.com/{}",
-                        endpoint.trim_start_matches('/')
-                    ),
-                    body,
-                    credential: true,
-                },
-            )?,
-        };
-        let text = reply.result()?;
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        let value: Value =
-            serde_json::from_str(&text).map_err(|_| "GitHub returned an invalid response")?;
-        if let Some(errors) = value.get("errors") {
-            return Err(format!("GitHub: {errors}"));
-        }
-        Ok(value)
+        crate::github::request(host, generation, method, endpoint, body, &mut self.no_gh)
     }
     pub fn graphql(
         &mut self,

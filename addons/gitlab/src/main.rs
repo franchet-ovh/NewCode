@@ -8,7 +8,7 @@ fn main() {
         println!("focus-addon-gitlab {}", ADDON_BUILD_VERSION);
         return;
     }
-    if let Err(error) = focus_addon_github::run(true) {
+    if let Err(error) = focus_ci_cd_addon::run(focus_ci_cd_addon::Provider::GitLab) {
         eprintln!("GitLab addon stopped: {error}");
         std::process::exit(1);
     }
