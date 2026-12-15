@@ -248,3 +248,43 @@ fn unattended_planning_turns_questions_into_a_needs_input_result() {
     assert_eq!(result.status, "needs_input");
     assert!(result.summary.contains("Which platform?"));
 }
+
+#[test]
+fn usage_uses_latest_turn_total_without_recounting_resumed_thread() {
+    let event = |id, total, last, output| {
+        json!({"turnId":id, "tokenUsage":{
+            "total":{"inputTokens":total, "outputTokens":output},
+            "last":{"inputTokens":last, "outputTokens":0}
+        }})
+    };
+    let mut usage = TurnUsage::default();
+    let first = event("turn-2", 112, 12, Some(20));
+    assert!(
+        usage
+            .update(&event("turn-1", 100, 8, Some(20)), Some("turn-2"))
+            .is_none()
+    );
+    let snapshot = usage.update(&first, Some("turn-2")).unwrap();
+    assert_eq!(snapshot.id.as_deref(), Some("turn-2"));
+    assert_eq!(snapshot.tokens.input_tokens, Some(12));
+    assert_eq!(snapshot.tokens.output_tokens, Some(0));
+    assert!(usage.update(&first, Some("turn-2")).is_none());
+    let final_snapshot = usage
+        .update(&event("turn-2", 140, 28, Some(23)), Some("turn-2"))
+        .unwrap();
+    assert_eq!(final_snapshot.tokens.input_tokens, Some(40));
+    assert_eq!(final_snapshot.tokens.output_tokens, Some(3));
+    assert_eq!(usage.latest_for("turn-2"), Some(final_snapshot.tokens));
+
+    usage.update(&event("turn-2", 5, 0, Some(1)), Some("turn-2"));
+    let after_reset = usage
+        .update(&event("turn-2", 12, 7, Some(2)), Some("turn-2"))
+        .unwrap();
+    assert_eq!(after_reset.tokens.input_tokens, Some(47));
+    assert_eq!(after_reset.tokens.output_tokens, Some(4));
+
+    let next = usage.update(&event("turn-3", 150, 10, None), Some("turn-3"));
+    let next = next.unwrap().tokens;
+    assert_eq!(next.input_tokens, Some(10));
+    assert_eq!(next.output_tokens, None);
+}

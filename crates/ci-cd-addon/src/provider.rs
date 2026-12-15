@@ -213,6 +213,7 @@ pub struct FailedCheck {
 }
 
 pub struct Capabilities {
+    pub publish_issue_usage: bool,
     pub prepare_draft: bool,
     pub require_same_repository_review: bool,
     pub recheck_before_publication: bool,
@@ -406,6 +407,17 @@ pub trait Provider {
         issue: u64,
         body: &str,
     ) -> ProviderResult<Comment>;
+
+    fn edit_comment(
+        &mut self,
+        _: &mut Request,
+        _: &Repo,
+        _: u64,
+        _: u64,
+        _: &str,
+    ) -> ProviderResult<()> {
+        Err("Editing comments is unavailable".into())
+    }
 
     fn checks(
         &mut self,

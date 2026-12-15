@@ -91,7 +91,9 @@ pub(crate) struct EditorApp {
     status: String,
     sidebar_mode: SidebarMode,
     mobile: mobile::MobileState,
+    // The active layout is fixed for all rendering passes of a frame.
     panels: bool,
+    panels_launch_override: bool,
     git_ui: crate::git_ui::GitUi,
     addons: crate::addons::Addons,
     updates: crate::updates::Updates,
@@ -176,6 +178,7 @@ impl EditorApp {
         addons.suppressed = arguments.disabled_addons.clone();
         addons.apply_settings(&settings.addon_enabled, &settings.addon_state);
         addons.enable_update_checks();
+        let panels = arguments.panels || settings.layout == crate::settings::Layout::Panels;
         let mut app = Self {
             indentation: indentation::State::load(),
             navigation: Default::default(),
@@ -211,7 +214,8 @@ impl EditorApp {
             status: "Ready".into(),
             sidebar_mode: SidebarMode::Explorer,
             mobile: Default::default(),
-            panels: arguments.panels,
+            panels,
+            panels_launch_override: arguments.panels,
             git_ui: crate::git_ui::GitUi::default(),
             addons,
             updates: crate::updates::Updates::new(),
@@ -267,8 +271,11 @@ impl EditorApp {
 
     pub(crate) fn render(&mut self, root: &mut egui::Ui) {
         let context = root.ctx().clone();
-        self.indentation_dialog(&context);
         let ctx = &context;
+        if ctx.current_pass_index() == 0 {
+            self.apply_workspace_layout(ctx);
+        }
+        self.indentation_dialog(ctx);
         if let Some((purpose, path)) = crate::file_picker::take(ctx) {
             match purpose {
                 crate::file_picker::Purpose::Workspace => self.request_workspace(path),
@@ -384,6 +391,7 @@ impl EditorApp {
 }
 impl eframe::App for EditorApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.apply_workspace_layout(ctx);
         let compact = self.single_panel_layout(
             raw.screen_rect
                 .unwrap_or_else(|| ctx.viewport_rect())

@@ -1,7 +1,10 @@
 //! Sidebar shell, activity routing, and the shared Settings panel.
 
 use super::{EditorApp, SidebarMode};
-use crate::ui_theme::{self as theme, Icon};
+use crate::{
+    settings::Layout,
+    ui_theme::{self as theme, Icon},
+};
 use eframe::egui;
 
 impl EditorApp {
@@ -68,6 +71,38 @@ impl EditorApp {
                 }
             });
             theme::card(ui, |ui| {
+                ui.label(egui::RichText::new("Layout").strong());
+                let current = if self.panels {
+                    Layout::Panels
+                } else {
+                    Layout::Normal
+                };
+                let mut selected = current;
+                ui.scope(|ui| {
+                    ui.spacing_mut().interact_size.y = control_height;
+                    egui::ComboBox::from_id_salt("settings_layout")
+                        .width(ui.available_width())
+                        .truncate()
+                        .selected_text(current.label())
+                        .show_ui(ui, |ui| {
+                            for layout in [Layout::Normal, Layout::Panels] {
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), control_height],
+                                        egui::Button::selectable(current == layout, layout.label()),
+                                    )
+                                    .clicked()
+                                {
+                                    selected = layout;
+                                }
+                            }
+                        });
+                });
+                if selected != current {
+                    self.select_layout(ui.ctx(), selected);
+                }
+            });
+            theme::card(ui, |ui| {
                 ui.label(egui::RichText::new("Editor").strong());
                 if ui
                     .add_sized(
@@ -80,6 +115,18 @@ impl EditorApp {
                 }
             });
         });
+    }
+
+    pub(super) fn select_layout(&mut self, ctx: &egui::Context, layout: Layout) {
+        self.settings.layout = layout;
+        self.panels_launch_override = false;
+        if let Err(error) = self.save_settings_result() {
+            log::warn!("Workspace settings write failed: {error}");
+            self.status = format!("Could not save layout: {error}");
+        } else if self.settings.workspace.is_some() {
+            self.status = "Workspace layout saved".into();
+        }
+        ctx.request_repaint();
     }
 
     pub(super) fn sidebar_content(&mut self, ui: &mut egui::Ui) {

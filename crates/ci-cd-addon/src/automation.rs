@@ -387,7 +387,12 @@ impl App {
         Ok(json!({"starter_sha":starter,"pr_number":pr.number,"pr_node_id":pr.id,"pr_url":pr.url}))
     }
 
-    fn publish_agent(&mut self, host: &mut impl Host, record: &AgentRecord) -> Result<(), String> {
+    fn publish_agent(
+        &mut self,
+        host: &mut impl Host,
+        record: &AgentRecord,
+        jobs: &[AgentRecord],
+    ) -> Result<(), String> {
         if record.request.metadata["rebase_repair_pending"] == true {
             let mut request = record.request.clone();
             request.retry = true;
@@ -532,6 +537,7 @@ impl App {
                 pulls.items.into_iter().next()
             };
             if let Some(pr) = pr {
+                self.publish_issue_usage(host, record, jobs)?;
                 return self.agent_update(
                     host,
                     record,
@@ -542,6 +548,7 @@ impl App {
             }
             None
         };
+        self.publish_issue_usage(host, record, jobs)?;
         self.agent_update(
             host,
             record,
@@ -808,7 +815,7 @@ impl App {
             let result = if record.request.metadata["phase"] == "plan" {
                 self.publish_plan(host, record)
             } else {
-                self.publish_agent(host, record)
+                self.publish_agent(host, record, &jobs)
             };
             if let Err(error) = result {
                 eprintln!(
@@ -850,7 +857,12 @@ impl App {
                     Some("implementation" | "manual")
                 )
         }) {
-            match self.monitor_agent(host, record, !publication_pending && enabled && slots > 0) {
+            match self.monitor_agent(
+                host,
+                record,
+                !publication_pending && enabled && slots > 0,
+                queue_jobs,
+            ) {
                 Ok(true) => {
                     slots -= 1;
                 }

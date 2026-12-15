@@ -20,6 +20,7 @@ const IDENTITY: Identity = Identity {
 };
 
 const CAPABILITIES: Capabilities = Capabilities {
+    publish_issue_usage: false,
     prepare_draft: false,
     require_same_repository_review: true,
     recheck_before_publication: true,

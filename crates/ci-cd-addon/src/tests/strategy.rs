@@ -58,6 +58,7 @@ impl Provider for Strategy {
 
     fn capabilities(&self) -> &Capabilities {
         &Capabilities {
+            publish_issue_usage: true,
             prepare_draft: true,
             require_same_repository_review: false,
             recheck_before_publication: false,
@@ -254,6 +255,22 @@ impl Provider for Strategy {
         body: &str,
     ) -> ProviderResult<Comment> {
         decode(&invoke(cx, &["post_comment"], Some(json!({"body":body})))?)
+    }
+
+    fn edit_comment(
+        &mut self,
+        cx: &mut Request,
+        _: &Repo,
+        _: u64,
+        comment: u64,
+        body: &str,
+    ) -> ProviderResult<()> {
+        invoke(
+            cx,
+            &["edit_comment", &comment.to_string()],
+            Some(json!({"body":body})),
+        )?;
+        Ok(())
     }
 
     fn checks(&mut self, cx: &mut Request, _: &Repo, _: &Item) -> ProviderResult<CheckReport> {

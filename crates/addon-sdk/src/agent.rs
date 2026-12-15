@@ -116,6 +116,10 @@ pub struct AgentRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<AgentFailure>,
     pub result: Option<AgentResult>,
+    /// Usage grouped by worker attempt and keyed by session and provider turn or message ID.
+    /// An empty attempt has unknown usage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage_attempts: Vec<BTreeMap<String, AgentTokenUsage>>,
     pub pr_url: Option<String>,
     #[serde(default)]
     pub tree_fingerprint: Option<String>,
@@ -231,8 +235,45 @@ pub struct AgentWorkerInput {
     pub session: AssistantSession,
 }
 
+/// Provider-reported counts. A missing count means unavailable, including for older harnesses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTokenUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+impl AgentTokenUsage {
+    pub fn from_counts(input: &Value, output: &Value) -> Self {
+        Self {
+            input_tokens: input.as_u64(),
+            output_tokens: output.as_u64(),
+        }
+    }
+
+    pub fn display(self) -> String {
+        let count = |value: Option<u64>| {
+            value.map_or_else(|| "unavailable".into(), |value| value.to_string())
+        };
+        format!(
+            "Input tokens: {} · Output tokens: {}",
+            count(self.input_tokens),
+            count(self.output_tokens)
+        )
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentUsageSnapshot {
+    /// Provider turn or message ID. Absent for harnesses that report one snapshot per process.
+    pub id: Option<String>,
+    pub tokens: AgentTokenUsage,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AgentWorkerEvent {
+    /// Harness-supplied snapshot. A newer event for the same ID replaces the previous count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<AgentUsageSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,
     pub message: Option<String>,

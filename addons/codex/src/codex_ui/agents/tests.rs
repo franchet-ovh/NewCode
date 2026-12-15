@@ -154,6 +154,15 @@ fn background_turn_uses_the_connected_server_and_only_interrupts_its_own_turn() 
             &json!({"id":start["id"],"result":{"turn":{"id":"background-turn"}}})
         )
     );
+    for turn in ["old-turn", "background-turn"] {
+        assert!(ui.handle_agent_event(&json!({
+            "method":"thread/tokenUsage/updated",
+            "params":{"threadId":"background","turnId":turn,"tokenUsage":{
+                "total":{"inputTokens":15,"outputTokens":5},
+                "last":{"inputTokens":8,"outputTokens":0}
+            }}
+        })));
+    }
     let update = ui
         .agent_session(
             "job".into(),
@@ -164,6 +173,11 @@ fn background_turn_uses_the_connected_server_and_only_interrupts_its_own_turn() 
         )
         .unwrap();
     assert_eq!(update.events[0].session_id.as_deref(), Some("background"));
+    let usage = update.events[1].usage.as_ref().unwrap();
+    assert_eq!(usage.id.as_deref(), Some("background-turn"));
+    assert_eq!(usage.tokens.input_tokens, Some(8));
+    assert_eq!(usage.tokens.output_tokens, Some(0));
+    assert_eq!(update.events.len(), 2);
     ui.agent_session(
         "job".into(),
         AgentSessionCommand::Cancel,

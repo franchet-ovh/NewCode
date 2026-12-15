@@ -1,4 +1,7 @@
-use crate::{editor::persistence::restore_open_files, settings::Settings};
+use crate::{
+    editor::persistence::restore_open_files,
+    settings::{Layout, Settings},
+};
 
 #[test]
 fn restores_order_active_file_and_skips_missing_files() {
@@ -27,6 +30,7 @@ fn restores_order_active_file_and_skips_missing_files() {
     assert!(restore_open_files(&settings).0.is_empty());
     let old: Settings = toml::from_str("").unwrap();
     assert!(restore_open_files(&old).0.is_empty());
+    assert_eq!(old.layout, Layout::Normal);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -102,6 +106,11 @@ fn workspace_switch_restores_state_and_handles_unsaved_choices() {
             open_files: vec![file.clone()],
             active_file: Some(file.clone()),
             explorer_width: width,
+            layout: if enabled {
+                Layout::Normal
+            } else {
+                Layout::Panels
+            },
             appearance: if enabled {
                 Appearance::Dark
             } else {
@@ -121,15 +130,20 @@ fn workspace_switch_restores_state_and_handles_unsaved_choices() {
     let ctx = eframe::egui::Context::default();
     let mut app = super::test_app();
     app.dirty = false;
+    app.select_layout(&ctx, Layout::Panels);
+    app.apply_workspace_layout(&ctx);
+    assert!(app.panels);
     app.select_appearance(&ctx, Appearance::Linen);
     assert_eq!(
         ui_theme::current(&ctx).colors.editor,
         eframe::egui::Color32::from_rgb(255, 254, 250)
     );
+    app.panels_launch_override = true;
     app.request_workspace(a.clone());
     app.resolve_workspace_switch(CloseChoice::Discard, &ctx);
     assert_eq!(app.open_files, std::slice::from_ref(&file_a));
     assert_eq!(app.buffer, "a disk");
+    assert_eq!(app.settings.layout, Layout::Panels);
     assert_eq!(app.settings.appearance, Appearance::Light);
     app.select_appearance(&ctx, Appearance::Glacier);
     assert!(!app.settings.addon_enabled["codex"]);
@@ -157,6 +171,13 @@ fn workspace_switch_restores_state_and_handles_unsaved_choices() {
     assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "edited a");
     assert_eq!(app.open_files, std::slice::from_ref(&file_b));
     assert_eq!(app.buffer, "b disk");
+    assert_eq!(app.settings.layout, Layout::Normal);
+    app.apply_workspace_layout(&ctx);
+    assert!(app.panels);
+    app.select_layout(&ctx, Layout::Normal);
+    app.apply_workspace_layout(&ctx);
+    assert!(!app.panels);
+    assert!(!app.panels_launch_override);
     assert!(app.settings.addon_enabled["codex"]);
     assert_eq!(app.settings.explorer_width, 360.0);
     assert!(ctx.global_style().visuals.dark_mode);
@@ -169,6 +190,8 @@ fn workspace_switch_restores_state_and_handles_unsaved_choices() {
     app.request_workspace(a.clone());
     app.resolve_workspace_switch(CloseChoice::Discard, &ctx);
     assert_eq!(app.buffer, "edited a");
+    app.apply_workspace_layout(&ctx);
+    assert!(app.panels);
     assert!(app.sidebar_mode == super::SidebarMode::Settings);
     assert_eq!(app.settings.explorer_width, 250.0);
     assert_eq!(app.settings.appearance, Appearance::Glacier);
@@ -182,6 +205,9 @@ fn workspace_switch_restores_state_and_handles_unsaved_choices() {
     app.request_workspace(b);
     app.resolve_workspace_switch(CloseChoice::Discard, &ctx);
     assert_eq!(app.buffer, "b disk");
+    assert_eq!(app.settings.layout, Layout::Normal);
+    app.apply_workspace_layout(&ctx);
+    assert!(!app.panels);
     assert_eq!(app.open_files, [file_b]);
     assert_eq!(app.settings.appearance, Appearance::Linen);
     assert_eq!(

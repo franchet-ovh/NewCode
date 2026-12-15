@@ -1,6 +1,6 @@
 //! Background turns on the foreground addon's initialized App Server.
 use super::{AppServer, CodexUi, LaunchSecurity};
-use crate::agent_worker::{naming_diagnostic, request_session_name};
+use crate::agent_worker::{TurnUsage, naming_diagnostic, request_session_name};
 use focus_addon_sdk::{
     AgentRecoveryStatus, AgentResult, AgentSessionCommand, AgentSessionUpdate, AgentWorkerEvent,
     AgentWorkerInput,
@@ -17,6 +17,7 @@ pub(super) struct Job {
     naming_thread: bool,
     thread: Option<String>,
     turn: Option<String>,
+    usage: TurnUsage,
     text: String,
     update: AgentSessionUpdate,
     cancelled: bool,
@@ -138,6 +139,7 @@ impl CodexUi {
                         naming_thread: false,
                         thread: None,
                         turn: None,
+                        usage: TurnUsage::default(),
                         text: String::new(),
                         update: Default::default(),
                         cancelled: false,
@@ -511,6 +513,14 @@ impl Job {
                 self.turn = params["turn"]["id"].as_str().map(str::to_owned);
                 if self.cancelled {
                     self.interrupt(server);
+                }
+            }
+            "thread/tokenUsage/updated" => {
+                if let Some(usage) = self.usage.update(params, self.turn.as_deref()) {
+                    self.update.events.push(AgentWorkerEvent {
+                        usage: Some(usage),
+                        ..Default::default()
+                    });
                 }
             }
             "item/completed" => {

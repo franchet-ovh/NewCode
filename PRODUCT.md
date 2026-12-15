@@ -14,7 +14,7 @@ Editor dropdowns and context menus use flat, full-width rows with aligned labels
 
 ## Opt-in workspace panels
 
-Launch with `focus-editor --panels [WORKSPACE]` or `focus-editor --browser --panels [WORKSPACE]` to try the workspace panels for one launch. Ordinary launches use the existing desktop and compact layouts.
+In native and browser sessions, **Settings → Layout** switches between **Normal** and **Panels** and stays open after switching. The choice is saved per workspace and is session-local when no workspace is open. Normal is the default and uses the responsive compact layout on narrow screens. Launching with `--panels` temporarily overrides saved choices until the user changes Layout. The session then follows each workspace’s saved choice.
 
 The persistent left icon rail opens one full workspace view at a time. It includes Editor, Explorer, Search, Source Control, Bottom Panel, IA Harness, Addon Manager, Settings, and enabled addons with a visible panel. IA Harness opens the workspace's configured harness and links to Addon Manager when it is unavailable. Bottom Panel opens its most recent Terminal, Logs, or Problems tab. Dev Container Show logs selects Logs and its source. Source Control opens comparisons within its view.
 

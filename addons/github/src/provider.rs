@@ -20,6 +20,7 @@ const IDENTITY: Identity = Identity {
 };
 
 const CAPABILITIES: Capabilities = Capabilities {
+    publish_issue_usage: true,
     prepare_draft: true,
     require_same_repository_review: false,
     recheck_before_publication: false,
@@ -634,6 +635,23 @@ impl Provider for GitHub {
             Some(json!({"body":body})),
         )?;
         Ok(comment(&value))
+    }
+
+    fn edit_comment(
+        &mut self,
+        cx: &mut Request,
+        repo: &Repo,
+        _: u64,
+        comment: u64,
+        body: &str,
+    ) -> ProviderResult<()> {
+        self.request(
+            cx,
+            "PATCH",
+            &format!("{}/issues/comments/{comment}", repository_path(repo)),
+            Some(json!({"body":body})),
+        )?;
+        Ok(())
     }
 
     fn checks(

@@ -53,6 +53,7 @@ pub(super) fn test_app() -> EditorApp {
         sidebar_mode: SidebarMode::Explorer,
         mobile: Default::default(),
         panels: false,
+        panels_launch_override: false,
         git_ui: crate::git_ui::GitUi::default(),
         addons: crate::addons::Addons::default(),
         updates: Default::default(),

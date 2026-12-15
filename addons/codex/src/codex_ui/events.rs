@@ -102,6 +102,7 @@ impl CodexUi {
             "thread/tokenUsage/updated" => {
                 if params.get("threadId").and_then(Value::as_str) == self.thread_id.as_deref() {
                     self.token_usage = params.get("tokenUsage").cloned().unwrap_or(Value::Null);
+                    self.turn_usage.update(&params, self.turn_id.as_deref());
                 }
             }
             "item/reasoning/summaryPartAdded" => self.add_reasoning_part(&params),
@@ -123,7 +124,12 @@ impl CodexUi {
                 self.complete_plan_turn(&params);
                 self.finish_reasoning();
                 self.busy = false;
-                self.turn_id = None;
+                let turn_id = self.turn_id.take();
+                let usage = params["turn"]["id"]
+                    .as_str()
+                    .or(turn_id.as_deref())
+                    .and_then(|id| self.turn_usage.latest_for(id));
+                self.turn_usage = Default::default();
                 self.status = "Ready".into();
                 let status = params
                     .pointer("/turn/status")
@@ -143,7 +149,11 @@ impl CodexUi {
                     }
                     _ => "Completed !",
                 };
-                self.messages.push(Message::new("Status", marker.into()));
+                let status = usage.map_or_else(
+                    || marker.into(),
+                    |usage| format!("{marker} · {}", usage.display()),
+                );
+                self.messages.push(Message::new("Status", status));
                 if let Some(error) = params
                     .pointer("/turn/error/message")
                     .and_then(Value::as_str)

@@ -660,7 +660,7 @@ fn opt_in_panels_switch_from_the_rail_and_retain_the_view_across_resize() {
     let ctx = egui::Context::default();
     crate::ui_theme::apply(&ctx, crate::ui_theme::Appearance::Light);
     let mut app = test_app();
-    app.panels = true;
+    app.settings.layout = crate::settings::Layout::Panels;
     let desktop = egui::vec2(1280.0, 800.0);
     let phone = egui::vec2(390.0, 700.0);
     let draft = app.buffer.clone();
@@ -703,4 +703,110 @@ fn opt_in_panels_switch_from_the_rail_and_retain_the_view_across_resize() {
     assert!(text_position(&output, "println!").is_some());
     assert_eq!(app.buffer, draft);
     assert!(app.dirty);
+}
+
+#[test]
+fn settings_layout_switches_both_ways_and_keeps_settings_open() {
+    use crate::settings::{Layout, Settings};
+    for size in [egui::vec2(1280.0, 800.0), egui::vec2(390.0, 844.0)] {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        crate::ui_theme::apply(&ctx, crate::ui_theme::Appearance::Light);
+        let mut app = test_app();
+        app.settings.workspace = Some(directory.path().to_path_buf());
+        let settings_path = directory.path().join("settings.toml");
+        app.settings_path = settings_path.clone();
+        let buffer = app.buffer.clone();
+        let tabs = app.open_files.clone();
+        app.select_mobile_panel(MobilePanel::Settings, &ctx);
+        for (current, next) in [
+            (Layout::Normal, Layout::Panels),
+            (Layout::Panels, Layout::Normal),
+        ] {
+            let output = frame(&mut app, &ctx, size, vec![]);
+            click_at_size(
+                &mut app,
+                &ctx,
+                size,
+                text_position(&output, current.label()).unwrap(),
+            );
+            frame(&mut app, &ctx, size, vec![]);
+            let output = frame(&mut app, &ctx, size, vec![]);
+            let option = output
+                .shapes
+                .iter()
+                .find_map(|clipped| {
+                    let egui::Shape::Text(shape) = &clipped.shape else {
+                        return None;
+                    };
+                    let pos = shape.pos + shape.galley.size() * 0.5;
+                    (shape.galley.job.text == next.label() && clipped.clip_rect.contains(pos))
+                        .then_some(pos)
+                })
+                .unwrap();
+            click_at_size(&mut app, &ctx, size, option);
+            assert_eq!(app.settings.layout, next);
+            assert_eq!(app.panels, current == Layout::Panels);
+            let output = frame(&mut app, &ctx, size, vec![]);
+            assert_eq!(app.panels, next == Layout::Panels);
+            assert_eq!(app.mobile.was_compact, is_compact(size.x) || app.panels);
+            assert!(app.sidebar_mode == super::SidebarMode::Settings);
+            assert!(text_position(&output, "Layout").is_some());
+            assert!(text_position(&output, next.label()).is_some());
+            assert_eq!(app.buffer, buffer);
+            assert_eq!(app.open_files, tabs);
+            assert!(app.dirty);
+            if next == Layout::Panels {
+                let reopened: Settings =
+                    toml::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+                assert_eq!(reopened.layout, next);
+                app.settings_path = directory.path().to_path_buf();
+            } else {
+                assert!(app.status.starts_with("Could not save layout"));
+            }
+        }
+    }
+}
+
+#[test]
+fn switching_single_pane_layouts_clears_input_before_routing() {
+    use crate::{editor::terminal_input, settings::Layout};
+    let size = egui::vec2(390.0, 844.0);
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    let ctx = egui::Context::default();
+    crate::ui_theme::apply(&ctx, crate::ui_theme::Appearance::Light);
+    let mut app = test_app();
+    let terminal_session =
+        crate::terminal::Terminal::spawn("exec /bin/cat", None, ctx.clone()).unwrap();
+    let pid = terminal_session.process_id();
+    app.terminals.push(Ok(terminal_session));
+    app.select_mobile_panel(MobilePanel::Terminal, &ctx);
+    frame(&mut app, &ctx, size, vec![]);
+    let terminal = terminal_input::terminal_id();
+    let focused = egui::Id::new("old_terminal_widget");
+    for layout in [Layout::Panels, Layout::Normal] {
+        assert!(app.mobile.was_compact);
+        ctx.memory_mut(|memory| memory.request_focus(focused));
+        ctx.data_mut(|data| {
+            data.insert_temp(terminal.with("widget"), focused);
+            data.insert_temp(terminal.with("rect"), rect);
+        });
+        app.mobile.drawer_open = layout == Layout::Normal;
+        app.select_layout(&ctx, layout);
+        let mut raw = egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![egui::Event::Text("keep in host".into())],
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        assert!(app.single_panel_layout(size.x));
+        assert!(!app.mobile.drawer_open);
+        assert!(
+            matches!(raw.events.as_slice(), [egui::Event::Text(text)] if text == "keep in host")
+        );
+        assert_eq!(app.terminals[0].as_ref().unwrap().process_id(), pid);
+        assert_eq!(app.mobile.panel, Some(MobilePanel::Terminal));
+        assert!(!ctx.memory(|memory| memory.has_focus(focused)));
+        assert!(ctx.data(|data| data.get_temp::<egui::Rect>(terminal.with("rect")).is_none()));
+    }
 }

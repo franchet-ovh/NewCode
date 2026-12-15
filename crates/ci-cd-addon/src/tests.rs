@@ -582,6 +582,7 @@ fn agent_record(status: &str) -> focus_addon_sdk::AgentRecord {
         diagnostic: None,
         failure: None,
         pr_url: None,
+        usage_attempts: vec![],
         tree_fingerprint: None,
         result: Some(focus_addon_sdk::AgentResult {
             status: "ready".into(),
@@ -775,6 +776,8 @@ fn completed_agent_pushes_before_creating_a_non_draft_pr() {
         ok(queued_issue()),
         text("https://forge.example/owner/project.git"),
         ok(json!([])),
+        ok(json!([])),
+        ok(json!({"id": 20})),
         text("publishing"),
         text("committed"),
         text("pushed"),
@@ -802,7 +805,17 @@ fn completed_agent_pushes_before_creating_a_non_draft_pr() {
             |r| matches!(r,Service::Run{input:Some(body),..} if body.contains("\"draft\":false")),
         )
         .unwrap();
-    assert!(push < create);
+    let comment = host
+        .requests
+        .iter()
+        .position(|request| {
+            matches!(
+                request, Service::Run { input: Some(body), .. }
+                if body.contains("focus-agent-token-usage") && body.contains("partial")
+            )
+        })
+        .unwrap();
+    assert!(comment < push && push < create);
     assert!(
         matches!(host.requests.last().unwrap(),Service::AgentUpdate{status,pr_url:Some(_),..} if status=="published")
     );
@@ -818,6 +831,8 @@ fn failed_rebased_publication_blocks_without_creating_a_pr() {
         ok(queued_issue()),
         text("https://forge.example/owner/project.git"),
         ok(json!([])),
+        ok(json!([])),
+        ok(json!({"id": 20})),
         text("publishing"),
         text("committed"),
         ServiceReply::error("git", "Could not rebase onto origin/main"),
@@ -850,6 +865,8 @@ fn publication_conflict_is_checkpointed_and_queued_until_an_agent_is_available()
         ok(queued_issue()),
         text("https://forge.example/owner/project.git"),
         ok(json!([])),
+        ok(json!([])),
+        ok(json!({"id": 20})),
         text("publishing"),
         text("committed"),
         ServiceReply::error(
@@ -913,6 +930,8 @@ fn publication_conflict_is_checkpointed_and_queued_until_an_agent_is_available()
         ok(queued_issue()),
         text("https://forge.example/owner/project.git"),
         ok(json!([])),
+        ok(json!([])),
+        ok(json!({"id": 20})),
         text("publishing"),
         text("clean"),
         text("pushed"),
@@ -940,6 +959,8 @@ fn publication_recovery_finds_existing_pr_without_committing_or_pushing_again() 
         ok(queued_issue()),
         text("https://forge.example/owner/project.git"),
         ok(json!([{"url":"https://forge.example/owner/project/pull/43"}])),
+        ok(json!([])),
+        ok(json!({"id":20})),
         text("published"),
     ]);
     app.automation_tick(&mut host).unwrap();
@@ -1218,6 +1239,8 @@ fn completed_worker_publishes_without_scanning_for_more_work() {
         ok(validated_issue()),
         text("https://forge.example/owner/project.git"),
         ok(json!([{"url":"https://forge.example/owner/project/pull/44"}])),
+        ok(json!([])),
+        ok(json!({"id":20})),
         text("published"),
         ok(json!([published])),
     ]);
@@ -1647,7 +1670,10 @@ fn merge_requires_opt_in_and_pending_checks_prevent_merge_and_cleanup() {
             checks(mergeable, state),
             text("published"),
         ]);
-        assert!(!app.monitor_agent(&mut host, &merge_record(), true).unwrap());
+        assert!(
+            !app.monitor_agent(&mut host, &merge_record(), true, &[])
+                .unwrap()
+        );
         assert_eq!(host.requests.len(), 5);
     }
     let mut host = Fake::from(vec![
@@ -1657,7 +1683,10 @@ fn merge_requires_opt_in_and_pending_checks_prevent_merge_and_cleanup() {
         checks("Mergeable", "Pending"),
         text("waiting"),
     ]);
-    assert!(!app.monitor_agent(&mut host, &merge_record(), true).unwrap());
+    assert!(
+        !app.monitor_agent(&mut host, &merge_record(), true, &[])
+            .unwrap()
+    );
     assert!(
         !host
             .requests
@@ -1692,10 +1721,15 @@ fn both_auto_merge_labels_add_fix_tests_and_request_a_guarded_merge() {
             text("https://forge.example/owner/project.git"),
             text(""),
             ok(issue),
+            ok(json!([])),
+            ok(json!({"id": 20})),
             text("merge requested"),
             text("waiting"),
         ]);
-        assert!(!app.monitor_agent(&mut host, &merge_record(), true).unwrap());
+        assert!(
+            !app.monitor_agent(&mut host, &merge_record(), true, &[])
+                .unwrap()
+        );
         assert!(host.replies.is_empty());
         assert!(
             host.requests
@@ -1704,11 +1738,15 @@ fn both_auto_merge_labels_add_fix_tests_and_request_a_guarded_merge() {
             if args == &["add_labels"]
                 && body == r#"{"labels":["ai:fix_tests"]}"#))
         );
-        assert!(
-            host.requests
-                .iter()
-                .any(|r| matches!(r, Service::Run {args,..} if args == &["merge", "head-sha"]))
-        );
+        let comment = host.requests.iter().position(|r| {
+            matches!(r, Service::Run {input:Some(body), ..} if body.contains("focus-agent-token-usage"))
+        }).unwrap();
+        let merge = host
+            .requests
+            .iter()
+            .position(|r| matches!(r, Service::Run {args,..} if args == &["merge", "head-sha"]))
+            .unwrap();
+        assert!(comment < merge);
     }
 }
 
@@ -1755,7 +1793,10 @@ fn fix_tests_repairs_failures_and_leaves_successful_checks_for_review() {
         ok(json!({})),
         ok(json!({})),
     ]);
-    assert!(app.monitor_agent(&mut host, &merge_record(), true).unwrap());
+    assert!(
+        app.monitor_agent(&mut host, &merge_record(), true, &[])
+            .unwrap()
+    );
     let Service::StartAgent { request } = start_request(&host) else {
         panic!("No repair");
     };
@@ -1786,7 +1827,10 @@ fn fix_tests_repairs_failures_and_leaves_successful_checks_for_review() {
         text("available for review"),
     ]);
     for _ in 0..2 {
-        assert!(!app.monitor_agent(&mut host, &merge_record(), true).unwrap());
+        assert!(
+            !app.monitor_agent(&mut host, &merge_record(), true, &[])
+                .unwrap()
+        );
     }
     assert!(host.replies.is_empty());
     assert!(
@@ -1819,7 +1863,10 @@ fn check_repair_revalidates_labels_and_head_before_dispatch() {
             ok(pr),
             text("waiting"),
         ]);
-        assert!(!app.monitor_agent(&mut host, &merge_record(), true).unwrap());
+        assert!(
+            !app.monitor_agent(&mut host, &merge_record(), true, &[])
+                .unwrap()
+        );
         assert!(host.replies.is_empty());
         assert!(
             !host
@@ -1843,6 +1890,8 @@ fn check_repair_requires_its_label_before_push() {
         ok(fix_tests_issue()),
         text("https://forge.example/owner/project.git"),
         ok(merge_pr(false)),
+        ok(json!([])),
+        ok(json!({"id": 20})),
         text("publishing"),
         text("committed"),
         text("repaired-sha"),
@@ -1936,7 +1985,7 @@ fn repairs_wait_for_the_single_worker_and_stop_after_repeated_failure() {
             "waiting"
         }));
         let mut host = Fake::from(replies);
-        let result = app.monitor_agent(&mut host, &record, allowed);
+        let result = app.monitor_agent(&mut host, &record, allowed, &[]);
         if allowed {
             assert!(result.unwrap_err().contains("Three automatic repair"));
         } else {
@@ -1961,6 +2010,8 @@ fn repaired_results_push_the_existing_pr_instead_of_skipping_publication() {
         ok(validated_issue()),
         text("https://forge.example/owner/project.git"),
         ok(merge_pr(false)),
+        ok(json!([])),
+        ok(json!({"id": 20})),
         text("publishing"),
         text("committed"),
         text("repaired-sha"),
@@ -2006,6 +2057,8 @@ fn repair_publication_stops_if_the_pr_changes_after_the_commit() {
             ok(validated_issue()),
             text("https://forge.example/owner/project.git"),
             ok(merge_pr(false)),
+            ok(json!([])),
+            ok(json!({"id": 20})),
             text("publishing"),
             text("committed"),
             text("repaired-sha"),
@@ -2045,7 +2098,7 @@ fn merged_pr_removes_only_its_worktree_after_successful_checks() {
         text("removed"),
         text("merged"),
     ]);
-    assert!(!app.monitor_agent(&mut host, &record, true).unwrap());
+    assert!(!app.monitor_agent(&mut host, &record, true, &[]).unwrap());
     assert!(host.requests.iter().any(|r| matches!(r, Service::AgentGit {id,operation:GitOperation::RemoveWorktree {expected}} if id == &record.id && expected == "head-sha")));
     assert!(
         matches!(host.requests.last(), Some(Service::AgentUpdate {status,..}) if status == "merged")
@@ -2062,7 +2115,7 @@ fn merged_pr_with_errors_retains_the_worktree() {
         checks("Mergeable", "Failed"),
     ]);
     assert!(
-        app.monitor_agent(&mut host, &merge_record(), true)
+        app.monitor_agent(&mut host, &merge_record(), true, &[])
             .unwrap_err()
             .contains("failed checks")
     );
@@ -2094,7 +2147,10 @@ fn repair_receives_private_check_output_and_logs_without_the_addon_credential() 
         ok(json!({})),
         ok(json!({})),
     ]);
-    assert!(app.monitor_agent(&mut host, &merge_record(), true).unwrap());
+    assert!(
+        app.monitor_agent(&mut host, &merge_record(), true, &[])
+            .unwrap()
+    );
     let Service::StartAgent { request } = start_request(&host) else {
         panic!("No repair")
     };
@@ -2114,7 +2170,10 @@ fn a_manual_merge_also_completes_worktree_cleanup_without_requesting_a_merge() {
         checks("Mergeable", "Passed"),
         text("merged"),
     ]);
-    assert!(!app.monitor_agent(&mut host, &merge_record(), true).unwrap());
+    assert!(
+        !app.monitor_agent(&mut host, &merge_record(), true, &[])
+            .unwrap()
+    );
     assert!(
         matches!(host.requests.last(), Some(Service::AgentUpdate {status,..}) if status == "merged")
     );
@@ -2145,6 +2204,8 @@ fn a_noop_repair_stops_before_pushing_and_retains_its_pr_link() {
         ok(validated_issue()),
         text("https://forge.example/owner/project.git"),
         ok(merge_pr(false)),
+        ok(json!([])),
+        ok(json!({"id": 20})),
         text("publishing"),
         text("no changes"),
         text("head-sha"),
@@ -2248,7 +2309,10 @@ fn automated_merge_waits_after_pushing_a_rebased_head() {
         text("rebased-head"),
         text("checkpoint"),
     ]);
-    assert!(!app.monitor_agent(&mut host, &merge_record(), true).unwrap());
+    assert!(
+        !app.monitor_agent(&mut host, &merge_record(), true, &[])
+            .unwrap()
+    );
     assert!(matches!(host.requests.last(), Some(Service::AgentUpdate {
         checkpoint: Some(focus_addon_sdk::AgentCheckpoint::LeasedPush { head }), ..
     }) if head == "rebased-head"));
@@ -2274,6 +2338,8 @@ fn verified_result_marks_the_tracked_draft_ready_after_its_leased_push() {
         ok(validated_issue()),
         text("https://forge.example/owner/project.git"),
         ok(draft),
+        ok(json!([])),
+        ok(json!({"id": 20})),
         text("publishing"),
         text("committed"),
         text("verified-head"),
@@ -2363,5 +2429,131 @@ fn finishing_a_merge_can_recover_after_the_issue_has_closed() {
         .prepare_queued_issue(&mut host, request, Some(Recovery::Publication))
         .unwrap();
     assert!(publishing.is_none());
+    assert!(host.replies.is_empty());
+}
+
+#[test]
+fn usage_comment_retries_before_publication_and_updates_the_existing_marker() {
+    use focus_addon_sdk::AgentTokenUsage;
+
+    let mut app = app();
+    app.state.stored.automation.insert(repo().slug(), false);
+    let mut implementation = agent_record("completed");
+    implementation.usage_attempts = vec![
+        [(
+            "initial".into(),
+            AgentTokenUsage {
+                input_tokens: Some(11),
+                output_tokens: Some(0),
+            },
+        )]
+        .into(),
+        Default::default(),
+        [(
+            "repair".into(),
+            AgentTokenUsage {
+                input_tokens: Some(7),
+                output_tokens: Some(4),
+            },
+        )]
+        .into(),
+    ];
+    let mut plan = agent_record("planned");
+    plan.id = "plan".into();
+    plan.request.metadata["phase"] = json!("plan");
+    plan.usage_attempts = vec![
+        [(
+            "plan".into(),
+            AgentTokenUsage {
+                input_tokens: Some(3),
+                output_tokens: None,
+            },
+        )]
+        .into(),
+    ];
+    let mut legacy = agent_record("blocked");
+    legacy.id = "legacy".into();
+    let mut other = implementation.clone();
+    other.id = "different-issue".into();
+    other.status = "planned".into();
+    other.request.metadata["number"] = json!(44);
+
+    let attempt = || {
+        vec![
+            ok(json!([implementation, plan, legacy, other])),
+            text("claimed"),
+            ok(queued_issue()),
+            text("https://forge.example/owner/project.git"),
+            ok(json!([])),
+        ]
+    };
+    let mut first = attempt();
+    let stale_comment = json!([{"id":90,"body":"<!-- focus-agent-token-usage -->\nOlder totals"}]);
+    first.extend([
+        ok(stale_comment.clone()),
+        ServiceReply::error("command", "HTTP 503 while writing the comment"),
+        text("blocked"),
+    ]);
+    let mut host = Fake::from(first);
+    app.automation_tick(&mut host).unwrap();
+    assert!(
+        matches!(host.requests.last(), Some(Service::AgentUpdate {status, message, ..})
+        if status == "blocked" && message.contains("Could not reconcile issue token usage"))
+    );
+    assert!(!host.requests.iter().any(|r| matches!(
+        r,
+        Service::AgentGit {
+            operation: GitOperation::Commit { .. } | GitOperation::PublishRebased { .. },
+            ..
+        }
+    )));
+
+    let mut second = attempt();
+    second.extend([
+        ok(stale_comment),
+        ok(json!({"id":90})),
+        text("publishing"),
+        text("committed"),
+        text("pushed"),
+        ok(json!({"url":"https://forge.example/owner/project/pull/43"})),
+        text("published"),
+    ]);
+    app.state.automation_checked = None;
+    let mut host = Fake::from(second);
+    app.automation_tick(&mut host).unwrap();
+    let patch = host
+        .requests
+        .iter()
+        .position(|r| {
+            matches!(r, Service::Run {args, input: Some(body), ..}
+                if args == &["edit_comment", "90"]
+                    && body.contains("Input tokens: 21")
+                    && body.contains("Output tokens: 4")
+                    && body.contains("partial")
+            )
+        })
+        .unwrap();
+    let commit = host
+        .requests
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                Service::AgentGit {
+                    operation: GitOperation::Commit { .. },
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(patch < commit);
+    assert!(
+        !host
+            .requests
+            .iter()
+            .any(|r| matches!(r, Service::Run {args, ..}
+                if args == &["post_comment"]
+            ))
+    );
     assert!(host.replies.is_empty());
 }
