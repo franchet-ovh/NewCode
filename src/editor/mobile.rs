@@ -1,6 +1,6 @@
 //! Single-pane workspace navigation for compact and opt-in layouts.
 use super::{EditorApp, SidebarMode, logs::Tab, terminal_input};
-use crate::ui_theme as theme;
+use crate::{settings::Layout, ui_theme as theme};
 use eframe::egui;
 use focus_addon_sdk::Panel;
 use std::collections::BTreeSet;
@@ -39,6 +39,27 @@ pub(super) struct MobileState {
 }
 
 impl EditorApp {
+    pub(super) fn configured_panels(&self) -> bool {
+        self.panels_launch_override || self.settings.layout == Layout::Panels
+    }
+
+    pub(super) fn apply_workspace_layout(&mut self, ctx: &egui::Context) {
+        let panels = self.configured_panels();
+        if panels == self.panels {
+            return;
+        }
+        self.panels = panels;
+        self.mobile.drawer_open = false;
+        if self.sidebar_mode == SidebarMode::Settings {
+            self.mobile.panel = Some(MobilePanel::Settings);
+        }
+        if let Some(id) = ctx.memory(|memory| memory.focused()) {
+            ctx.memory_mut(|memory| memory.surrender_focus(id));
+        }
+        terminal_input::release_focus(ctx);
+        self.addons.hide_surfaces_except(&[]);
+    }
+
     pub(super) fn single_panel_layout(&self, width: f32) -> bool {
         self.panels || is_compact(width)
     }
