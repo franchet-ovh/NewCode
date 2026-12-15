@@ -18,11 +18,13 @@ fn panel() -> GitUi {
             root,
             branch: "main".into(),
             tracking: Default::default(),
+            stash: None,
             files: vec![Change {
                 path: "nested/a_very_long_filename_with_changes.rs".into(),
                 old: None,
                 index: 'M',
                 work: 'M',
+                worktree_file: true,
             }],
             counts: [HashMap::new(), HashMap::new()],
             explorer: HashMap::new(),

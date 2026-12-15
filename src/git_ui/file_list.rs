@@ -6,6 +6,7 @@ use super::{
     presentation::{fixed_label, group_color},
     repository::{Change, Snapshot},
     stats::LineStats,
+    worktree::WorktreeAction,
 };
 use crate::ui_theme::{self as theme, Icon};
 use eframe::egui::{self, Color32, RichText};
@@ -24,6 +25,7 @@ impl GitUi {
         let count_widths = count_widths(ui, snapshot);
         let mut action = None;
         let mut open = None;
+        let mut confirmation = None;
         egui::ScrollArea::vertical()
             .id_salt(("git_changes", &self.workspace))
             .auto_shrink([false, false])
@@ -190,6 +192,32 @@ impl GitUi {
                                         });
                                         ui.close();
                                     }
+                                    if change.worktree_file
+                                        && change.can_restore()
+                                        && ui
+                                            .add_enabled(
+                                                !busy,
+                                                crate::ui_theme::menu_item("Restore from HEAD"),
+                                            )
+                                            .clicked()
+                                    {
+                                        confirmation =
+                                            Some(WorktreeAction::Restore(change.path.clone()));
+                                        ui.close();
+                                    }
+                                    if change.worktree_file
+                                        && change.can_stash()
+                                        && ui
+                                            .add_enabled(
+                                                !busy,
+                                                crate::ui_theme::menu_item("Stash file"),
+                                            )
+                                            .clicked()
+                                    {
+                                        confirmation =
+                                            Some(WorktreeAction::Stash(change.path.clone()));
+                                        ui.close();
+                                    }
                                 });
                             });
                         }
@@ -197,6 +225,9 @@ impl GitUi {
                     ui.add_space(4.0);
                 }
             });
+        if confirmation.is_some() {
+            self.worktree_confirmation = confirmation;
+        }
         if open.is_some() {
             self.dismiss_diff();
         }

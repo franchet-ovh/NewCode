@@ -170,6 +170,7 @@ fn status_letters_are_capitals_and_follow_the_selected_side() {
             old: None,
             index: code,
             work: 'M',
+            worktree_file: true,
         };
         assert_eq!(file.status_letter(Side::Staged), code);
         assert_eq!(file.status_letter(Side::Working), 'M');
@@ -185,6 +186,7 @@ fn status_letters_are_capitals_and_follow_the_selected_side() {
             old: None,
             index,
             work,
+            worktree_file: true,
         };
         assert_eq!(file.status_letter(Side::Working), letter);
     }

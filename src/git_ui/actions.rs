@@ -75,6 +75,7 @@ pub(super) enum Action {
     },
     Diff(Selection),
     Patch(PatchTask),
+    Worktree(super::worktree::WorktreeAction, Vec<PathBuf>),
 }
 pub(super) struct RefreshReply {
     pub(super) snapshot: Result<Snapshot, String>,
@@ -270,6 +271,10 @@ impl GitUi {
         let Ok(lease) = crate::repository_jobs::acquire(&workspace) else {
             return;
         };
+        self.worktree_busy = matches!(&action, Action::Worktree(..));
+        if self.worktree_busy {
+            self.review_reload = self.diff_target.is_some();
+        }
         self.pending = Some(Pending::spawn(self.ticket(), true, ctx, move || {
             let _lease = lease;
             let mut diff = None;
@@ -355,6 +360,13 @@ impl GitUi {
                         },
                         "Could not update hunk",
                     )
+                }
+                Action::Worktree(action, dirty) => {
+                    diff = review_id.map(|id| ReviewUpdate::Invalidated {
+                        id,
+                        reason: "Refreshing the comparison after the worktree operation.".into(),
+                    });
+                    action.run(&root, runtime.as_ref(), &dirty)
                 }
                 Action::Diff(_) => unreachable!(),
             };
@@ -508,6 +520,7 @@ impl GitUi {
         if let Some((ticket, result)) = receive(&mut self.pending)
             && ticket.repository == self.repository_generation
         {
+            self.worktree_busy = false;
             match result {
                 Ok(Reply::OpenAmend(result)) => match result {
                     Ok(draft)

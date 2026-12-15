@@ -92,7 +92,7 @@ impl EditorApp {
         {
             return;
         }
-        if self.addons.worktree_busy() || self.addons.manager_busy() {
+        if self.worktree_busy() || self.addons.manager_busy() {
             self.status = "Wait for the add-on operation before switching workspaces".into();
             return;
         }
@@ -176,7 +176,7 @@ impl EditorApp {
         attachment: Option<crate::dev_container::attachment::Attachment>,
         ctx: &eframe::egui::Context,
     ) -> bool {
-        if self.addons.worktree_busy() || self.addons.manager_busy() {
+        if self.worktree_busy() || self.addons.manager_busy() {
             self.status = "Wait for the add-on operation before switching workspaces".into();
             return false;
         }

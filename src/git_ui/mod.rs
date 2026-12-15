@@ -29,6 +29,7 @@ mod review;
 mod stats;
 #[cfg(test)]
 mod tests;
+mod worktree;
 
 #[derive(Default)]
 pub(crate) struct GitUi {
@@ -40,6 +41,8 @@ pub(crate) struct GitUi {
     data_generation: u64,
     refresh: Option<Pending<RefreshReply>>,
     pending: Option<Pending<Reply>>,
+    worktree_busy: bool,
+    worktree_confirmation: Option<worktree::WorktreeAction>,
     review_request: Option<Pending<ReviewReply>>,
     refresh_requested: bool,
     refreshed: Option<Instant>,
@@ -210,6 +213,7 @@ impl GitUi {
         }
 
         self.commit_form(ui);
+        self.stash_controls(ui);
         self.notice_area(ui);
         let open = self.change_groups(ui);
         self.schedule_refresh(ui.ctx(), manual_refresh);

@@ -208,30 +208,35 @@ fn one_model_classifies_partial_new_renamed_deleted_and_conflicted_files() {
             old: None,
             index: 'M',
             work: 'M',
+            worktree_file: true,
         },
         Change {
             path: "new".into(),
             old: None,
             index: '?',
             work: '?',
+            worktree_file: true,
         },
         Change {
             path: "renamed".into(),
             old: Some("old".into()),
             index: 'R',
             work: ' ',
+            worktree_file: true,
         },
         Change {
             path: "deleted".into(),
             old: None,
             index: ' ',
             work: 'D',
+            worktree_file: true,
         },
         Change {
             path: "conflict".into(),
             old: None,
             index: 'U',
             work: 'U',
+            worktree_file: true,
         },
     ];
     let snapshot = state.snapshot.as_ref().unwrap();

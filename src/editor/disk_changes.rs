@@ -227,7 +227,7 @@ impl EditorApp {
             return Ok(());
         }
         if action == "Overwrite" {
-            if self.addons.worktree_busy() {
+            if self.worktree_busy() {
                 self.status = "Wait for the Git operation before saving files".into();
                 return Err(());
             }

@@ -232,6 +232,10 @@ impl EditorApp {
         app
     }
 
+    fn worktree_busy(&self) -> bool {
+        self.addons.worktree_busy() || self.git_ui.worktree_busy()
+    }
+
     pub(crate) fn has_unsaved_changes(&self) -> bool {
         self.open_files.iter().any(|path| self.file_is_dirty(path))
     }
@@ -368,6 +372,13 @@ impl EditorApp {
             crate::file_picker::show(ctx);
         }
         self.disk_change_dialog(ctx);
+        if self.sidebar_mode == SidebarMode::Git && !self.disk_changes.has_conflict() {
+            let mut dirty: Vec<_> = self.unsaved_files.keys().cloned().collect();
+            if self.dirty {
+                dirty.extend(self.active_file.iter().cloned());
+            }
+            self.git_ui.confirm_worktree(ctx, &dirty);
+        }
         self.cancel_unfocused_creation(ctx);
     }
 }
