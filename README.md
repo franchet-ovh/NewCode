@@ -519,7 +519,9 @@ Explorer shows a Git status letter on changed file rows, such as **M** for modif
 
 ## Layout and appearance
 
-Use `focus-editor --panels [WORKSPACE]` or `focus-editor --browser --panels [WORKSPACE]` to try the single-view workspace with a persistent icon rail. Omit `--panels` to use the standard layout.
+Open **Settings → Layout** to switch between **Normal** and **Panels** while the editor is running. The choice is saved per workspace. With no workspace open, the choice lasts for the session. Normal uses the compact drawer on narrow screens.
+
+Use `focus-editor --panels [WORKSPACE]` or `focus-editor --browser --panels [WORKSPACE]` to temporarily start in the single-view Panels layout with its persistent icon rail. The override takes precedence over saved workspace choices until you change Layout in Settings. From then on, the editor uses each workspace’s saved choice.
 
 - The left activity bar switches between **Explorer**, **Search**, and **Source Control**.
 - The center contains file tabs, the editor, and Git diff previews.

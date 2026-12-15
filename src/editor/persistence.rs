@@ -276,17 +276,20 @@ impl EditorApp {
         self.close_confirmation = None;
         self.close_queue.clear();
         self.open_file_filter.clear();
-        self.sidebar_mode = if self.mobile.was_compact
-            && self.mobile.panel == Some(super::mobile::MobilePanel::Settings)
-        {
-            super::SidebarMode::Settings
-        } else {
-            super::SidebarMode::Explorer
-        };
+        let keep_settings = self.sidebar_mode == super::SidebarMode::Settings
+            && (!self.mobile.was_compact
+                || self.mobile.panel == Some(super::mobile::MobilePanel::Settings));
+        if !keep_settings {
+            self.sidebar_mode = super::SidebarMode::Explorer;
+        }
         self.bottom_tab = Default::default();
-        if self.panels {
+        if self.panels || self.configured_panels() {
+            let was_compact = self.mobile.was_compact;
             self.mobile = Default::default();
-            self.mobile.was_compact = true;
+            self.mobile.was_compact = was_compact;
+            if keep_settings {
+                self.mobile.panel = Some(super::mobile::MobilePanel::Settings);
+            }
         }
         self.logs = Default::default();
         self.reveal_active_tab = true;
@@ -299,6 +302,7 @@ impl EditorApp {
         self.addons.sync(cwd.as_deref(), runtime.as_ref());
         self.reset_terminals(ctx, cwd.as_deref(), runtime.as_ref());
         self.status = format!("Workspace: {}", path.display());
+        ctx.request_repaint();
         true
     }
 }

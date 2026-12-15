@@ -1,9 +1,27 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Layout {
+    #[default]
+    Normal,
+    Panels,
+}
+
+impl Layout {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Panels => "Panels",
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Settings {
+    pub(crate) layout: Layout,
     pub(crate) appearance: crate::ui_theme::Appearance,
     pub(crate) editor: crate::indentation::Preferences,
     pub(crate) lsp: crate::lsp::Config,
@@ -23,6 +41,7 @@ pub(crate) struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            layout: Default::default(),
             appearance: Default::default(),
             editor: Default::default(),
             lsp: Default::default(),
