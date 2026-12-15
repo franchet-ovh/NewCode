@@ -130,6 +130,52 @@ fn write_archive(path: &Path, manifest: &Manifest, text: &str, binary: &Path, ic
 }
 
 #[test]
+fn installer_import_uses_selected_root_and_rejects_host_packages() {
+    let root = tempfile::tempdir().unwrap();
+    let data_root = root.path().join("selected app data");
+    let binary = root.path().join("program");
+    let icon = root.path().join("icon.png");
+    fs::write(&binary, b"program").unwrap();
+    fs::write(&icon, b"icon").unwrap();
+
+    for (platform, execution, accepted) in [
+        (TARGETS[0], "workspace", true),
+        (TARGETS[1], "workspace", true),
+        (TARGETS[0], "host", false),
+        ("aarch64-apple-darwin", "workspace", false),
+    ] {
+        let text = format!(
+            "execution='{execution}'\ncategory='Test'\nid='fixture'\nname='Fixture'\nversion='1.0.0'\nprotocol=1\nexecutable='program'\nicon='icon.png'\ntarget='{platform}'\nlocal_build='20261215T000000000000Z'\n"
+        );
+        let manifest = toml::from_str(&text).unwrap();
+        let path = root.path().join("fixture.tar.gz");
+        write_archive(&path, &manifest, &text, &binary, &icon);
+        let result = import_for_install(&data_root, &path);
+        if accepted {
+            assert!(result.unwrap().contains(platform));
+            import_for_install(&data_root, &path).unwrap();
+            let directory = data_root
+                .join("container-addons/fixture/1.0.0")
+                .join(platform);
+            let package: Package =
+                serde_json::from_slice(&fs::read(directory.join("package.json")).unwrap()).unwrap();
+            assert_eq!(package.target, platform);
+            assert_eq!(package.sha256, digest(&path).unwrap());
+            assert_eq!(
+                fs::read(directory.join(format!("{}.tar.gz", package.sha256))).unwrap(),
+                fs::read(&path).unwrap()
+            );
+        } else {
+            assert!(result.unwrap_err().contains(if execution == "host" {
+                "must declare workspace execution"
+            } else {
+                "Expected a Linux musl container addon archive"
+            }));
+        }
+    }
+}
+
+#[test]
 fn sparse_fixture_archives_import_as_regular_files_and_preserve_contents() {
     use std::io::{Seek, SeekFrom};
 

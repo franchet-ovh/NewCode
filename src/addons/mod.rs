@@ -3,6 +3,7 @@ mod agent_broker;
 mod assistant;
 mod catalog;
 mod container;
+pub(crate) use container::import_for_install as import_container_addon;
 mod credentials;
 mod installation;
 mod language;

@@ -14,6 +14,7 @@ use std::{
 
 const EDITOR: &str = env!("CARGO_BIN_EXE_focus-editor");
 const SERVER: &str = env!("CARGO_BIN_EXE_focus-editor-server");
+#[track_caller]
 fn wait<T>(mut check: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -293,7 +294,7 @@ fn separate_server_launches_and_reattaches_persistent_editors() {
             .find(|workspace| workspace["id"] == a_workspace_id)
             .filter(|workspace| {
                 workspace["task_summaries"][&a_id]
-                    == json!({"total": 0, "running": 0, "by_status": {}})
+                    == json!({"total": 0, "running": 0, "max_parallel_tasks": 1, "by_status": {}})
             })
             .map(|_| ())
     });

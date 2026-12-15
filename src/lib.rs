@@ -67,6 +67,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         return Ok(());
     }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--import-container-addon")) {
+        let archive = raw.next().ok_or("Expected a container addon archive")?;
+        let root = raw.next().ok_or("Expected an application data directory")?;
+        if raw.next().is_some() {
+            return Err(
+                "Expected a container addon archive and an application data directory".into(),
+            );
+        }
+        let message = addons::import_container_addon(
+            std::path::Path::new(&root),
+            std::path::Path::new(&archive),
+        )?;
+        println!("{message}");
+        return Ok(());
+    }
     if first.as_deref() == Some(std::ffi::OsStr::new("--check-addon-compatibility")) {
         let path = raw.next().ok_or("Expected an addon.toml path")?;
         if raw.next().is_some() {
