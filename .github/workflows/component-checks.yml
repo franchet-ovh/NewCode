@@ -11,6 +11,9 @@ on:
       image:
         type: string
         default: ''
+      allow-failure:
+        type: boolean
+        default: false
 permissions:
   contents: read
 env:
@@ -23,6 +26,7 @@ jobs:
       run:
         shell: bash
     runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ inputs.allow-failure }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
