@@ -1638,12 +1638,20 @@ fn merge_record() -> focus_addon_sdk::AgentRecord {
     record.pr_url = Some("https://github.com/owner/project/pull/43".into());
     record
 }
-fn merge_issue() -> Value {
+fn fix_tests_issue() -> Value {
     let mut issue = validated_issue();
     issue["labels"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"name":"ai:automerge"}));
+        .push(json!({"name":"ai:fix_tests"}));
+    issue
+}
+fn merge_issue() -> Value {
+    let mut issue = validated_issue();
+    issue["labels"].as_array_mut().unwrap().extend([
+        json!({"name":"ai:automerge"}),
+        json!({"name":"ai:fix_tests"}),
+    ]);
     issue
 }
 fn merge_pr(merged: bool) -> Value {
@@ -1663,8 +1671,13 @@ fn checks(mergeable: &str, state: &str) -> ServiceReply {
 fn repair_record() -> focus_addon_sdk::AgentRecord {
     let mut record = merge_record();
     record.status = "completed".into();
-    crate::automation_lifecycle::prepare_repair(&mut record.request, &merge_pr(false), true, "")
-        .unwrap();
+    crate::automation_lifecycle::prepare_repair(
+        &mut record.request,
+        &merge_pr(false),
+        crate::automation_lifecycle::RepairReason::Conflict,
+        "",
+    )
+    .unwrap();
     record
 }
 
@@ -1687,8 +1700,6 @@ fn merge_requires_opt_in_and_pending_checks_prevent_merge_and_cleanup() {
         ok(merge_pr(false)),
         text("merging"),
         checks("MERGEABLE", "PENDING"),
-        text("https://github.com/owner/project.git"),
-        text(""),
         text("waiting"),
     ]);
     assert!(!app.monitor_agent(&mut host, &merge_record(), true).unwrap());
@@ -1706,28 +1717,199 @@ fn merge_requires_opt_in_and_pending_checks_prevent_merge_and_cleanup() {
     );
 }
 #[test]
-fn successful_checks_request_guarded_auto_merge() {
+fn both_auto_merge_labels_add_fix_tests_and_request_a_guarded_merge() {
+    for label in ["ai:automerge", "ai:auto-merge"] {
+        let mut app = app();
+        let mut issue = validated_issue();
+        issue["labels"]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!({"name":label}), json!({"name":"keep-me"})]);
+        let mut host = Fake::from(vec![
+            ok(issue.clone()),
+            ok(merge_pr(false)),
+            ok(json!({"name":"ai:fix_tests"})),
+            ok(
+                json!([{"name":"ai:validated"},{"name":label},{"name":"keep-me"},{"name":"ai:fix_tests"}]),
+            ),
+            text("merging"),
+            checks("MERGEABLE", "SUCCESS"),
+            text("https://github.com/owner/project.git"),
+            text(""),
+            ok(issue),
+            text("merge requested"),
+            text("waiting"),
+        ]);
+        assert!(!app.monitor_agent(&mut host, &merge_record(), true).unwrap());
+        assert!(host.replies.is_empty());
+        assert!(
+            host.requests
+                .iter()
+                .any(|r| matches!(r, Service::Run {args,input:Some(body),..}
+            if args.iter().any(|a| a == "POST")
+                && args.iter().any(|a| a.ends_with("/issues/42/labels"))
+                && body == r#"{"labels":["ai:fix_tests"]}"#))
+        );
+        assert!(host.requests.iter().any(|r| matches!(r, Service::Run {args,..} if args.windows(2).any(|a| a == ["--match-head-commit", "head-sha"]) && args.iter().any(|a| a == "--auto"))));
+    }
+}
+
+#[test]
+fn pending_checks_keep_worker_capacity_even_when_the_rollup_failed() {
+    for pending in [json!({"status":"IN_PROGRESS"}), json!({"state":"PENDING"})] {
+        let mut app = app();
+        let mut state: Value =
+            serde_json::from_str(&checks("MERGEABLE", "FAILURE").result().unwrap()).unwrap();
+        state["data"]["node"]["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"] =
+            json!([{"status":"COMPLETED","conclusion":"FAILURE"}, pending]);
+        let mut host = Fake::from(vec![
+            ok(json!([merge_record()])),
+            ok(fix_tests_issue()),
+            ok(merge_pr(false)),
+            text("claimed"),
+            ok(state),
+            text("waiting"),
+        ]);
+        app.automation_tick(&mut host).unwrap();
+        assert_eq!(app.automation_workers, 0);
+        assert!(host.replies.is_empty());
+        assert!(
+            matches!(host.requests.last(), Some(Service::AgentUpdate {message,..}) if message == "Waiting for PR checks")
+        );
+        assert!(
+            !host
+                .requests
+                .iter()
+                .any(|r| matches!(r, Service::StartAgent { .. } | Service::AgentGit { .. }))
+        );
+    }
+}
+
+#[test]
+fn fix_tests_repairs_failures_and_leaves_successful_checks_for_review() {
     let mut app = app();
+    let mut started = merge_record();
+    started.status = "preparing".into();
     let mut host = Fake::from(vec![
-        ok(merge_issue()),
+        ok(fix_tests_issue()),
         ok(merge_pr(false)),
-        text("merging"),
-        checks("MERGEABLE", "SUCCESS"),
-        text("https://github.com/owner/project.git"),
-        text(""),
-        text("merge requested"),
-        text("waiting"),
+        text("claimed"),
+        checks("MERGEABLE", "FAILURE"),
+        ok(fix_tests_issue()),
+        ok(merge_pr(false)),
+        text("released"),
+        ok(json!(started)),
+        ok(json!({})),
+        ok(json!({})),
     ]);
-    assert!(!app.monitor_agent(&mut host, &merge_record(), true).unwrap());
-    assert!(host.requests.iter().any(|r| matches!(r, Service::Run {args,..} if args.windows(2).any(|a| a == ["--match-head-commit", "head-sha"]) && args.iter().any(|a| a == "--auto"))));
+    assert!(app.monitor_agent(&mut host, &merge_record(), true).unwrap());
+    let Service::StartAgent { request } = start_request(&host) else {
+        panic!("No repair");
+    };
+    assert_eq!(request.metadata["repair_reason"], "checks");
+    assert!(
+        request
+            .session
+            .prompt
+            .contains("Fix the reported check failures")
+    );
+    assert!(host.replies.is_empty());
+
+    let mut pr = merge_pr(false);
+    pr["head"]["sha"] = json!("repaired-head");
+    let mut successful: Value =
+        serde_json::from_str(&checks("MERGEABLE", "SUCCESS").result().unwrap()).unwrap();
+    successful["data"]["node"]["commits"]["nodes"][0]["commit"]["oid"] = json!("repaired-head");
+    let mut host = Fake::from(vec![
+        ok(fix_tests_issue()),
+        ok(pr.clone()),
+        text("claimed"),
+        checks("MERGEABLE", "FAILURE"),
+        text("waiting for current head"),
+        ok(fix_tests_issue()),
+        ok(pr),
+        text("claimed"),
+        ok(successful),
+        text("available for review"),
+    ]);
+    for _ in 0..2 {
+        assert!(!app.monitor_agent(&mut host, &merge_record(), true).unwrap());
+    }
+    assert!(host.replies.is_empty());
+    assert!(
+        matches!(host.requests.last(), Some(Service::AgentUpdate {message,..}) if message == "Pull request available for review")
+    );
+    assert!(
+        !host
+            .requests
+            .iter()
+            .any(|r| matches!(r, Service::Run {args,..} if args.iter().any(|a| a == "merge")))
+    );
+}
+
+#[test]
+fn check_repair_revalidates_labels_and_head_before_dispatch() {
+    let mut changed = merge_pr(false);
+    changed["head"]["sha"] = json!("new-head");
+    for (issue, pr) in [
+        (validated_issue(), merge_pr(false)),
+        (fix_tests_issue(), changed),
+    ] {
+        let mut app = app();
+        let mut host = Fake::from(vec![
+            ok(fix_tests_issue()),
+            ok(merge_pr(false)),
+            text("claimed"),
+            checks("MERGEABLE", "FAILURE"),
+            ok(issue),
+            ok(pr),
+            text("waiting"),
+        ]);
+        assert!(!app.monitor_agent(&mut host, &merge_record(), true).unwrap());
+        assert!(host.replies.is_empty());
+        assert!(
+            !host
+                .requests
+                .iter()
+                .any(|r| matches!(r, Service::StartAgent { .. }))
+        );
+    }
+}
+
+#[test]
+fn check_repair_requires_its_label_before_push() {
+    let mut app = app();
+    app.stored.automation.insert(repo().slug(), false);
+    let mut record = repair_record();
+    record.request.metadata["repair_reason"] = json!("checks");
+    record.request.metadata["conflict_repair"] = json!(false);
+    let mut host = Fake::from(vec![
+        ok(json!([record])),
+        text("claimed"),
+        ok(fix_tests_issue()),
+        text("https://github.com/owner/project.git"),
+        ok(merge_pr(false)),
+        text("publishing"),
+        text("committed"),
+        text("repaired-sha"),
+        ok(validated_issue()),
+        text("blocked"),
+    ]);
+    app.automation_tick(&mut host).unwrap();
+    assert!(host.replies.is_empty());
+    assert!(
+        matches!(host.requests.last(), Some(Service::AgentUpdate {status,message,..})
+        if status == "blocked" && message.contains("before repair push"))
+    );
     assert!(!host.requests.iter().any(|r| matches!(
         r,
         Service::AgentGit {
-            operation: GitOperation::RemoveWorktree { .. },
+            operation: GitOperation::PushRepair { .. },
             ..
         }
     )));
 }
+
 #[test]
 fn conflicts_and_failed_checks_resume_a_bounded_repair_job() {
     for (mergeable, state) in [
@@ -1755,7 +1937,12 @@ fn conflicts_and_failed_checks_resume_a_bounded_repair_job() {
             checks(mergeable, state),
         ];
         if mergeable == "MERGEABLE" {
-            replies.extend([text("https://github.com/owner/project.git"), text("")]);
+            replies.extend([
+                text("https://github.com/owner/project.git"),
+                text(""),
+                ok(merge_issue()),
+                ok(merge_pr(false)),
+            ]);
         }
         replies.extend([
             text("released"),
@@ -1946,6 +2133,8 @@ fn repair_receives_private_check_output_and_logs_without_the_addon_credential() 
         ok(json!({"output":{"summary":"Test suite failed"}})),
         ok(json!([{"message":"assertion failed"}])),
         text("error: compiler diagnostic"),
+        ok(merge_issue()),
+        ok(merge_pr(false)),
         text("released"),
         ok(json!(started)),
         ok(json!({})),

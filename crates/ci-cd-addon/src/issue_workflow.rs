@@ -269,7 +269,7 @@ impl App {
         Ok(())
     }
 
-    fn add_issue_label(
+    pub(crate) fn add_issue_label(
         &mut self,
         host: &mut impl Host,
         repo: &Repo,

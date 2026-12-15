@@ -71,10 +71,23 @@ pub(crate) fn tracked_pr_number(record: &AgentRecord, repo: &Repo) -> Option<u64
     })
 }
 
-fn repair_eligible(issue: &Value, request: &AgentRequest) -> bool {
+pub(crate) const FIX_TESTS_LABEL: &str = "ai:fix_tests";
+
+pub(crate) fn auto_merge_enabled(issue: &Value) -> bool {
+    has_label(issue, "ai:automerge")
+        || (crate::provider() == "github" && has_label(issue, "ai:auto-merge"))
+}
+
+pub(crate) fn repair_eligible(issue: &Value, request: &AgentRequest) -> bool {
     issue["state"] == "open"
         && has_label(issue, "ai:validated")
-        && (request.metadata["conflict_repair"] == true || has_label(issue, "ai:automerge"))
+        && match request.metadata["repair_reason"].as_str() {
+            Some("checks") if crate::provider() == "github" => has_label(issue, FIX_TESTS_LABEL),
+            Some("conflict") => true,
+            Some("checks" | "behind") => auto_merge_enabled(issue),
+            // Older jobs recorded only whether this was a conflict repair.
+            _ => request.metadata["conflict_repair"] == true || auto_merge_enabled(issue),
+        }
 }
 
 enum ExistingPull {
@@ -1091,7 +1104,12 @@ impl App {
                 retry: false,
             };
             if let Some(pr) = adoption {
-                crate::automation_lifecycle::prepare_repair(&mut request, &pr, true, "")?;
+                crate::automation_lifecycle::prepare_repair(
+                    &mut request,
+                    &pr,
+                    crate::automation_lifecycle::RepairReason::Conflict,
+                    "",
+                )?;
             }
             requests.push(request);
         }

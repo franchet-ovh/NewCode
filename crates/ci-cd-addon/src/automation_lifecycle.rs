@@ -2,15 +2,25 @@
 use crate::{
     App, Repo,
     api::{Host, segment},
-    automation::{has_label, same_repo_pr, tracked_pr_number},
+    automation::{
+        FIX_TESTS_LABEL, auto_merge_enabled, has_label, repair_eligible, repair_matches,
+        same_repo_pr, tracked_pr_number,
+    },
 };
 use focus_addon_sdk::{AgentRecord, AgentRequest, GitOperation, Service};
 use serde_json::{Value, json};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RepairReason {
+    Conflict,
+    Checks,
+    Behind,
+}
+
 pub(crate) fn prepare_repair(
     request: &mut AgentRequest,
     pr: &Value,
-    conflict: bool,
+    reason: RepairReason,
     details: &str,
 ) -> Result<(), String> {
     let attempts = request.metadata["repair_attempts"].as_u64().unwrap_or(0);
@@ -29,7 +39,12 @@ pub(crate) fn prepare_repair(
     request.metadata["pr_node_id"] = json!(node);
     request.metadata["pr_url"] = json!(url);
     request.metadata["repair"] = json!(true);
-    request.metadata["conflict_repair"] = json!(conflict);
+    request.metadata["conflict_repair"] = json!(reason == RepairReason::Conflict);
+    request.metadata["repair_reason"] = json!(match reason {
+        RepairReason::Conflict => "conflict",
+        RepairReason::Checks => "checks",
+        RepairReason::Behind => "behind",
+    });
     request.metadata["repair_prepared"] = json!(false);
     request.metadata["repair_attempts"] = json!(attempts + 1);
     request.metadata["expected_head"] = json!(head);
@@ -349,7 +364,9 @@ impl App {
         {
             return Ok(false);
         }
-        let automerge = has_label(&issue, "ai:automerge");
+        let github = crate::provider() == "github";
+        let automerge = auto_merge_enabled(&issue);
+        let mut fix_tests = github && has_label(&issue, FIX_TESTS_LABEL);
         let pr_number =
             tracked_pr_number(record, &repo).ok_or("Tracked pull request identity is missing")?;
         let pr = &self.pull_by_number(host, &repo, pr_number)?;
@@ -388,6 +405,10 @@ impl App {
                 return Err("Issue closed or ai:validated label removed; worktree retained".into());
             }
         }
+        if !merged && github && automerge && !fix_tests {
+            self.add_issue_label(host, &repo, number, FIX_TESTS_LABEL)?;
+            fix_tests = true;
+        }
         let head = pr["head"]["sha"].as_str().ok_or("Missing PR head")?;
         self.agent_update(
             host,
@@ -418,7 +439,7 @@ impl App {
             return Ok(false);
         }
         let conflict = state["node"]["mergeable"] == "CONFLICTING";
-        if !merged && !automerge && !conflict {
+        if !merged && !automerge && !fix_tests && !conflict {
             self.agent_update(
                 host,
                 record,
@@ -429,14 +450,37 @@ impl App {
             return Ok(false);
         }
         let rollup = &state["node"]["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
-        if (merged || automerge) && rollup["contexts"]["pageInfo"]["hasNextPage"] == true {
+        if (merged || automerge || fix_tests)
+            && rollup["contexts"]["pageInfo"]["hasNextPage"] == true
+        {
             return Err(
                 "PR has more than 100 check contexts; inspect checks before retrying".into(),
             );
         }
+        let pending = matches!(rollup["state"].as_str(), Some("PENDING" | "EXPECTED"));
+        let unfinished_context = rollup["contexts"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|check| {
+                check["status"]
+                    .as_str()
+                    .is_some_and(|status| status != "COMPLETED")
+                    || matches!(check["state"].as_str(), Some("PENDING" | "EXPECTED"))
+            });
+        if github && (merged || fix_tests) && (pending || unfinished_context) {
+            self.agent_update(
+                host,
+                record,
+                "merging",
+                "Waiting for PR checks",
+                record.pr_url.clone(),
+            )?;
+            return Ok(false);
+        }
         let mut behind = state["node"]["mergeStateStatus"] == "BEHIND";
         let mut conflict = conflict;
-        if !merged && automerge && crate::provider() == "github" && !conflict {
+        if !merged && automerge && github && !conflict {
             let base = record.request.metadata["base"]
                 .as_str()
                 .ok_or("Missing PR base")?;
@@ -491,9 +535,7 @@ impl App {
                 behind = false;
             }
         }
-        if matches!(rollup["state"].as_str(), Some("PENDING" | "EXPECTED"))
-            && (merged || (!conflict && !behind))
-        {
+        if !github && pending && (merged || (!conflict && !behind)) {
             self.agent_update(
                 host,
                 record,
@@ -526,7 +568,16 @@ impl App {
             return Ok(false);
         }
         let failed = matches!(rollup["state"].as_str(), Some("FAILURE" | "ERROR"));
-        if conflict || (automerge && (failed || behind)) {
+        let reason = if failed && (fix_tests || (automerge && !conflict)) {
+            Some(RepairReason::Checks)
+        } else if conflict {
+            Some(RepairReason::Conflict)
+        } else if automerge && behind {
+            Some(RepairReason::Behind)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
             if !allow_repair {
                 self.agent_update(
                     host,
@@ -537,9 +588,15 @@ impl App {
                 )?;
                 return Ok(false);
             }
+            if github
+                && reason == RepairReason::Checks
+                && pr["base"]["ref"] != record.request.metadata["base"]
+            {
+                return Err("PR base changed; check repair paused".into());
+            }
             let mut request = record.request.clone();
             request.retry = true;
-            let details = if automerge && failed {
+            let details = if reason == RepairReason::Checks || (!github && automerge && failed) {
                 if crate::provider() == "gitlab" {
                     crate::gitlab::pipeline_details(
                         host,
@@ -553,7 +610,29 @@ impl App {
             } else {
                 String::new()
             };
-            prepare_repair(&mut request, pr, conflict, &details)?;
+            prepare_repair(&mut request, pr, reason, &details)?;
+            if github && reason != RepairReason::Conflict {
+                let latest_issue = self.api.request(
+                    host,
+                    self.context.generation,
+                    "GET",
+                    &format!("{}/issues/{number}", repo.endpoint()),
+                    None,
+                )?;
+                let latest_pr = self.pull_by_number(host, &repo, pr_number)?;
+                if !repair_eligible(&latest_issue, &request)
+                    || !repair_matches(&latest_pr, &repo, &request)
+                {
+                    self.agent_update(
+                        host,
+                        record,
+                        "published",
+                        "Repair eligibility or PR head changed; rechecking next poll",
+                        record.pr_url.clone(),
+                    )?;
+                    return Ok(false);
+                }
+            }
             // Release the publication lease before the worker takes ownership.
             self.agent_update(
                 host,
@@ -564,6 +643,16 @@ impl App {
             )?;
             let job = self.start_issue_job(host, request)?;
             return Ok(matches!(job.status.as_str(), "preparing" | "running"));
+        }
+        if !automerge {
+            self.agent_update(
+                host,
+                record,
+                "published",
+                "Pull request available for review",
+                record.pr_url.clone(),
+            )?;
+            return Ok(false);
         }
         if state["node"]["mergeable"] != "MERGEABLE" {
             self.agent_update(
@@ -576,20 +665,28 @@ impl App {
             return Ok(false);
         }
         // Existing merge support handles GitHub protection rules and merge queues, with a head guard.
-        if crate::provider() == "gitlab" {
-            let issue = self.api.request(
-                host,
-                self.context.generation,
-                "GET",
-                &format!("{}/issues/{number}", repo.endpoint()),
-                None,
-            )?;
-            if issue["state"] != "open"
-                || !has_label(&issue, "ai:validated")
-                || !has_label(&issue, "ai:automerge")
-            {
-                return Err("Issue eligibility changed before automatic merge".into());
+        let issue = self.api.request(
+            host,
+            self.context.generation,
+            "GET",
+            &format!("{}/issues/{number}", repo.endpoint()),
+            None,
+        )?;
+        if issue["state"] != "open"
+            || !has_label(&issue, "ai:validated")
+            || !auto_merge_enabled(&issue)
+        {
+            if github {
+                self.agent_update(
+                    host,
+                    record,
+                    "published",
+                    "Issue eligibility changed before automatic merge",
+                    record.pr_url.clone(),
+                )?;
+                return Ok(false);
             }
+            return Err("Issue eligibility changed before automatic merge".into());
         }
         self.request_merge(host, &repo, pr, head)?;
         self.agent_update(
