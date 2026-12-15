@@ -408,7 +408,7 @@ impl EditorApp {
             }
             self.navigation_row(ui);
             self.find_bar(ui, ctx, opened_find);
-            ui.add_enabled_ui(!self.addons.worktree_busy(), |ui| self.text_view(ui, ctx));
+            ui.add_enabled_ui(!self.worktree_busy(), |ui| self.text_view(ui, ctx));
         } else {
             ui.vertical_centered(|ui| {
                 ui.add_space((ui.available_height() * 0.23).max(12.0));

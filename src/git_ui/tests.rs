@@ -16,6 +16,7 @@ fn commit_focus_survives_refresh_and_failure() {
         root: workspace.clone(),
         branch: "main".into(),
         tracking: Default::default(),
+        stash: None,
         files: Vec::new(),
         counts: [HashMap::new(), HashMap::new()],
         explorer: HashMap::new(),

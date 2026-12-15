@@ -143,7 +143,7 @@ impl EditorApp {
             .data_mut(|data| data.remove_temp::<bool>(egui::Id::new("detach_attached_container")))
             .unwrap_or(false)
         {
-            if self.addons.worktree_busy() || self.addons.manager_busy() {
+            if self.worktree_busy() || self.addons.manager_busy() {
                 self.status = "Wait for the add-on operation before detaching".into();
             } else if self.save_documents()
                 && let Some(path) = self.settings.workspace.clone()
@@ -208,7 +208,7 @@ impl EditorApp {
     pub(super) fn attach_resolved(&mut self, attachment: Attachment, ctx: &egui::Context) -> bool {
         if self.dev_container.runtime().is_some()
             || self.dev_container.busy()
-            || self.addons.worktree_busy()
+            || self.worktree_busy()
             || self.addons.manager_busy()
         {
             self.attachment_ui.error =

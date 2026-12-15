@@ -3,10 +3,11 @@
 use super::{
     model::ExplorerDecoration,
     stats::{self, LineStats},
+    worktree::Stash,
 };
 use crate::dev_container::Runtime;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -19,26 +20,44 @@ pub(super) fn git_with(
     args: &[&str],
     runtime: Option<&Runtime>,
 ) -> Result<Vec<u8>, String> {
+    git_with_env(root, args, runtime, &[])
+}
+
+pub(super) fn git_with_env(
+    root: &Path,
+    args: &[&str],
+    runtime: Option<&Runtime>,
+    environment: &[(String, String)],
+) -> Result<Vec<u8>, String> {
     let mut command = if let Some(runtime) = runtime {
         let remote_root = runtime.container_path(root)?;
-        let mut command = runtime.command("git");
+        let mut command = runtime.command_with_env("git", environment);
         command.arg("-C").arg(remote_root);
         command
     } else {
         let mut command = Command::new("git");
-        command.current_dir(root);
+        command
+            .current_dir(root)
+            .envs(environment.iter().map(|(key, value)| (key, value)));
         command
     };
     let output = command
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("--literal-pathspecs")
         .args(args)
         .output()
         .map_err(|e| e.to_string())?;
     if output.status.success() {
         Ok(output.stdout)
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Err([stderr.trim(), stdout.trim()]
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 }
 
@@ -48,6 +67,7 @@ pub(super) struct Change {
     pub(super) old: Option<String>,
     pub(super) index: char,
     pub(super) work: char,
+    pub(super) worktree_file: bool,
 }
 
 pub(super) fn changes(bytes: &[u8]) -> impl Iterator<Item = (Change, &[u8])> {
@@ -69,6 +89,7 @@ pub(super) fn changes(bytes: &[u8]) -> impl Iterator<Item = (Change, &[u8])> {
             old,
             index,
             work,
+            worktree_file: false,
         };
         Some((change, path))
     })
@@ -120,6 +141,7 @@ pub(super) struct Snapshot {
     pub(super) root: PathBuf,
     pub(super) branch: String,
     pub(super) tracking: Tracking,
+    pub(super) stash: Option<Stash>,
     pub(super) files: Vec<Change>,
     pub(super) counts: [HashMap<String, LineStats>; 2],
     pub(super) explorer: HashMap<PathBuf, ExplorerDecoration>,
@@ -162,13 +184,30 @@ pub(super) fn snapshot_at(
             runtime,
         )
     };
-    let (branch, tracking) = branch_status(&run(scope(vec![
+    let tracked_status = run(scope(vec![
         "status",
         "--porcelain=v2",
         "--branch",
         "-z",
         "--untracked-files=no",
-    ]))?);
+    ]))?;
+    let (branch, tracking) = branch_status(&tracked_status);
+    // Ordinary tracked records include the HEAD and index modes. Exclude
+    // submodules and paths absent in HEAD from the worktree actions.
+    let tracked_files: HashSet<_> = tracked_status
+        .split(|&byte| byte == 0)
+        .filter(|record| record.starts_with(b"1 "))
+        .filter_map(|record| {
+            let mut fields = record.splitn(9, |&byte| byte == b' ');
+            let head = fields.nth(3)?;
+            let index = fields.next()?;
+            if matches!(head, b"100644" | b"100755" | b"120000") && index != b"160000" {
+                fields.nth(3)
+            } else {
+                None
+            }
+        })
+        .collect();
     let status = run(scope(vec![
         "status",
         "--porcelain=v1",
@@ -181,7 +220,8 @@ pub(super) fn snapshot_at(
         crate::app_paths::workspace_path(workspace).unwrap_or_else(|_| workspace.into());
     let mut explorer = HashMap::<_, ExplorerDecoration>::new();
     let mut files = Vec::new();
-    for (change, path) in changes(&status) {
+    for (mut change, path) in changes(&status) {
+        change.worktree_file = tracked_files.contains(path) && std::str::from_utf8(path).is_ok();
         if change.index != '!' {
             #[cfg(unix)]
             let path = {
@@ -224,6 +264,7 @@ pub(super) fn snapshot_at(
         }
     }
     Ok(Snapshot {
+        stash: Stash::latest(&root, runtime)?,
         counts,
         root,
         branch,

@@ -144,7 +144,7 @@ impl EditorApp {
         }
     }
     pub(super) fn save_document(&mut self, path: &Path) -> bool {
-        if self.addons.worktree_busy() {
+        if self.worktree_busy() {
             self.status = "Wait for the Git operation before saving files".into();
             return false;
         }

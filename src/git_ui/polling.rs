@@ -51,6 +51,8 @@ fn metadata_paths(snapshot: &Snapshot, runtime: Option<&Runtime>) -> Result<Vec<
         directory.join("index"),
         directory.join("HEAD"),
         common.join("packed-refs"),
+        common.join("refs/stash"),
+        common.join("logs/refs/stash"),
         common.join("config"),
         common.join("shallow"),
     ];
