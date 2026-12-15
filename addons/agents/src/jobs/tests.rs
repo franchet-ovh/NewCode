@@ -68,10 +68,16 @@ fn wait(manager: &mut Manager, id: &str) -> AgentRecord {
 }
 
 #[test]
-fn publication_rebase_checkpoint_resumes_the_original_session() {
+fn publication_rebase_checkpoint_resumes_the_original_session_and_retains_usage() {
     let (_temp, repo, worker, mut manager, manifest, request) = fixture();
     let root = manager.root.clone().unwrap();
     let ctx = egui::Context::default();
+    let mut script = fs::read_to_string(&worker).unwrap();
+    script.push_str(
+        r#"printf '%s\n' '{"usage":{"id":"first","tokens":{"input_tokens":10,"output_tokens":0}}}' '{"usage":{"id":"first","tokens":{"input_tokens":20,"output_tokens":0}}}'
+"#,
+    );
+    fs::write(&worker, script).unwrap();
     for file in ["first", "second"] {
         fs::write(repo.join(file), "original").unwrap();
     }
@@ -149,6 +155,7 @@ GIT_EDITOR=true git rebase --continue || test "$(git diff --name-only --diff-fil
 printf 'base and agent' >second
 git add second
 GIT_EDITOR=true git rebase --continue
+printf '%s\n' '{"usage":{"id":"first","tokens":{"input_tokens":20,"output_tokens":0}}}' '{"usage":{"id":"second","tokens":{"input_tokens":30,"output_tokens":4}}}'
 printf '%s\n' '{"result":{"status":"ready","summary":"Resolved and validated","tests":[],"title":"Fix","body":"Done"}}'
 "#,
         ).unwrap();
@@ -164,6 +171,23 @@ printf '%s\n' '{"result":{"status":"ready","summary":"Resolved and validated","t
         )
         .unwrap();
     let done = wait(&mut manager, &job.id);
+    let counts = |attempt: usize| {
+        assert_eq!(done.usage_attempts[attempt].len(), 1);
+        *done.usage_attempts[attempt].values().next().unwrap()
+    };
+    assert_eq!(counts(0).input_tokens, Some(20));
+    assert_eq!(counts(0).output_tokens, Some(0));
+    assert_eq!(counts(1).input_tokens, Some(30));
+    assert_eq!(counts(1).output_tokens, Some(4));
+
+    let mut legacy = serde_json::to_value(&done).unwrap();
+    legacy.as_object_mut().unwrap().remove("usage_attempts");
+    assert!(
+        serde_json::from_value::<AgentRecord>(legacy)
+            .unwrap()
+            .usage_attempts
+            .is_empty()
+    );
     assert_eq!(done.status, "completed", "{}", done.message);
     assert!(done.request.metadata["rebase_repair_pending"].is_null());
     assert_eq!(
@@ -257,6 +281,7 @@ fn deletion_replies_keep_both_jobs_on_failure_and_clear_both_on_success() {
         failure: None,
         result: None,
         pr_url: None,
+        usage_attempts: vec![],
         tree_fingerprint: None,
     };
     save(&root, &record).unwrap();
@@ -315,6 +340,7 @@ fn startup_prune_snapshots_github_groups_and_refreshes_deleted_jobs() {
         failure: None,
         result: None,
         pr_url: None,
+        usage_attempts: vec![],
         tree_fingerprint: None,
     };
     let mut plan = implementation.clone();
@@ -618,8 +644,7 @@ fn automatic_recovery_resumes_the_recorded_plan_once() {
     request.session.selection.mode = "plan".into();
     fs::write(&worker, r#"#!/bin/sh
 cat >/dev/null
-printf '%s
-' '{"session_id":"session-1"}' '{"result":{"status":"blocked","summary":"Usage limit exceeded","tests":[],"title":"","body":""}}'
+printf '%s\n' '{"session_id":"session-1"}' '{"result":{"status":"blocked","summary":"Usage limit exceeded","tests":[],"title":"","body":""}}'
 exit 1
 "#).unwrap();
     let initial = manager
@@ -642,8 +667,7 @@ exit 1
         &worker,
         r#"#!/bin/sh
 cat >recovery-input
-printf '%s
-' '{"result":{"status":"ready","summary":"Recovered","tests":[],"title":"Fix","body":"Plan"}}'
+printf '%s\n' '{"result":{"status":"ready","summary":"Recovered","tests":[],"title":"Fix","body":"Plan"}}'
 "#,
     )
     .unwrap();

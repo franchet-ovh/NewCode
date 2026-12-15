@@ -1,6 +1,9 @@
 //! OpenCode adapter for the shared, noninteractive agent-worker protocol.
 use crate::opencode_server::{Event, Server};
-use focus_addon_sdk::{AgentResult, AgentSessionDeletion, AgentWorkerEvent, AgentWorkerInput};
+use focus_addon_sdk::{
+    AgentResult, AgentSessionDeletion, AgentTokenUsage, AgentUsageSnapshot, AgentWorkerEvent,
+    AgentWorkerInput,
+};
 use focus_addon_support::agent::{diagnostic, emit, plan_schema, prompt, schema, validate};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -128,6 +131,57 @@ fn prompt_body(input: &AgentWorkerInput) -> Result<Value, String> {
     }
     Ok(body)
 }
+pub(crate) fn message_usage(info: &Value) -> Option<AgentTokenUsage> {
+    if info["role"] != "assistant" || info["time"]["completed"].is_null() {
+        return None;
+    }
+    let tokens = &info["tokens"];
+    // OpenCode itemizes cached input and reasoning separately.
+    Some(AgentTokenUsage {
+        input_tokens: tokens["input"].as_u64().map(|n| {
+            n.saturating_add(tokens["cache"]["read"].as_u64().unwrap_or(0))
+                .saturating_add(tokens["cache"]["write"].as_u64().unwrap_or(0))
+        }),
+        output_tokens: tokens["output"]
+            .as_u64()
+            .map(|n| n.saturating_add(tokens["reasoning"].as_u64().unwrap_or(0))),
+    })
+}
+
+fn prompt_messages(
+    messages: &Value,
+    previous: &std::collections::BTreeSet<String>,
+) -> Result<Value, String> {
+    let fresh: Vec<_> = messages
+        .as_array()
+        .ok_or("Unsupported OpenCode message response")?
+        .iter()
+        .filter(|m| {
+            m["info"]["id"]
+                .as_str()
+                .is_some_and(|id| !previous.contains(id))
+        })
+        .collect();
+    let prompt = fresh
+        .iter()
+        .find(|m| m["info"]["role"] == "user")
+        .and_then(|m| m["info"]["id"].as_str());
+    Ok(Value::Array(
+        fresh
+            .into_iter()
+            .filter(|m| {
+                let parent = m["info"]["parentID"].as_str();
+                m["info"]["role"] == "assistant"
+                    && match parent {
+                        Some(parent) => prompt == Some(parent),
+                        None => true, // Older message responses may omit the parent ID.
+                    }
+            })
+            .cloned()
+            .collect(),
+    ))
+}
+
 fn result(messages: &Value) -> Result<Option<AgentResult>, String> {
     let Some(messages) = messages.as_array() else {
         return Err("Unsupported OpenCode message response".into());
@@ -148,6 +202,9 @@ fn result(messages: &Value) -> Result<Option<AgentResult>, String> {
             .filter(|v| !v.is_null())
             .or_else(|| info.get("structured_output").filter(|v| !v.is_null()))
         {
+            if info["time"]["completed"].is_null() {
+                return Ok(None);
+            }
             let parsed = serde_json::from_value(value.clone())
                 .map_err(|e| format!("Invalid OpenCode structured result: {e}"))?;
             return validate(parsed).map(Some);
@@ -335,6 +392,7 @@ fn run_turn(
         Some(body),
         Some(session),
     )?;
+    let mut usage = std::collections::BTreeMap::new();
     loop {
         check_cancel(cancel)?;
         for (path, kind) in [
@@ -363,19 +421,22 @@ fn run_turn(
             None,
             Some(session),
         )?;
-        let fresh = Value::Array(
-            messages
-                .as_array()
-                .ok_or("Unsupported OpenCode message response")?
-                .iter()
-                .filter(|m| {
-                    m["info"]["id"]
-                        .as_str()
-                        .is_some_and(|id| !previous.contains(id))
-                })
-                .cloned()
-                .collect(),
-        );
+        let fresh = prompt_messages(&messages, &previous)?;
+        for message in fresh.as_array().into_iter().flatten() {
+            let info = &message["info"];
+            if let (Some(id), Some(tokens)) = (info["id"].as_str(), message_usage(info))
+                && usage.get(id) != Some(&tokens)
+            {
+                usage.insert(id.to_owned(), tokens);
+                emit(AgentWorkerEvent {
+                    usage: Some(AgentUsageSnapshot {
+                        id: Some(id.into()),
+                        tokens,
+                    }),
+                    ..Default::default()
+                })?;
+            }
+        }
         if let Some(result) = result(&fresh)? {
             let detail = if result.status == "blocked" {
                 fresh

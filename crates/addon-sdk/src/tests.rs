@@ -112,3 +112,19 @@ fn rejects_truncated_and_oversized_frames() {
     assert!(read_message(&mut io::Cursor::new(b"{")).is_err());
     assert!(read_message(&mut io::Cursor::new(vec![b' '; MAX_MESSAGE + 1])).is_err());
 }
+
+#[test]
+fn worker_usage_is_optional_and_preserves_zero() {
+    let old: crate::AgentWorkerEvent =
+        serde_json::from_str(r#"{"message":"running","session_id":null,"result":null}"#).unwrap();
+    assert!(old.usage.is_none());
+
+    let event: crate::AgentWorkerEvent = serde_json::from_str(
+        r#"{"usage":{"id":"turn-1","tokens":{"input_tokens":0,"output_tokens":null}}}"#,
+    )
+    .unwrap();
+    let wire = serde_json::to_value(event).unwrap();
+    assert_eq!(wire["usage"]["tokens"]["input_tokens"], 0);
+    assert!(wire["usage"]["tokens"]["output_tokens"].is_null());
+    assert!(wire["result"].is_null());
+}

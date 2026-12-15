@@ -207,6 +207,82 @@ impl App {
         )
     }
 
+    fn reconcile_usage_comment<'a>(
+        &mut self,
+        host: &mut impl Host,
+        repo: &Repo,
+        number: u64,
+        jobs: impl Iterator<Item = &'a AgentRecord>,
+    ) -> Result<(), String> {
+        const MARKER: &str = "<!-- focus-agent-token-usage -->";
+        let mut totals = focus_addon_sdk::AgentTokenUsage::default();
+        let mut partial = false;
+        let scope = repo.scope();
+        for job in jobs.filter(|job| {
+            crate::issue_workflow::target(job).is_some_and(|(repo, issue)| {
+                issue == number && repo.scope().eq_ignore_ascii_case(&scope)
+            })
+        }) {
+            partial |= job.usage_attempts.is_empty();
+            for attempt in &job.usage_attempts {
+                partial |= attempt.is_empty();
+                for usage in attempt.values() {
+                    let mut add = |total: &mut Option<u64>, count: Option<u64>| {
+                        if let Some(count) = count {
+                            *total = Some(total.unwrap_or(0).saturating_add(count));
+                        } else {
+                            partial = true;
+                        }
+                    };
+                    add(&mut totals.input_tokens, usage.input_tokens);
+                    add(&mut totals.output_tokens, usage.output_tokens);
+                }
+            }
+        }
+        let qualifier = if partial {
+            " (partial, some usage is unavailable)"
+        } else {
+            ""
+        };
+        let body = format!(
+            "{MARKER}\n**Agents token usage{qualifier}**\n\n{}",
+            totals.display()
+        );
+        let endpoint = format!("{}/issues/{number}", repo.endpoint());
+        let comment = self.post_agent_comment(host, &endpoint, &body, |existing| {
+            existing.lines().next() == Some(MARKER)
+        })?;
+        if let Some(existing) = comment["body"].as_str()
+            && existing != body
+        {
+            let id = comment["id"].as_u64().ok_or("Missing usage comment ID")?;
+            self.api.request(
+                host,
+                self.context.generation,
+                "PATCH",
+                &format!("{}/issues/comments/{id}", repo.endpoint()),
+                Some(json!({"body":body})),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publish_issue_usage(
+        &mut self,
+        host: &mut impl Host,
+        record: &AgentRecord,
+        jobs: &[AgentRecord],
+    ) -> Result<(), String> {
+        if record.owner != "github" {
+            return Ok(());
+        }
+        let (repo, number) =
+            crate::issue_workflow::target(record).ok_or("Missing issue identity")?;
+        let jobs = std::iter::once(record).chain(jobs.iter().filter(|job| job.id != record.id));
+        self.reconcile_usage_comment(host, &repo, number, jobs)
+            .map_err(|error| format!("Could not reconcile issue token usage: {error}"))
+    }
+
     pub(crate) fn ensure_label(
         &mut self,
         host: &mut impl Host,
@@ -345,6 +421,7 @@ impl App {
         host: &mut impl Host,
         record: &AgentRecord,
         allow_repair: bool,
+        jobs: &[AgentRecord],
     ) -> Result<bool, String> {
         let repo: Repo = serde_json::from_value(record.request.metadata["repo"].clone())
             .map_err(|e| e.to_string())?;
@@ -688,6 +765,7 @@ impl App {
             }
             return Err("Issue eligibility changed before automatic merge".into());
         }
+        self.publish_issue_usage(host, record, jobs)?;
         self.request_merge(host, &repo, pr, head)?;
         self.agent_update(
             host,

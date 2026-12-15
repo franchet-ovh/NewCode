@@ -642,6 +642,14 @@ impl Manager {
             diagnostic: None,
             failure: None,
             result: None,
+            usage_attempts: self.records.get(&id).map_or_else(Vec::new, |previous| {
+                if previous.usage_attempts.is_empty() {
+                    // Retain the gap when retrying a record written before usage tracking.
+                    vec![Default::default()]
+                } else {
+                    previous.usage_attempts.clone()
+                }
+            }),
             pr_url: previous_pr,
             tree_fingerprint: None,
         };
@@ -1164,6 +1172,21 @@ fn apply_worker_event(record: &mut AgentRecord, event: AgentWorkerEvent) -> Resu
     if let Some(session) = event.session_id {
         record.remember_session(session);
     }
+    if let Some(usage) = event.usage {
+        let key = usage.id.map_or_else(String::new, |id| {
+            serde_json::json!([record.session_id, id]).to_string()
+        });
+        if !key.is_empty()
+            && let Some(previous) = record
+                .usage_attempts
+                .iter_mut()
+                .find_map(|a| a.get_mut(&key))
+        {
+            *previous = usage.tokens;
+        } else if let Some(attempt) = record.usage_attempts.last_mut() {
+            attempt.insert(key, usage.tokens);
+        }
+    }
     if let Some(result) = event.result {
         record.result = Some(scrub_result(services::validate(result)?));
     }
@@ -1668,6 +1691,8 @@ fn run(
             "\n\nResume publication by resolving the prepared rebase in this worktree. Preserve both the base changes and the issue implementation. Inspect Git status, resolve and stage the conflicted paths, then run `GIT_EDITOR=true git -c rebase.updateRefs=false rebase --continue`. Repeat for each conflicting commit. Do not skip commits, abort, push, or create a pull request. Once the original issue branch is checked out again, run relevant validation and return the normal structured result only after the rebase is complete and the worktree is clean. If Git status shows the rebase already finished, validate the current branch.",
         );
     }
+    record.usage_attempts.push(Default::default());
+    update(record);
     if let Some(session) = shared.as_mut() {
         let (cwd, skill_text) = if let Some(runtime) = &runtime {
             input.writable_roots = input
