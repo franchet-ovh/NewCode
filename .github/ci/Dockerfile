@@ -16,7 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl git python3 sudo file gh xz-utils unzip \
     build-essential pkg-config musl-tools zsh fonts-dejavu-core \
     libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-    libegl1-mesa-dev libgl1-mesa-dev libxcursor-dev libxi-dev libxrandr-dev \
+    libegl1-mesa-dev libgl1-mesa-dev libxcursor-dev libxi-dev libxrandr-dev gh \
     && rm -rf /var/lib/apt/lists/*
 
 COPY install-zig.py /tmp/install-zig.py
