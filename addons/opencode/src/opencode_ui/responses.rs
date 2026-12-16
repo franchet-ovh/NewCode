@@ -53,6 +53,9 @@ impl OpenCodeUi {
                     }
                     self.refresh();
                 }
+                if matches!(operation, Operation::QuestionAnswer { .. }) && self.uses_v2() {
+                    self.refresh_v2_snapshot();
+                }
                 if matches!(operation, Operation::Session) && error.contains("404") {
                     self.session = None;
                     self.select_session(None);
@@ -101,7 +104,27 @@ impl OpenCodeUi {
             }
             Operation::Session => self.session_info = value,
             Operation::History(older) => {
-                let rows = value.as_array().cloned().unwrap_or_default();
+                let v2 = self.uses_v2();
+                let rows = (if v2 { &value["data"] } else { &value })
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                if v2 {
+                    if older || self.history_before.is_none() {
+                        self.history_before = value["cursor"].as_str().map(str::to_owned);
+                    }
+                    if self
+                        .queued_prompt
+                        .as_ref()
+                        .is_some_and(|id| rows.iter().any(|row| row["info"]["id"] == id.as_str()))
+                    {
+                        self.queued_prompt = None;
+                    }
+                    for row in rows {
+                        self.merge_v2_history(row);
+                    }
+                    return;
+                }
                 if older || self.history_before.is_none() {
                     self.history_before = (rows.len() >= 100)
                         .then(|| {
@@ -122,10 +145,22 @@ impl OpenCodeUi {
             }
             Operation::Status => {
                 if let Some(id) = &self.session {
-                    self.busy = value[id]["type"].as_str().is_some_and(|s| s != "idle");
+                    self.busy = self.queued_prompt.is_some()
+                        || value[id]["type"].as_str().is_some_and(|s| s != "idle");
                 }
             }
             Operation::Questions => {
+                if self.uses_v2() {
+                    let Some(forms) = value["data"].as_array() else {
+                        self.error = Some("OpenCode returned an invalid form list".into());
+                        return;
+                    };
+                    self.questions = self.session_requests(Value::Array(forms.clone()));
+                    self.form_answers.retain(|id, _| {
+                        self.questions.iter().any(|form| form["id"] == id.as_str())
+                    });
+                    return;
+                }
                 let mut requests = self.session_requests(value);
                 requests.extend(self.questions.iter().filter(|p| p["_v2"] == true).cloned());
                 self.questions = requests;
@@ -147,11 +182,16 @@ impl OpenCodeUi {
                 }
             }
             Operation::Send { text, draft, .. } => {
+                if self.uses_v2() {
+                    self.queued_prompt = value["data"]["id"].as_str().map(str::to_owned);
+                    self.refresh();
+                }
                 if draft && self.input.trim() == text {
                     self.input.clear();
                 }
             }
             Operation::Abort => {
+                self.queued_prompt = None;
                 self.turn_cancelled = true;
                 self.busy = false;
                 self.refresh();
@@ -159,6 +199,7 @@ impl OpenCodeUi {
             Operation::QuestionAnswer { id } => {
                 self.questions.retain(|q| string(q, "id") != id);
                 self.answers.remove(&id);
+                self.form_answers.remove(&id);
             }
             Operation::PermissionAnswer(_) | Operation::Permissions { .. } => unreachable!(),
         }

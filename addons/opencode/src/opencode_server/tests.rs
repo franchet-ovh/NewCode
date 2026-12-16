@@ -153,7 +153,8 @@ fn installed_server_catalog_smoke() {
         std::process::id()
     ));
     std::fs::create_dir_all(&root).unwrap();
-    let mut server = Server::spawn(&root, String::new(), egui::Context::default());
+    let binary = std::env::var("FOCUS_OPENCODE_SMOKE_BINARY").unwrap_or_default();
+    let mut server = Server::spawn(&root, binary, egui::Context::default());
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut ready = false;
     while std::time::Instant::now() < deadline && !ready {
@@ -170,26 +171,56 @@ fn installed_server_catalog_smoke() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(ready, "OpenCode did not become ready");
-    let providers = server.request("GET", "/provider".into(), None).unwrap();
-    let agents = server.request("GET", "/agent".into(), None).unwrap();
-    let mut received = 0;
-    while std::time::Instant::now() < deadline && received < 2 {
-        for event in server.drain() {
-            if let Event::Reply(id, result) = event {
-                let value = result.unwrap();
-                if id == providers {
-                    assert!(value["all"].is_array());
-                    received += 1;
-                }
-                if id == agents {
-                    assert!(value.is_array());
-                    received += 1;
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let providers = smoke_request(&mut server, "GET", "/provider", None);
+    assert!(providers["all"].is_array());
+    assert!(smoke_request(&mut server, "GET", "/agent", None).is_array());
+    let created = smoke_request(
+        &mut server,
+        "POST",
+        "/session",
+        Some(serde_json::json!({"title":"Focus smoke session"})),
+    );
+    let id = created["id"].as_str().expect("session ID");
+    let list = smoke_request(&mut server, "GET", "/session?roots=true&limit=50", None);
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .any(|session| session["id"] == id)
+    );
+    let path = format!("/session/{id}");
+    assert_eq!(smoke_request(&mut server, "GET", &path, None)["id"], id);
+    smoke_request(&mut server, "DELETE", &path, None);
+
+    if server.protocol() == Protocol::V2 {
+        let other_root = root.with_extension("other");
+        std::fs::create_dir_all(&other_root).unwrap();
+        let mut attached = server.connect(&other_root).expect("shared connection");
+        let other = smoke_request(
+            &mut attached,
+            "POST",
+            "/session",
+            Some(serde_json::json!({})),
+        );
+        let other_id = other["id"].as_str().expect("second session ID");
+        assert_eq!(other["directory"], other_root.to_string_lossy().as_ref());
+        let list = smoke_request(&mut server, "GET", "/session?roots=true&limit=50", None);
+        assert!(
+            list.as_array()
+                .unwrap()
+                .iter()
+                .all(|session| session["id"] != other_id)
+        );
+        smoke_request(
+            &mut attached,
+            "DELETE",
+            &format!("/session/{other_id}"),
+            None,
+        );
+        drop(attached);
+        std::fs::remove_dir_all(other_root).unwrap();
     }
-    assert_eq!(received, 2);
+
     let pid = server.child.lock().unwrap().as_ref().unwrap().id();
     drop(server);
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -205,8 +236,37 @@ fn installed_server_catalog_smoke() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+fn smoke_request(server: &mut Server, method: &str, path: &str, body: Option<Value>) -> Value {
+    let id = server.request(method, path.into(), body).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        for event in server.drain() {
+            match event {
+                Event::Reply(request, result) if request == id => return result.unwrap(),
+                Event::Closed(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "No response for {path}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 impl Server {
     pub(crate) fn capture() -> (Self, Receiver<Request>, Sender<Event>) {
+        Self::capture_with_endpoint(None)
+    }
+
+    pub(crate) fn capture_as(protocol: Protocol) -> (Self, Receiver<Request>, Sender<Event>) {
+        Self::capture_with_endpoint(Some(worker::Connection::test(protocol)))
+    }
+
+    fn capture_with_endpoint(
+        endpoint: Option<worker::Connection>,
+    ) -> (Self, Receiver<Request>, Sender<Event>) {
         let (tx, events) = mpsc::channel();
         let (commands, rx) = mpsc::channel();
         (
@@ -216,7 +276,7 @@ impl Server {
                 next: 1,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 child: Arc::new(Mutex::new(None)),
-                endpoint: Arc::new(Mutex::new(None)),
+                endpoint: Arc::new(Mutex::new(endpoint)),
             },
             rx,
             tx,

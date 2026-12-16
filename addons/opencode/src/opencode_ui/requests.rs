@@ -70,6 +70,10 @@ impl OpenCodeUi {
         self.busy = false;
         self.questions.clear();
         self.answers.clear();
+        self.form_answers.clear();
+        self.live_parts.clear();
+        self.queued_prompt = None;
+        self.refresh_after_snapshot = false;
         if self.session.is_some() {
             self.refresh();
         } else {
@@ -87,19 +91,26 @@ impl OpenCodeUi {
             return;
         };
         self.refresh_permissions(&id, false);
-        for (operation, path) in [
+        let mut operations = vec![
             (Operation::Session, format!("/session/{id}")),
             (
                 Operation::History(false),
                 format!("/session/{id}/message?limit=100"),
             ),
             (Operation::Status, "/session/status".into()),
-            (Operation::Questions, "/question".into()),
-            (
-                Operation::QuestionsV2,
-                format!("/api/session/{id}/question"),
-            ),
-        ] {
+        ];
+        if self.uses_v2() {
+            operations.push((Operation::Questions, format!("/api/session/{id}/form")));
+        } else {
+            operations.extend([
+                (Operation::Questions, "/question".into()),
+                (
+                    Operation::QuestionsV2,
+                    format!("/api/session/{id}/question"),
+                ),
+            ]);
+        }
+        for (operation, path) in operations {
             if !self.requests.values().any(|p| {
                 p.epoch == self.epoch
                     && std::mem::discriminant(&p.operation) == std::mem::discriminant(&operation)
@@ -108,6 +119,24 @@ impl OpenCodeUi {
             }
         }
     }
+    pub(super) fn loading_v2_snapshot(&self) -> bool {
+        self.requests.values().any(|request| {
+            request.epoch == self.epoch
+                && matches!(
+                    request.operation,
+                    Operation::History(false) | Operation::Session | Operation::Status
+                )
+        })
+    }
+
+    pub(super) fn refresh_v2_snapshot(&mut self) {
+        if self.loading_v2_snapshot() {
+            self.refresh_after_snapshot = true;
+        } else {
+            self.refresh();
+        }
+    }
+
     pub(super) fn older_messages(&mut self) {
         if let (Some(id), Some(before)) = (self.session.clone(), self.history_before.clone()) {
             let mut path =
@@ -182,6 +211,10 @@ impl OpenCodeUi {
     }
     pub(super) fn go_ready(&self) -> bool {
         if self.turn_cancelled
+            || (self.uses_v2()
+                && self.session_info["outcome"]
+                    .as_str()
+                    .is_some_and(|outcome| outcome != "succeeded"))
             || self.agent != "plan"
             || !self.agents.iter().any(|a| a == "build")
             || self.busy

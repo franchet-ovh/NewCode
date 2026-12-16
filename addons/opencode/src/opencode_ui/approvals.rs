@@ -8,6 +8,8 @@ impl OpenCodeUi {
             return;
         }
         let mut action = None;
+        let mut form_action = None;
+        let v2 = self.uses_v2();
         let mut permission_action = None;
         egui::ScrollArea::vertical()
             .id_salt(("opencode_approvals", &self.session))
@@ -76,6 +78,21 @@ impl OpenCodeUi {
                 for question in &self.questions {
                     let id = string(question, "id");
                     let answering = self.answering(id);
+                    if v2 {
+                        let answers = self.form_answers.entry(id.into()).or_default();
+                        ui.push_id(id, |ui| {
+                            crate::assistant_ui::content::approval_frame(ui).show(ui, |ui| {
+                                ui.add_enabled_ui(self.stream_online && !answering, |ui| {
+                                    if let Some((method, body)) =
+                                        super::forms::form(ui, question, answers)
+                                    {
+                                        form_action = Some((id.to_owned(), method, body));
+                                    }
+                                });
+                            });
+                        });
+                        continue;
+                    }
                     let questions = question["questions"]
                         .as_array()
                         .cloned()
@@ -184,6 +201,17 @@ impl OpenCodeUi {
             });
         if let Some((key, reply)) = permission_action {
             self.answer_permission(key, reply);
+        }
+        if let Some((id, method, body)) = form_action
+            && let Some(session) = &self.session
+        {
+            let suffix = if method == "POST" { "/reply" } else { "" };
+            self.request(
+                Operation::QuestionAnswer { id: id.clone() },
+                method,
+                format!("/api/session/{session}/form/{id}{suffix}"),
+                body,
+            );
         }
         if let Some((id, mut path, body)) = action {
             if self

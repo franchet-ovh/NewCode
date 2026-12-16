@@ -10,7 +10,14 @@ use std::{
     },
 };
 mod stream;
+pub(crate) mod v2;
 mod worker;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Protocol {
+    V1,
+    V2,
+}
 
 pub(crate) struct Request {
     pub id: u64,
@@ -44,7 +51,7 @@ pub(crate) struct Server {
     next: u64,
     cancelled: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
-    endpoint: Arc<Mutex<Option<String>>>,
+    endpoint: Arc<Mutex<Option<worker::Connection>>>,
 }
 impl Server {
     pub(crate) fn spawn(cwd: &Path, binary_path: String, ctx: egui::Context) -> Self {
@@ -79,7 +86,7 @@ impl Server {
         }
     }
     pub(crate) fn connect(&self, cwd: &Path) -> Option<Self> {
-        let url = self.endpoint.lock().unwrap().clone()?;
+        let connection = self.endpoint.lock().unwrap().clone()?;
         let (tx, events) = mpsc::channel();
         let (commands, rx) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -91,9 +98,14 @@ impl Server {
                 tx,
                 ctx: egui::Context::default(),
             };
-            if let Err(error) =
-                worker::connect(&url, &cwd, rx, &events, &worker_cancel, &server_cancel)
-            {
+            if let Err(error) = worker::connect(
+                &connection,
+                &cwd,
+                rx,
+                &events,
+                &worker_cancel,
+                &server_cancel,
+            ) {
                 events.send(Event::Closed(error));
             }
         });
@@ -103,8 +115,16 @@ impl Server {
             next: 1,
             cancelled,
             child: Arc::new(Mutex::new(None)),
-            endpoint: Arc::new(Mutex::new(None)),
+            endpoint: self.endpoint.clone(),
         })
+    }
+
+    pub(crate) fn protocol(&self) -> Protocol {
+        self.endpoint
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(Protocol::V1, |connection| connection.protocol)
     }
 
     pub(crate) fn request(
