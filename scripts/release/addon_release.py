@@ -12,8 +12,8 @@ TARGETS = {"x86_64-unknown-linux-musl": ("linux-musl-amd64", ".tar.gz"),
            "aarch64-unknown-linux-musl": ("linux-musl-arm64", ".tar.gz"),
            "x86_64-unknown-linux-gnu": ("linux-amd64", ".tar.gz"),
            "aarch64-unknown-linux-gnu": ("linux-arm64", ".tar.gz"),
-           "x86_64-apple-darwin": ("macos-amd64", ".dmg"),
-           "aarch64-apple-darwin": ("macos-arm64", ".dmg")}
+           "x86_64-apple-darwin": ("macos-amd64", ".tar.gz"),
+           "aarch64-apple-darwin": ("macos-arm64", ".tar.gz")}
 RELEASE_TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 
 MACOS_TARGETS = ("x86_64-apple-darwin", "aarch64-apple-darwin")

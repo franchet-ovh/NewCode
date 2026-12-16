@@ -1,10 +1,13 @@
 Focus Editor for Intel and Apple Silicon (macOS 11 or newer)
 
 Choose macos-amd64 for an Intel Mac or macos-arm64 for an Apple Silicon Mac.
-Verify the download with: shasum -a 256 -c SHA256SUMS-macos
-Keep both DMGs beside the checksum file to verify both downloads together.
+Download the matching SHA256SUMS-macos-amd64 or SHA256SUMS-macos-arm64 file.
+From the download directory, run shasum -a 256 -c with that checksum filename.
+The legacy SHA256SUMS-macos file verifies both architecture archives together.
 
-Drag Focus Editor.app to Applications, then open it from Applications.
+Double-click the tar.gz archive in Finder to extract it. Drag Focus Editor.app
+to Applications, then open it from Applications. If upgrading from a DMG-based
+version, quit the editor and replace the old app with this extracted copy.
 The editor opens a native desktop window by default; --ui selects it explicitly.
 Use --browser for a dedicated Chromium or Google Chrome window (WebGL 2 required),
 with a temporary private profile and the renderer sandbox enabled.

@@ -124,13 +124,13 @@ fn architecture_checksums_allow_independent_publication_and_legacy_fallback() {
     assert!(select(vec![duplicate], &current, linux).is_none());
 
     let mut mac = release("v0.9.0", false, true);
-    mac.assets[0].name = "focus-editor-v0.9.0-macos-arm64.dmg".into();
+    mac.assets[0].name = "focus-editor-v0.9.0-macos-arm64.tar.gz".into();
     mac.assets[1].name = "SHA256SUMS-macos-arm64".into();
     assert!(
         select(
             vec![mac],
             &current,
-            ("macos-arm64", "dmg", "SHA256SUMS-macos")
+            ("macos-arm64", "tar.gz", "SHA256SUMS-macos")
         )
         .is_some()
     );
@@ -149,15 +149,23 @@ fn checksum_requires_one_valid_exact_filename() {
 }
 
 #[test]
-fn macos_uses_only_existing_matching_dmg_and_checksum_assets() {
+fn macos_uses_only_existing_matching_archive_and_checksum_assets() {
     let current = Version::new(0, 7, 0);
-    let mac = ("macos-arm64", "dmg", "SHA256SUMS-macos");
+    let mac = ("macos-arm64", "tar.gz", "SHA256SUMS-macos");
     assert!(select(vec![release("v0.8.0", false, true)], &current, mac).is_none());
     let mut published = release("v0.8.0", false, true);
     published.assets[0].name = "focus-editor-v0.8.0-macos-arm64.dmg".into();
+    published.assets[1].name = "SHA256SUMS-macos".into();
     assert!(select(vec![published], &current, mac).is_none());
     let mut published = release("v0.8.0", false, true);
-    published.assets[0].name = "focus-editor-v0.8.0-macos-arm64.dmg".into();
+    published.assets[0].name = "focus-editor-v0.8.0-macos-amd64.tar.gz".into();
+    published.assets[1].name = "SHA256SUMS-macos".into();
+    assert!(select(vec![published], &current, mac).is_none());
+    let mut published = release("v0.8.0", false, true);
+    published.assets[0].name = "focus-editor-v0.8.0-macos-arm64.tar.gz".into();
+    assert!(select(vec![published], &current, mac).is_none());
+    let mut published = release("v0.8.0", false, true);
+    published.assets[0].name = "focus-editor-v0.8.0-macos-arm64.tar.gz".into();
     published.assets[1].name = "SHA256SUMS-macos".into();
     assert_eq!(
         select(vec![published], &current, mac).unwrap().version,

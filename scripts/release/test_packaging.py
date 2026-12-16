@@ -12,7 +12,7 @@ import tomllib
 import unittest
 from unittest import mock
 
-from package import MACOS_TARGETS, RELEASE_TARGETS, asset_name, package_linux, verify_binary
+from package import MACOS_TARGETS, RELEASE_TARGETS, asset_name, package_linux, package_macos, verify_binary
 import importlib.util
 
 spec = importlib.util.spec_from_file_location("install_addons", Path(__file__).with_name("install-addons.py"))
@@ -60,7 +60,7 @@ class PackagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             names = [asset_name("v1.2.3", target) for target in MACOS_TARGETS]
-            self.assertEqual(set(names), {"focus-editor-v1.2.3-macos-amd64.dmg", "focus-editor-v1.2.3-macos-arm64.dmg"})
+            self.assertEqual(set(names), {"focus-editor-v1.2.3-macos-amd64.tar.gz", "focus-editor-v1.2.3-macos-arm64.tar.gz"})
             for name in names:
                 (root / name).write_bytes(name.encode())
 
@@ -145,6 +145,50 @@ class PackagingTests(unittest.TestCase):
                 self.assertTrue(archive.getmember("focus-editor-server").mode & 0o111)
                 self.assertEqual(archive.extractfile("focus-editor-server").read(), server.read_bytes())
                 self.assertEqual(archive.extractfile("focus-editor").read(), binary.read_bytes())
+
+    def test_macos_archive_contains_app_and_legal_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ("focus-editor", "focus-editor-server"):
+                binary = root / name
+                binary.write_bytes(name.encode())
+                binary.chmod(0o755)
+            stage = root / "stage"
+            stage.mkdir()
+            (stage / "auth.json").write_text("must not ship")
+            output = root / "release.tar.gz"
+
+            def run(*args):
+                if args[:2] == ("cargo", "metadata"):
+                    return json.dumps({"packages": [{"name": "focus-editor", "version": "1.2.3"}]})
+                if args[:4] == ("codesign", "--force", "--sign", "-") and args[4].endswith(".app"):
+                    signature = Path(args[4]) / "Contents/_CodeSignature"
+                    signature.mkdir()
+                    (signature / "CodeResources").write_bytes(b"fixture signature")
+                if args[1:] == ("--version",):
+                    executable = Path(args[0])
+                    self.assertNotEqual(executable, stage / "Focus Editor.app/Contents/MacOS" / executable.name)
+                    self.assertTrue(executable.stat().st_mode & 0o111)
+                    return f"{executable.name} 1.2.3"
+                return ""
+
+            with mock.patch("package.run", side_effect=run) as commands:
+                package_macos(root / "focus-editor", output, stage)
+            verified = [call.args[-1] for call in commands.call_args_list if call.args[:2] == ("codesign", "--verify")]
+            self.assertEqual(len(verified), 2)
+            self.assertNotEqual(verified[0], verified[1])
+            with tarfile.open(output) as archive:
+                files = {member.name for member in archive if member.isfile()}
+                self.assertEqual(files, {
+                    "INSTALL.txt", "LICENSE", "THIRD_PARTY_NOTICES.txt",
+                    "Focus Editor.app/Contents/Info.plist",
+                    "Focus Editor.app/Contents/MacOS/focus-editor",
+                    "Focus Editor.app/Contents/MacOS/focus-editor-server",
+                    "Focus Editor.app/Contents/Resources/LICENSE",
+                    "Focus Editor.app/Contents/Resources/THIRD_PARTY_NOTICES.txt",
+                    "Focus Editor.app/Contents/_CodeSignature/CodeResources",
+                })
+                self.assertTrue(all(member.isfile() or member.isdir() for member in archive.getmembers()))
 
     def test_collection_only_delegates_selected_addons(self):
         with tempfile.TemporaryDirectory() as temporary:

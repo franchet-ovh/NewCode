@@ -111,25 +111,22 @@ def package_macos(binary, output, stage):
     run("codesign", "--force", "--sign", "-", str(contents / "MacOS/focus-editor-server"))
     run("codesign", "--force", "--sign", "-", str(app))
     run("codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app))
-    os.symlink("/Applications", stage / "Applications")
     shutil.copy2(Path(__file__).with_name("INSTALL-macos.txt"), stage / "INSTALL.txt")
     shutil.copy2("LICENSE", stage / "LICENSE")
     shutil.copy2("THIRD_PARTY_NOTICES.txt", stage / "THIRD_PARTY_NOTICES.txt")
-    run("hdiutil", "create", "-volname", "Focus Editor", "-srcfolder", str(stage),
-        "-format", "UDZO", "-ov", str(output))
-    run("hdiutil", "verify", str(output))
-    # Verify the mounted image, including its app signature and drag-and-drop link.
-    mount = stage.parent / "mounted"
-    mount.mkdir()
-    run("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", str(mount), str(output))
-    try:
-        assert (mount / "Applications").is_symlink()
-        assert os.readlink(mount / "Applications") == "/Applications"
-        run("codesign", "--verify", "--deep", "--strict", str(mount / "Focus Editor.app"))
-        assert run(str(mount / "Focus Editor.app/Contents/MacOS/focus-editor"), "--version").startswith("focus-editor ")
-        assert run(str(mount / "Focus Editor.app/Contents/MacOS/focus-editor-server"), "--version").startswith("focus-editor-server ")
-    finally:
-        run("hdiutil", "detach", str(mount))
+    assets = ("Focus Editor.app", "INSTALL.txt", "LICENSE", "THIRD_PARTY_NOTICES.txt")
+    # Use plain tar headers so the updater can read entries without extensions.
+    with tarfile.open(output, "w:gz", format=tarfile.USTAR_FORMAT) as archive:
+        for name in assets:
+            archive.add(stage / name, arcname=name)
+    with tempfile.TemporaryDirectory(prefix="focus-release-smoke-") as extracted:
+        with tarfile.open(output) as archive:
+            archive.extractall(extracted, filter="data")
+        app = Path(extracted) / "Focus Editor.app"
+        run("codesign", "--verify", "--deep", "--strict", str(app))
+        for name in ("focus-editor", "focus-editor-server"):
+            if run(str(app / "Contents/MacOS" / name), "--version") != f"{name} {version}":
+                raise RuntimeError(f"Packaged {name} version smoke test failed")
 
 
 def main():

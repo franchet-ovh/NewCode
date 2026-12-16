@@ -219,27 +219,144 @@ fn archive_rejects_links_duplicates_and_missing_server() {
     }
 }
 
-#[test]
-fn macos_detaches_after_verification_or_copy_failure() {
-    for fail in ["", "/usr/bin/codesign", "/usr/bin/ditto"] {
-        let root = tempfile::tempdir().unwrap();
-        let mut calls = Vec::new();
-        let result = unpack_macos_with(Path::new("release.dmg"), root.path(), |program, args| {
-            calls.push((
-                program.to_owned(),
-                args.iter()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>(),
-            ));
-            if program == fail {
-                Err("simulated failure".into())
-            } else {
-                Ok(())
-            }
-        });
-        assert_eq!(result.is_err(), !fail.is_empty());
-        assert_eq!(calls[0].1[0], "attach");
-        assert!(calls[0].1.contains(&"-readonly".to_owned()));
-        assert_eq!(calls.last().unwrap().1[0], "detach");
+fn append_macos_entry(
+    tar: &mut tar::Builder<impl Write>,
+    path: &str,
+    kind: tar::EntryType,
+    size: u64,
+    data: &[u8],
+) {
+    let mut header = tar::Header::new_ustar();
+    header.set_entry_type(kind);
+    header.set_size(size);
+    header.set_mode(0o7777);
+    if kind.is_symlink() || kind.is_hard_link() {
+        header.set_link_name("LICENSE").unwrap();
     }
+    // Write the path bytes directly so unsafe paths reach the extractor.
+    header.as_ustar_mut().unwrap().name[..path.len()].copy_from_slice(path.as_bytes());
+    header.set_cksum();
+    tar.append(&header, data).unwrap();
+}
+
+#[test]
+fn macos_extracts_expected_bundle_and_rejects_unsafe_entries() {
+    use std::os::unix::fs::PermissionsExt;
+    use tar::EntryType;
+
+    for (extra, missing) in [
+        (None, false),
+        (None, true),
+        (Some(("LICENSE", EntryType::Regular, 0)), false),
+        (Some(("../escape", EntryType::Regular, 0)), false),
+        (Some(("/LICENSE", EntryType::Regular, 0)), false),
+        (
+            Some(("Focus Editor.app/../LICENSE", EntryType::Regular, 0)),
+            false,
+        ),
+        (Some(("LICENSE", EntryType::Symlink, 0)), false),
+        (Some(("LICENSE", EntryType::Link, 0)), false),
+        (Some(("LICENSE", EntryType::XHeader, 0)), false),
+        (
+            Some(("LICENSE", EntryType::Regular, 1024 * 1024 * 1024 + 1)),
+            false,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("release.tar.gz");
+        let gzip = flate2::write::GzEncoder::new(
+            File::create(&path).unwrap(),
+            flate2::Compression::fast(),
+        );
+        let mut tar = tar::Builder::new(gzip);
+        if let Some((name, kind, size)) = extra {
+            append_macos_entry(&mut tar, name, kind, size, b"");
+        }
+        for directory in MACOS_DIRECTORIES {
+            append_macos_entry(
+                &mut tar,
+                &format!("{directory}/"),
+                EntryType::Directory,
+                0,
+                b"",
+            );
+        }
+        for file in MACOS_FILES.iter().skip(usize::from(missing)) {
+            append_macos_entry(&mut tar, file, EntryType::Regular, 7, b"fixture");
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+        let unpacked = tempfile::tempdir().unwrap();
+        let result = extract_macos(&path, unpacked.path());
+        if extra.is_some() || missing {
+            assert!(result.is_err(), "{extra:?}, missing: {missing}");
+        } else {
+            result.unwrap();
+            let editor = unpacked.path().join(MACOS_FILES[0]);
+            assert_eq!(fs::read(&editor).unwrap(), b"fixture");
+            assert_eq!(
+                fs::metadata(editor).unwrap().permissions().mode() & 0o7777,
+                0o755
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_packaged_bundle_can_be_installed_updated_and_rolled_back() {
+    let root = tempfile::tempdir().unwrap();
+    let version = env!("CARGO_PKG_VERSION");
+    for name in ["focus-editor", "focus-editor-server"] {
+        let source = root.path().join(format!("{name}.c"));
+        fs::write(
+            &source,
+            format!("#include <stdio.h>\nint main(void) {{ puts(\"{name} {version}\"); }}\n"),
+        )
+        .unwrap();
+        command(
+            "/usr/bin/cc",
+            &[
+                source.as_os_str(),
+                "-o".as_ref(),
+                root.path().join(name).as_os_str(),
+            ],
+        )
+        .unwrap();
+    }
+
+    let stage = root.path().join("stage");
+    fs::create_dir(&stage).unwrap();
+    let archive = root.path().join("release.tar.gz");
+    command(
+        "/usr/bin/env",
+        &[
+            "python3".as_ref(),
+            "-c".as_ref(),
+            "import sys; from pathlib import Path; sys.path.insert(0, 'scripts/release'); from package import package_macos; package_macos(*map(Path, sys.argv[1:]))".as_ref(),
+            root.path().join("focus-editor").as_os_str(),
+            archive.as_os_str(),
+            stage.as_os_str(),
+        ],
+    )
+    .unwrap();
+
+    let installed = root.path().join("installed");
+    fs::create_dir(&installed).unwrap();
+    unpack_macos(&archive, &installed).unwrap();
+    let app = installed.join("Focus Editor.app");
+    let marker = app.join("original-installation");
+    fs::write(&marker, "").unwrap();
+    let transaction = root.path().join("transaction");
+    fs::create_dir(&transaction).unwrap();
+    prepare(&transaction, vec![app.clone()], true, &archive, version).unwrap();
+    assert!(marker.exists());
+    let mut pending = load(&transaction).unwrap().unwrap();
+    commit(&transaction, &mut pending).unwrap();
+    assert!(!marker.exists());
+    for name in ["focus-editor", "focus-editor-server"] {
+        verify_binary(&app.join("Contents/MacOS").join(name), name, version).unwrap();
+    }
+    rollback(&pending).unwrap();
+    assert!(marker.exists());
+    cleanup(&transaction, &pending).unwrap();
 }
