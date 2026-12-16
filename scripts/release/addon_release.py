@@ -6,7 +6,7 @@ import re
 import subprocess
 import tarfile
 import tomllib
-from prepare_version import release_version, replace_version
+from prepare_version import cargo_version_files, release_version, replace_version
 
 TARGETS = {"x86_64-unknown-linux-musl": ("linux-musl-amd64", ".tar.gz"),
            "aarch64-unknown-linux-musl": ("linux-musl-arm64", ".tar.gz"),
@@ -196,32 +196,13 @@ def version_files(manifest_text, project_text, lock_text, version, lower='', upp
     stable(version)
     manifest = tomllib.loads(manifest_text)
     requirement = editor_compatibility(manifest, lower, upper)
-    name = tomllib.loads(project_text)['package']['name']
-    sections = re.split(r'(?m)(?=^\[)', project_text)
-    count = 0
-    for i, section in enumerate(sections):
-        if section.startswith('[package]\n'):
-            sections[i] = replace_version(section, version)
-            count += 1
-    if count != 1:
-        raise ValueError('Expected one Cargo package section')
-    blocks = lock_text.split('[[package]]')
-    matches = 0
-    for i in range(1, len(blocks)):
-        package = tomllib.loads(blocks[i])
-        if package['name'] == name and 'source' not in package:
-            blocks[i] = replace_version(blocks[i], version)
-            matches += 1
-    if matches != 1:
-        raise ValueError('Expected one local package in addon lockfile')
+    result = cargo_version_files(project_text, lock_text, version)
     manifest_text = replace_version(manifest_text, version)
     if lower or upper:
         manifest_text, count = re.subn(r'(?m)^editor_version_req\s*=.*$',
                                       'editor_version_req = ' + json.dumps(requirement), manifest_text)
         if count != 1:
             raise ValueError('Expected one editor_version_req in addon manifest')
-    result = {'addon.toml': manifest_text, 'Cargo.toml': ''.join(sections),
-              'Cargo.lock': '[[package]]'.join(blocks)}
-    for value in result.values():
-        tomllib.loads(value)
+    tomllib.loads(manifest_text)
+    result['addon.toml'] = manifest_text
     return result

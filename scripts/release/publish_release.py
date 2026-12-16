@@ -10,9 +10,8 @@ import tomllib
 
 import addon_index
 import publish_addon
-from addon_release import stable
-from checksums import generate
-from github_api import api, gh
+from addon_release import ALL_ADDON_TARGETS, stable
+from github_api import api, gh, release_pages
 from prepare_version import validate_versions
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -54,33 +53,10 @@ def reserve_editor(repo, tag, sha):
     return False
 
 
-def publish(component, sha, directory):
-    source(sha)
-    manifest, tag = definition(component)
-    repo = os.environ['GH_REPO']
-    if component == 'editor':
-        validate_versions(tag, ROOT)
-        generate(directory, tag, ROOT, platform='all')
-        done = reserve_editor(repo, tag, sha)
-    else:
-        publish_addon.finalize(component, tag, directory)
-        _, done, reserved = publish_addon.reserve(component, sha)
-        if reserved != sha:
-            raise ValueError('Rerun the original release source; the tested SHA must match its tag')
-    if done:
-        print(f'{tag} is already published; repairing registration/latest only')
-    else:
-        gh('release', 'upload', tag, '--repo', repo,
-           *(str(p) for p in sorted(directory.iterdir())), '--clobber')
-        gh('release', 'edit', tag, '--repo', repo, '--draft=false', '--latest=false')
-    if component == 'editor':
-        repair_latest(repo)
-
-
 def repair_latest(repo):
     def newest():
         versions = []
-        for page in publish_addon.release_pages(repo):
+        for page in release_pages(repo):
             for release in page:
                 if release['draft'] or release['prerelease']:
                     continue
@@ -103,39 +79,39 @@ def repair_latest(repo):
     raise RuntimeError('Editor latest changed repeatedly; retry publication to reconcile it')
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=['package', 'plan', 'publish', 'index'])
     parser.add_argument('--component', required=True)
     parser.add_argument('--source-sha')
-    parser.add_argument('--target')
+    parser.add_argument('--target', choices=ALL_ADDON_TARGETS)
     from platform_release import PLATFORMS
     parser.add_argument('--platform', choices=PLATFORMS)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.command == 'package':
+        if not args.target:
+            parser.error('package requires --target')
+    elif not args.platform or not args.source_sha:
+        parser.error('plan, publish, and index require --platform and --source-sha')
     manifest, tag = definition(args.component)
     if args.command == 'package':
         if args.component == 'editor':
             subprocess.run([sys.executable, str(ROOT / 'scripts/release/package.py'), args.target, tag], check=True, cwd=ROOT)
         else:
-            subprocess.run([sys.executable, str(ROOT / 'scripts/release/publish_addon.py'), 'package', '--addon', args.component, '--tag', tag, '--target', args.target], check=True, cwd=ROOT)
+            publish_addon.package(args.component, tag, args.target)
+        return
+    if args.command == 'publish':
+        import platform_release
+        platform_release.publish(args.component, args.source_sha, ROOT / 'dist', args.platform, sys.modules[__name__])
         return
     source(args.source_sha)
     if args.command == 'plan':
         if args.component != 'editor':
-            addon_index.ensure_remote_plan(os.environ['GH_REPO'], manifest, incremental=bool(args.platform))
-    elif args.command == 'publish':
-        if args.platform:
-            import platform_release
-            platform_release.publish(args.component, args.source_sha, ROOT / 'dist', args.platform, sys.modules[__name__])
-        else:
-            publish(args.component, args.source_sha, ROOT / 'dist')
+            addon_index.ensure_remote_plan(os.environ['GH_REPO'], manifest, incremental=True)
     elif args.component != 'editor':
-        if args.platform:
-            from platform_release import catalog
-            data, _ = catalog(args.component, manifest, tag, ROOT / 'dist', args.platform)
-            addon_index.update_remote(os.environ['GH_REPO'], args.component, tag, data)
-        else:
-            addon_index.update_remote(os.environ['GH_REPO'], args.component, tag)
+        from platform_release import catalog
+        data, _ = catalog(args.component, manifest, tag, ROOT / 'dist', args.platform)
+        addon_index.update_remote(os.environ['GH_REPO'], args.component, tag, data)
 
 
 if __name__ == '__main__':

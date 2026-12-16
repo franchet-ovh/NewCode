@@ -1,16 +1,43 @@
-import json
-from pathlib import Path
-import tempfile
+from contextlib import redirect_stderr
+from io import StringIO
 import unittest
 from unittest.mock import patch
 import publish_release as release
-from addon_release import NATIVE_ADDON_TARGETS
-from package import asset_name
 
 SHA='a'*40
 
 
 class PublicationTests(unittest.TestCase):
+    def test_missing_platform_or_target_fails_before_accessing_release_state(self):
+        for command in ('plan', 'publish', 'index', 'package'):
+            argv = [command, '--component', 'editor']
+            if command != 'package':
+                argv.extend(['--source-sha', SHA])
+            with self.subTest(command=command), patch.object(release, 'definition') as definition, \
+                 patch.object(release, 'source') as source, redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    release.main(argv)
+                self.assertEqual(error.exception.code, 2)
+                definition.assert_not_called()
+                source.assert_not_called()
+
+    def test_package_uses_shared_addon_packager(self):
+        target = 'x86_64-unknown-linux-musl'
+        tag = 'addon_fixture_1.0.0'
+        with patch.object(release, 'definition', return_value=({}, tag)), \
+             patch.object(release.publish_addon, 'package') as package:
+            release.main(['package', '--component', 'fixture', '--target', target])
+            package.assert_called_once_with('fixture', tag, target)
+
+    def test_publish_uses_architecture_publisher(self):
+        import platform_release
+        with patch.object(release, 'definition', return_value=({}, 'v1.0.0')), \
+             patch.object(platform_release, 'publish') as publish:
+            release.main(['publish', '--component', 'editor', '--source-sha', SHA,
+                          '--platform', 'macos-arm64'])
+            self.assertEqual(publish.call_args.args[:4],
+                             ('editor', SHA, release.ROOT / 'dist', 'macos-arm64'))
+
     def test_editor_reserves_a_draft_at_tested_sha(self):
         with patch.object(release,'api',return_value=None), \
              patch.object(release.publish_addon,'tag_sha',return_value=None), \
@@ -30,52 +57,6 @@ class PublicationTests(unittest.TestCase):
             with self.assertRaises(ValueError):release.reserve_editor('owner/repo','v1.0.0',SHA)
             gh.assert_not_called()
 
-    def test_incomplete_editor_assets_cannot_reserve_or_publish(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(release,'source'), \
-             patch.dict('os.environ',GH_REPO='owner/repo'), \
-             patch.object(release,'definition',return_value=({'version':'1.0.0'},'v1.0.0')), \
-             patch.object(release,'validate_versions'),patch.object(release,'reserve_editor') as reserve:
-            with self.assertRaises(RuntimeError):release.publish('editor',SHA,Path(directory))
-            reserve.assert_not_called()
-
-    def test_complete_editor_assets_publish_then_repair_latest_semver(self):
-        with tempfile.TemporaryDirectory() as directory,patch.dict('os.environ',GH_REPO='owner/repo'), \
-             patch.object(release,'source'),patch.object(release,'definition',return_value=({'version':'1.0.0'},'v1.0.0')), \
-             patch.object(release,'validate_versions'),patch.object(release,'reserve_editor',return_value=False), \
-             patch.object(release.publish_addon,'release_pages',return_value=[[{'tag_name':'v1.0.0','draft':False,'prerelease':False},{'tag_name':'v2.0.0','draft':False,'prerelease':False},{'tag_name':'addon_first_9.0.0','draft':False,'prerelease':False}]]), \
-             patch.object(release,'gh') as gh:
-            for target in NATIVE_ADDON_TARGETS:(Path(directory)/asset_name('v1.0.0',target)).write_bytes(b'archive')
-            release.publish('editor',SHA,Path(directory))
-            self.assertEqual(gh.call_args.args,('release','edit','v2.0.0','--repo','owner/repo','--latest=true'))
-            upload=gh.call_args_list[0].args
-            self.assertEqual(upload[:3],('release','upload','v1.0.0'))
-            self.assertTrue((Path(directory)/'SHA256SUMS').exists())
-            self.assertTrue((Path(directory)/'SHA256SUMS-macos').exists())
-
-    def test_addon_failure_cannot_create_a_release(self):
-        with patch.object(release,'source'),patch.object(release,'definition',return_value=({},'addon_first_1.0.0')), \
-             patch.object(release.publish_addon,'finalize',side_effect=ValueError('bad checksum')), \
-             patch.object(release.publish_addon,'reserve') as reserve,patch.object(release,'gh') as gh,patch.dict('os.environ',GH_REPO='owner/repo'):
-            with self.assertRaises(ValueError):release.publish('first',SHA,Path('dist'))
-            reserve.assert_not_called();gh.assert_not_called()
-
-    def test_completed_addon_retries_preserve_assets_and_source_sha(self):
-        with patch.object(release, 'source'), \
-             patch.object(release, 'definition', return_value=({}, 'addon_first_1.0.0')), \
-             patch.object(release.publish_addon, 'finalize'), \
-             patch.object(release.publish_addon, 'reserve', return_value=('addon_first_1.0.0', True, SHA)), \
-             patch.object(release, 'gh') as gh, patch.dict('os.environ', GH_REPO='owner/repo'):
-            release.publish('first', SHA, Path('dist'))
-            gh.assert_not_called()
-        with patch.object(release, 'source'), \
-             patch.object(release, 'definition', return_value=({}, 'addon_first_1.0.0')), \
-             patch.object(release.publish_addon, 'finalize'), \
-             patch.object(release.publish_addon, 'reserve', return_value=('addon_first_1.0.0', False, 'b'*40)), \
-             patch.object(release, 'gh') as gh, patch.dict('os.environ', GH_REPO='owner/repo'):
-            with self.assertRaisesRegex(ValueError, 'tested SHA'):
-                release.publish('first', SHA, Path('dist'))
-            gh.assert_not_called()
-
     def test_source_must_equal_checkout_and_be_on_main(self):
         with patch.object(release.subprocess,'check_output',return_value='b'*40):
             with self.assertRaises(ValueError):release.source(SHA)
@@ -86,7 +67,19 @@ class PublicationTests(unittest.TestCase):
     def test_latest_rechecks_when_a_newer_editor_publishes_concurrently(self):
         older = {'tag_name': 'v1.0.0', 'draft': False, 'prerelease': False}
         newer = dict(older, tag_name='v2.0.0')
-        with patch.object(release.publish_addon, 'release_pages', side_effect=[[[older]], [[older, newer]], [[older, newer]]]), \
+        with patch.object(release, 'release_pages', side_effect=[[[older]], [[older, newer]], [[older, newer]]]), \
              patch.object(release, 'gh') as gh:
             release.repair_latest('owner/repo')
             self.assertEqual([call.args[2] for call in gh.call_args_list], ['v1.0.0', 'v2.0.0'])
+
+    def test_latest_selects_highest_public_stable_editor_version(self):
+        releases = [dict(tag_name=tag, draft=draft, prerelease=prerelease)
+                    for tag, draft, prerelease in (
+                        ('v1.9.0', False, False), ('v1.10.0', False, False),
+                        ('addon_first_99.0.0', False, False), ('v3.0.0', True, False),
+                        ('v2.0.0-rc.1', False, True))]
+        with patch.object(release, 'release_pages', return_value=[releases]), \
+             patch.object(release, 'gh') as gh:
+            release.repair_latest('owner/repo')
+            gh.assert_called_once_with('release', 'edit', 'v1.10.0', '--repo',
+                                       'owner/repo', '--latest=true')

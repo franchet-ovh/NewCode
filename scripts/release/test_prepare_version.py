@@ -6,13 +6,27 @@ import tomllib
 import unittest
 from unittest import mock
 
-from prepare_version import editor_version_files, release_version, validate_versions
+from addon_release import next_version
+from prepare_version import cargo_version_files, editor_version_files, release_version, validate_versions
 from package import verify_binary
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 class VersionTests(unittest.TestCase):
+    def test_shared_version_update_preserves_dependencies_and_rejects_ambiguous_local_packages(self):
+        project = '[package]\nname="fixture"\nversion="1.0.0"\n[dependencies]\nother="1.0"\n'
+        local = '[[package]]\nname="fixture"\nversion="1.0.0"\n'
+        registry = local + 'source="registry+https://example.test/index"\n'
+        other = '[[package]]\nname="other"\nversion="1.0.0"\n'
+        result = cargo_version_files(project, 'version=4\n' + local + registry + other, '1.1.0')
+        self.assertEqual(tomllib.loads(result['Cargo.toml'])['dependencies'], {'other': '1.0'})
+        self.assertEqual([p['version'] for p in tomllib.loads(result['Cargo.lock'])['package']],
+                         ['1.1.0', '1.0.0', '1.0.0'])
+        for lock in (registry + other, local + local):
+            with self.assertRaisesRegex(ValueError, 'Expected one local package'):
+                cargo_version_files(project, lock, '1.1.0')
+
     def test_tags(self):
         for tag in ("1.2.3", "v1.2.3", "v1.2.3-rc.1+build.2"):
             self.assertEqual(release_version(tag), tag.removeprefix("v"))
@@ -50,3 +64,14 @@ class VersionTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(RuntimeError, "version"):
                         verify_binary(Path("binary"), "x86_64-unknown-linux-gnu", "focus-addon-github", "2.3.4")
+
+
+class AddonVersionTests(unittest.TestCase):
+    def test_versions(self):
+        self.assertEqual(next_version('0.4.8', []), '0.4.9')
+        self.assertEqual(next_version('0.4.8', ['0.4.9', '0.5.2']), '0.5.3')
+        self.assertEqual(next_version('0.6.0', ['0.5.2']), '0.6.1')
+        self.assertEqual(next_version('0.4.8', ['0.4.9'], '1.0.0'), '1.0.0')
+        for invalid in ['0.4.8', '0.4.9', '1.0.0-1', '1.0.0+build', '01.0.0']:
+            with self.assertRaises(ValueError):
+                next_version('0.4.8', ['0.4.9'], invalid)

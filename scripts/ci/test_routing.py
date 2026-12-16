@@ -32,12 +32,6 @@ class RoutingTests(unittest.TestCase):
             self.assertFalse(routing.route('push', dict(event(), deleted=True), 'owner/repo')['run'])
             pages.assert_not_called()
 
-    def test_paginated_json_arrays_and_objects(self):
-        with patch.object(routing, 'gh', return_value='[1,2]\n[3]'):
-            self.assertEqual(routing.pages('owner/repo', 'pulls'), [[1,2],[3]])
-        with patch.object(routing, 'gh', return_value='{"workflow_runs":[]}\n{"workflow_runs":[1]}'):
-            self.assertEqual(len(routing.pages('owner/repo', 'runs')), 2)
-
     def test_pr_cancels_only_its_included_push_runs_not_pr_or_newer_work(self):
         runs = [{'id': i, 'event': kind, 'head_branch': branch, 'head_sha': sha, 'status': status}
                 for i, kind, branch, sha, status in [

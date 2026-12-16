@@ -69,6 +69,30 @@ class Remote:
 
 
 class PlatformTests(unittest.TestCase):
+    def test_invalid_editor_assets_preserve_existing_architecture_checksums(self):
+        for group in platform.PLATFORMS:
+            for invalid in ('missing', 'empty', 'symlink', 'unexpected'):
+                with self.subTest(platform=group, invalid=invalid), tempfile.TemporaryDirectory() as temporary:
+                    directory = Path(temporary)
+                    target = platform.targets('editor', {}, group)[0]
+                    asset = directory / asset_name('v1.0.0', target)
+                    asset.write_bytes(b'archive')
+                    platform.prepare('editor', {}, 'v1.0.0', directory, group)
+                    checksum = directory / f'SHA256SUMS-{group}'
+                    original = checksum.read_bytes()
+                    if invalid == 'missing':
+                        asset.unlink()
+                    elif invalid == 'empty':
+                        asset.write_bytes(b'')
+                    elif invalid == 'symlink':
+                        asset.unlink()
+                        asset.symlink_to(checksum)
+                    else:
+                        (directory / 'unexpected').write_bytes(b'extra')
+                    with self.assertRaises(ValueError):
+                        platform.prepare('editor', {}, 'v1.0.0', directory, group)
+                    self.assertEqual(checksum.read_bytes(), original)
+
     def test_editor_publishes_one_architecture_then_adds_another_without_clobber(self):
         remote = Remote()
         with tempfile.TemporaryDirectory() as temporary, patch.dict('os.environ', GH_REPO=REPO), \

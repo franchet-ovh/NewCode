@@ -44,14 +44,7 @@ jobs:
         if: runner.os == 'macOS'
         with:
           python-version: '3.13'
-      - uses: ./.github/actions/linux-checks
-        if: runner.os == 'Linux'
-        with:
-          component: ${{ matrix.component }}
-          target: ${{ matrix.target }}
-          build-release: ${{ matrix.release && 'true' || 'false' }}
-      - uses: ./.github/actions/macos-checks
-        if: runner.os == 'macOS'
+      - uses: ./.github/actions/component-checks
         with:
           component: ${{ matrix.component }}
           target: ${{ matrix.target }}

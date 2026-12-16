@@ -1,0 +1,184 @@
+name: Component release checks
+description: Native Linux and macOS toolchains, formatting, Clippy, tests, and cached release builds
+inputs:
+  target:
+    description: Native Rust target triple
+    required: true
+  component:
+    description: editor, shared crate, or addon ID
+    default: editor
+  run-tests:
+    description: Run normal tests (disable only for dedicated container integration setup)
+    default: 'true'
+  build-release:
+    description: Build optimized binaries and populate the shared release cache
+    default: 'false'
+  rust-version:
+    description: macOS toolchain (keep aligned with the Linux CI image)
+    default: '1.99.1'
+runs:
+  using: composite
+  steps:
+    - name: Select project and build environment
+      id: project
+      shell: bash
+      env:
+        COMPONENT: ${{ inputs.component }}
+      run: |
+        project=.
+        cache_target=target
+        if [ "$COMPONENT" != editor ]; then
+          if [ -f "crates/$COMPONENT/Cargo.toml" ]; then project="crates/$COMPONENT"; else project="addons/$COMPONENT"; fi
+          cache_target=../../target
+        fi
+        echo "path=$project" >> "$GITHUB_OUTPUT"
+        echo "cache-target=$cache_target" >> "$GITHUB_OUTPUT"
+        echo "prebuilt=${FOCUS_CI_IMAGE:-0}" >> "$GITHUB_OUTPUT"
+    - name: Install Linux build and test dependencies
+      if: runner.os == 'Linux' && inputs.component == 'editor' && steps.project.outputs.prebuilt != '1'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ca-certificates build-essential pkg-config libx11-dev libxkbcommon-dev \
+          libxkbcommon-x11-dev libwayland-dev libegl1-mesa-dev libgl1-mesa-dev \
+          libxcursor-dev libxi-dev libxrandr-dev zsh fonts-dejavu-core
+    - name: Install Rust when the image is unavailable
+      if: steps.project.outputs.prebuilt != '1'
+      shell: bash
+      env:
+        RUST_VERSION: ${{ runner.os == 'macOS' && inputs.rust-version || 'stable' }}
+      run: |
+        if ! command -v rustup >/dev/null 2>&1; then
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "$RUNNER_TEMP/rustup-init.sh"
+          sh "$RUNNER_TEMP/rustup-init.sh" -y --profile minimal --default-toolchain none
+        fi
+        export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+        rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt --component clippy
+        rustup default "$RUST_VERSION"
+    - name: Install portable linker when the image is unavailable
+      if: endsWith(inputs.target, '-musl') && steps.project.outputs.prebuilt != '1'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y musl-tools
+    - name: Verify native toolchain and configure target
+      env:
+        TARGET: ${{ inputs.target }}
+      shell: bash
+      run: |
+        export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+        echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+        host=$(rustc -vV | sed -n 's/^host: //p')
+        if [ "$host" != "${TARGET/-musl/-gnu}" ]; then
+          echo "Native tests require $TARGET, but this runner provides $host" >&2
+          exit 1
+        fi
+        if [ "${FOCUS_CI_IMAGE:-}" = 1 ]; then
+          test "$(rustc --version | awk '{print $2}')" = "$FOCUS_CI_RUST_VERSION"
+          rustup target list --installed | grep -Fx "$TARGET"
+        else
+          rustup target add "$TARGET"
+        fi
+        if [[ "$TARGET" == *-musl ]]; then
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" >> "$GITHUB_ENV"
+          echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
+          echo "CC_aarch64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
+        fi
+    - name: Restore pinned Zig toolchain
+      if: inputs.component == 'editor' && steps.project.outputs.prebuilt != '1'
+      id: zig-cache
+      uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+      with:
+        path: ${{ runner.temp }}/focus-zig
+        key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-zig.py') }}
+    - name: Install or verify Zig and cargo-zigbuild
+      if: inputs.component == 'editor'
+      shell: bash
+      run: |
+        if [ "${FOCUS_CI_IMAGE:-}" = 1 ]; then
+          expected=$(python3 -c 'import runpy; print(runpy.run_path("scripts/install-zig.py")["VERSION"])')
+          test "$(zig version)" = "$expected"
+          cargo zigbuild --version
+        else
+          python3 scripts/install-zig.py "$RUNNER_TEMP/focus-zig"
+          echo "$RUNNER_TEMP/focus-zig" >> "$GITHUB_PATH"
+        fi
+    - name: Save pinned Zig before running tests
+      if: inputs.component == 'editor' && steps.project.outputs.prebuilt != '1' && steps.zig-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+      with:
+        path: ${{ runner.temp }}/focus-zig
+        key: ${{ steps.zig-cache.outputs.cache-primary-key }}
+    - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      with:
+        shared-key: ${{ runner.os }}-${{ inputs.target }}-${{ inputs.component }}-${{ inputs.build-release == 'true' && 'release' || 'debug' }}
+        workspaces: ${{ steps.project.outputs.path }} -> ${{ steps.project.outputs.cache-target }}
+        # A bounded macOS test timeout exits normally, allowing this save.
+        cache-on-failure: ${{ runner.os == 'macOS' }}
+    - name: Check formatting
+      shell: bash
+      env:
+        PROJECT: ${{ steps.project.outputs.path }}
+      run: cargo fmt --check --manifest-path "$PROJECT/Cargo.toml"
+    - name: Run Clippy
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        PROJECT: ${{ steps.project.outputs.path }}
+      run: |
+        cargo clippy --locked --all-targets --manifest-path "$PROJECT/Cargo.toml" \
+          --target-dir "$GITHUB_WORKSPACE/target" --target "$TARGET" -- -D warnings
+    - name: Compile macOS tests (20 minute limit)
+      if: runner.os == 'macOS' && inputs.run-tests == 'true'
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        PROJECT: ${{ steps.project.outputs.path }}
+      run: |
+        python3 scripts/ci/run_bounded.py --timeout 1200 --name 'Compile tests' -- \
+          cargo test --locked --no-run --manifest-path "$PROJECT/Cargo.toml" \
+          --target-dir "$GITHUB_WORKSPACE/target" --target "$TARGET"
+    - name: Run tests (5 minute limit on macOS)
+      if: inputs.run-tests == 'true'
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        PROJECT: ${{ steps.project.outputs.path }}
+      run: |
+        bounded=()
+        test_args=()
+        if [ "$RUNNER_OS" = macOS ]; then
+          bounded=(python3 scripts/ci/run_bounded.py --timeout 300 --name 'Run tests' --)
+          test_args=(-- --nocapture)
+        fi
+        "${bounded[@]}" cargo test --locked --manifest-path "$PROJECT/Cargo.toml" \
+          --target-dir "$GITHUB_WORKSPACE/target" --target "$TARGET" "${test_args[@]}"
+    - name: Build optimized binaries (40 minute limit on macOS)
+      if: inputs.build-release == 'true'
+      shell: bash
+      env:
+        COMPONENT: ${{ inputs.component }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        bounded=()
+        build_args=()
+        if [ "$RUNNER_OS" = macOS ]; then
+          bounded=(python3 scripts/ci/run_bounded.py --timeout 2400 --name 'Build release' --)
+          build_args=(--timings)
+        fi
+        if [ "$COMPONENT" = editor ]; then
+          "${bounded[@]}" cargo build --locked --release --bins --target "$TARGET" "${build_args[@]}"
+        else
+          "${bounded[@]}" python3 scripts/addons.py --release --target "$TARGET" --addon "$COMPONENT"
+        fi
+    - name: Upload hang diagnostics and build timings
+      if: always() && runner.os == 'macOS'
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+      with:
+        name: macos-diagnostics-${{ inputs.target }}-${{ inputs.component }}
+        path: |
+          target/ci-diagnostics/
+          target/cargo-timings/
+        if-no-files-found: ignore
+        retention-days: 7

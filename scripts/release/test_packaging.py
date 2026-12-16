@@ -5,7 +5,6 @@ import json
 from addon_release import package_addons, manifests, assets as addon_files, index_name
 from pathlib import Path
 import subprocess
-import sys
 import tarfile
 import tempfile
 import tomllib
@@ -21,6 +20,12 @@ spec.loader.exec_module(installer)
 
 
 class PackagingTests(unittest.TestCase):
+    def test_asset_names_keep_tags_with_slashes_in_a_single_filename(self):
+        for target in RELEASE_TARGETS + MACOS_TARGETS:
+            name = asset_name('release/v1.2.3', target)
+            self.assertEqual(Path(name).name, name)
+            self.assertTrue(name.startswith('focus-editor-release-v1.2.3-'))
+
     def test_extracted_release_is_installed_by_the_editor(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -54,75 +59,6 @@ class PackagingTests(unittest.TestCase):
                     with mock.patch("package.run", side_effect=[description, architecture, f"binary:\n\t{dependency}"]):
                         with self.assertRaisesRegex(RuntimeError, "Unbundled"):
                             verify_binary(Path("binary"), target)
-
-    def test_macos_checksums_require_both_architectures_and_use_a_separate_manifest(self):
-        script = Path(__file__).with_name("checksums.py").resolve()
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            names = [asset_name("v1.2.3", target) for target in MACOS_TARGETS]
-            self.assertEqual(set(names), {"focus-editor-v1.2.3-macos-amd64.tar.gz", "focus-editor-v1.2.3-macos-arm64.tar.gz"})
-            for name in names:
-                (root / name).write_bytes(name.encode())
-
-            def generate():
-                return subprocess.run([sys.executable, str(script), str(root), "v1.2.3", "--platform", "macos"],
-                                      capture_output=True, text=True)
-
-            self.assertEqual(generate().returncode, 0)
-            manifest = (root / "SHA256SUMS-macos").read_text()
-            self.assertFalse((root / "SHA256SUMS").exists())
-            for name in names:
-                digest = hashlib.sha256((root / name).read_bytes()).hexdigest()
-                self.assertIn(f"{digest}  {name}\n", manifest)
-            self.assertEqual(generate().returncode, 0)
-            for index, name in enumerate(names):
-                asset = root / name
-                data = asset.read_bytes()
-                asset.unlink()
-                self.assertNotEqual(generate().returncode, 0)
-                asset.write_bytes(b"")
-                self.assertNotEqual(generate().returncode, 0)
-                asset.unlink()
-                asset.symlink_to(root / names[1 - index])
-                self.assertNotEqual(generate().returncode, 0)
-                asset.unlink()
-                asset.write_bytes(data)
-            (root / asset_name("v1.2.3", RELEASE_TARGETS[0])).write_bytes(b"unexpected Linux archive")
-            self.assertNotEqual(generate().returncode, 0)
-            self.assertEqual((root / "SHA256SUMS-macos").read_text(), manifest)
-
-    def test_normal_release_requires_four_assets_and_writes_platform_checksums(self):
-        from checksums import generate
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            names = [asset_name('v1.2.3', target) for target in RELEASE_TARGETS + MACOS_TARGETS]
-            for name in names:
-                (root / name).write_bytes(name.encode())
-            generate(root, 'v1.2.3', platform='all')
-            for targets, manifest in ((RELEASE_TARGETS, 'SHA256SUMS'), (MACOS_TARGETS, 'SHA256SUMS-macos')):
-                self.assertEqual((root / manifest).read_text(), ''.join(
-                    f'{hashlib.sha256(name.encode()).hexdigest()}  {name}\n'
-                    for name in sorted(asset_name('v1.2.3', target) for target in targets)))
-            generate(root, 'v1.2.3', platform='all')
-            before = {name: (root / name).read_bytes() for name in ('SHA256SUMS', 'SHA256SUMS-macos')}
-            for name in names:
-                asset = root / name
-                asset.unlink()
-                with self.assertRaises(RuntimeError):
-                    generate(root, 'v1.2.3', platform='all')
-                asset.write_bytes(b'')
-                with self.assertRaises(RuntimeError):
-                    generate(root, 'v1.2.3', platform='all')
-                asset.unlink()
-                asset.symlink_to(root / names[(names.index(name) + 1) % len(names)])
-                with self.assertRaises(RuntimeError):
-                    generate(root, 'v1.2.3', platform='all')
-                asset.unlink()
-                asset.write_bytes(name.encode())
-            (root / 'unexpected').write_text('extra')
-            with self.assertRaises(RuntimeError):
-                generate(root, 'v1.2.3', platform='all')
-            self.assertEqual(before, {name: (root / name).read_bytes() for name in before})
 
     def test_linux_archive_keeps_executable_permissions_and_excludes_other_data(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -202,38 +138,6 @@ class PackagingTests(unittest.TestCase):
             command.assert_called_once_with(
                 ["focus-editor", "--install-addon-directory", str(root / "payload/first"), str(root / "app")], check=True
             )
-
-    def test_checksums_require_both_linux_targets_and_reject_macos_assets(self):
-        script = Path(__file__).with_name("checksums.py").resolve()
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            # A release tag containing '/' must still produce safe single filenames.
-            names = [asset_name("release/v1.2.3", target) for target in RELEASE_TARGETS]
-            self.assertEqual(set(names), {
-                "focus-editor-release-v1.2.3-linux-amd64.tar.gz",
-                "focus-editor-release-v1.2.3-linux-arm64.tar.gz",
-            })
-            for name in names:
-                self.assertEqual(Path(name).name, name)
-                (root / name).write_bytes(name.encode())
-
-            def generate():
-                return subprocess.run([sys.executable, str(script), str(root), "release/v1.2.3"],
-                                      capture_output=True, text=True)
-
-            self.assertEqual(generate().returncode, 0)
-            manifest = (root / "SHA256SUMS").read_text()
-            for name in names:
-                digest = hashlib.sha256((root / name).read_bytes()).hexdigest()
-                self.assertIn(f"{digest}  {name}\n", manifest)
-            # Rerunning is safe, but partial builds must not replace a valid manifest.
-            self.assertEqual(generate().returncode, 0)
-            (root / names[0]).unlink()
-            self.assertNotEqual(generate().returncode, 0)
-            self.assertEqual((root / "SHA256SUMS").read_text(), manifest)
-            (root / names[0]).write_bytes(b"replacement")
-            (root / asset_name("release/v1.2.3", "aarch64-apple-darwin")).write_bytes(b"excluded macOS asset")
-            self.assertNotEqual(generate().returncode, 0)
 
     def test_embedded_release_omits_toml_and_installer_inspects_it_with_editor(self):
         with tempfile.TemporaryDirectory() as temporary:

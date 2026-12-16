@@ -167,7 +167,7 @@ The command previews by default. After checking the preview and letting publicat
 
 Install Rust 1.95 or newer and the system libraries required by eframe/winit for your Linux distribution, or Xcode Command Line Tools on macOS. Git must be installed for Source Control. The Codex panel requires an installed, authenticated `codex` executable on your `PATH`. OpenCode requires an installed `opencode` executable with a configured provider; it is disabled by default.
 
-The terminal uses a vendored `egui_tty` 0.2.0 widget and the Ghostty VT engine. Building requires **Zig 0.15.2** on `PATH`; the development container and release workflow install it automatically. To install it into a dedicated build directory:
+The terminal uses a vendored `egui_tty` 0.2.0 widget and the Ghostty VT engine. Building requires **Zig 0.15.2** on `PATH`; the development container and release workflow install it automatically. The install script also installs `cargo-zigbuild` through Cargo if it is missing. To install Zig into a dedicated build directory:
 
 ```sh
 python3 scripts/install-zig.py /tmp/focus-zig

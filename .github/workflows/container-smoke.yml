@@ -25,7 +25,7 @@ jobs:
         with:
           ref: ${{ inputs.source-sha }}
           persist-credentials: false
-      - uses: ./.github/actions/linux-checks
+      - uses: ./.github/actions/component-checks
         with:
           target: ${{ inputs.native }}
           component: editor

@@ -7,6 +7,7 @@ cargo --version
 cargo fmt --version
 cargo clippy --version
 zig version
+cargo zigbuild --version
 python3 -c 'import sys; assert sys.version_info >= (3, 11)'
 git --version
 gh --version

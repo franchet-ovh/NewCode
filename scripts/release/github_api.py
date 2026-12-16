@@ -30,3 +30,31 @@ def api(repo, endpoint, data=None, missing=False):
             return None
         raise
     return json.loads(result)
+
+
+def pages(repo, endpoint, query=None):
+    """Decode consecutive JSON arrays or objects emitted by gh api --paginate.
+
+    Parse the stream ourselves so older GitHub CLI versions work without
+    --slurp, which was added after pagination support.
+    """
+    output = (query or gh)('api', '--paginate', f'repos/{repo}/{endpoint}')
+    decoder = json.JSONDecoder()
+    result = []
+    offset = 0
+    while offset < len(output):
+        if output[offset].isspace():
+            offset += 1
+            continue
+        page, offset = decoder.raw_decode(output, offset)
+        result.append(page)
+    return result
+
+
+def release_pages(repo, query=None):
+    result = pages(repo, 'releases?per_page=100', query=query)
+    if not result:
+        raise ValueError('GitHub returned no release pages')
+    if any(not isinstance(page, list) for page in result):
+        raise ValueError('Expected a GitHub release page to be a JSON array')
+    return result

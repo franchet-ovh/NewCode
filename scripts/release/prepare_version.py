@@ -4,7 +4,6 @@ import re
 import tomllib
 
 
-
 def release_version(tag):
     version = tag.removeprefix("v")
     number = r"(?:0|[1-9][0-9]*)"
@@ -28,16 +27,19 @@ def replace_version(text, version):
 
 def validate_versions(tag, root=Path(".")):
     version = release_version(tag)
-    projects = [root / "Cargo.toml"]
-    for path in projects:
-        if tomllib.loads(path.read_text())["package"]["version"] != version:
-            raise ValueError(f"Cargo version does not match release: {path}")
+    path = root / "Cargo.toml"
+    if tomllib.loads(path.read_text())["package"]["version"] != version:
+        raise ValueError(f"Cargo version does not match release: {path}")
     return version
 
 
 def editor_version_files(project_text, lock_text, tag):
     """Prepare PR contents without writing or stamping the build checkout."""
-    version = release_version(tag)
+    return cargo_version_files(project_text, lock_text, release_version(tag))
+
+
+def cargo_version_files(project_text, lock_text, version):
+    """Update only the Cargo package and its local lockfile entry."""
     name = tomllib.loads(project_text)['package']['name']
     sections = re.split(r'(?m)(?=^\[)', project_text)
     matches = 0
@@ -46,7 +48,7 @@ def editor_version_files(project_text, lock_text, tag):
             sections[index] = replace_version(section, version)
             matches += 1
     if matches != 1:
-        raise ValueError('Expected one editor package section')
+        raise ValueError('Expected one Cargo package section')
     blocks = lock_text.split('[[package]]')
     matches = 0
     for index in range(1, len(blocks)):
@@ -55,7 +57,7 @@ def editor_version_files(project_text, lock_text, tag):
             blocks[index] = replace_version(blocks[index], version)
             matches += 1
     if matches != 1:
-        raise ValueError('Expected one local editor package in Cargo.lock')
+        raise ValueError('Expected one local package in Cargo.lock')
     result = {'Cargo.toml': ''.join(sections), 'Cargo.lock': '[[package]]'.join(blocks)}
     for value in result.values():
         tomllib.loads(value)

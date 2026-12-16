@@ -160,32 +160,6 @@ class AddonReleaseTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, 'staged editor compatibility range'):
                             package_addons(build, output, tag, target, repo, [manifest['id']])
 
-    def test_release_pagination_supports_older_gh_json_streams(self):
-        pages = [[{'tag_name': 'addon_first_0.4.9', 'body': 'brackets [] and newlines\n'}],
-                 [{'tag_name': 'addon_first_0.4.10', 'draft': True}], []]
-        for output in ['\n'.join(json.dumps(page, indent=2) for page in pages),
-                       ''.join(json.dumps(page) for page in pages)]:
-            with patch.object(publisher, 'gh', return_value=' \n' + output + '\n ') as gh:
-                self.assertEqual(publisher.release_pages('owner/repo'), pages)
-                gh.assert_called_once_with('api', '--paginate', 'repos/owner/repo/releases?per_page=100')
-        with patch.object(publisher, 'gh', return_value='[]'):
-            self.assertEqual(publisher.release_pages('owner/repo'), [[]])
-
-    def test_invalid_or_incomplete_release_pages_fail_instead_of_ignoring_versions(self):
-        for output in ['', ' \n ', '{"message":"error"}', '[]\n[{', '[]\ntruncated']:
-            with patch.object(publisher, 'gh', return_value=output):
-                with self.assertRaises(ValueError):
-                    publisher.release_pages('owner/repo')
-
-    def test_versions(self):
-        self.assertEqual(publisher.next_version('0.4.8', []), '0.4.9')
-        self.assertEqual(publisher.next_version('0.4.8', ['0.4.9', '0.5.2']), '0.5.3')
-        self.assertEqual(publisher.next_version('0.6.0', ['0.5.2']), '0.6.1')
-        self.assertEqual(publisher.next_version('0.4.8', ['0.4.9'], '1.0.0'), '1.0.0')
-        for invalid in ['0.4.8', '0.4.9', '1.0.0-1', '1.0.0+build', '01.0.0']:
-            with self.assertRaises(ValueError):
-                publisher.next_version('0.4.8', ['0.4.9'], invalid)
-
     def commit_version(self, root, version, lower='', upper=''):
         path = root / 'addons/first'
         files = version_files(*( (path/name).read_text() for name in ('addon.toml', 'Cargo.toml', 'Cargo.lock')), version, lower, upper)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the pinned Ghostty build toolchain into an explicit directory."""
+"""Install pinned Zig into an explicit directory and cargo-zigbuild via Cargo."""
 import hashlib
 import json
 from pathlib import Path
@@ -14,7 +14,7 @@ from urllib.request import urlopen
 VERSION = "0.15.2"
 
 
-def install(destination):
+def install_zig(destination):
     destination = Path(destination).resolve()
     if (destination / "zig").is_file():
         version = subprocess.check_output([str(destination / "zig"), "version"], text=True).strip()
@@ -40,6 +40,17 @@ def install(destination):
         (toolchain,) = extracted.iterdir()
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(toolchain, destination, dirs_exist_ok=True)
+
+
+def install(destination):
+    install_zig(destination)
+    if subprocess.run(
+        ["cargo", "zigbuild", "--version"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    ).returncode != 0:
+        subprocess.run(["cargo", "install", "--locked", "cargo-zigbuild"], check=True)
 
 
 if __name__ == "__main__":

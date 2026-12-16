@@ -6,8 +6,8 @@ import shutil
 import sys
 import tomllib
 
-from publish_addon import next_version, release_pages, stable
-from github_api import api
+from addon_release import next_version, stable
+from github_api import api, release_pages
 from release_addon import DEFAULT_REPO, bump_version, gh, contents, create_pr, prepare_changes
 from addon_index import remote
 from prepare_version import editor_version_files
