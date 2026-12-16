@@ -78,8 +78,8 @@ fn serve(
         *guard = Some(child);
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Some(url) = line.strip_prefix("opencode server listening on ") {
-                    let _ = url_tx.send(url.trim().to_string());
+                if let Some(result) = startup_endpoint(&line) {
+                    let _ = url_tx.send(result);
                 }
             }
         });
@@ -94,8 +94,8 @@ fn serve(
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        if let Ok(url) = url_rx.recv_timeout(Duration::from_millis(50)) {
-            break url;
+        if let Ok(result) = url_rx.recv_timeout(Duration::from_millis(50)) {
+            break result?;
         }
         if let Some(status) = owned
             .lock()
@@ -247,6 +247,16 @@ fn server_command(cwd: &std::path::Path, program: &str) -> Command {
         .args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
         .current_dir(cwd);
     command
+}
+
+fn startup_endpoint(line: &str) -> Option<Result<String, String>> {
+    if let Some(url) = line.strip_prefix("opencode server listening on ") {
+        return Some(Ok(url.trim().to_owned()));
+    }
+    // OpenCode 2 announces its server without the "opencode" prefix.
+    line.starts_with("server listening on http://").then(|| {
+        Err("OpenCode 2 uses a different server API. Select an OpenCode 1.x executable in Addons → OpenCode → Workspace settings, then restart the addon.".into())
+    })
 }
 
 #[cfg(test)]
