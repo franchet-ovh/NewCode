@@ -32,8 +32,8 @@ pub(super) fn platform() -> Option<(&'static str, &'static str, &'static str)> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Some(("linux-amd64", "tar.gz", "SHA256SUMS")),
         ("linux", "aarch64") => Some(("linux-arm64", "tar.gz", "SHA256SUMS")),
-        ("macos", "x86_64") => Some(("macos-amd64", "dmg", "SHA256SUMS-macos")),
-        ("macos", "aarch64") => Some(("macos-arm64", "dmg", "SHA256SUMS-macos")),
+        ("macos", "x86_64") => Some(("macos-amd64", "tar.gz", "SHA256SUMS-macos")),
+        ("macos", "aarch64") => Some(("macos-arm64", "tar.gz", "SHA256SUMS-macos")),
         _ => None,
     }
 }

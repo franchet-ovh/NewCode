@@ -407,51 +407,102 @@ fn copy_bundle(_: &Path, _: &Path) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn unpack_macos(archive: &Path, destination: &Path) -> Result<(), String> {
-    unpack_macos_with(archive, destination, command)
+    extract_macos(archive, destination)?;
+    command(
+        "/usr/bin/codesign",
+        &[
+            "--verify".as_ref(),
+            "--deep".as_ref(),
+            "--strict".as_ref(),
+            destination.join("Focus Editor.app").as_os_str(),
+        ],
+    )
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn unpack_macos_with(
-    archive: &Path,
-    destination: &Path,
-    mut run: impl FnMut(&str, &[&std::ffi::OsStr]) -> Result<(), String>,
-) -> Result<(), String> {
-    let mount = tempfile::tempdir().map_err(error)?;
-    run(
-        "/usr/bin/hdiutil",
-        &[
-            "attach".as_ref(),
-            "-readonly".as_ref(),
-            "-nobrowse".as_ref(),
-            "-mountpoint".as_ref(),
-            mount.path().as_os_str(),
-            archive.as_os_str(),
-        ],
-    )?;
-    let result = (|| {
-        let app = mount.path().join("Focus Editor.app");
-        run(
-            "/usr/bin/codesign",
-            &[
-                "--verify".as_ref(),
-                "--deep".as_ref(),
-                "--strict".as_ref(),
-                app.as_os_str(),
-            ],
-        )?;
-        run(
-            "/usr/bin/ditto",
-            &[
-                app.as_os_str(),
-                destination.join("Focus Editor.app").as_os_str(),
-            ],
-        )
-    })();
-    let detached = run(
-        "/usr/bin/hdiutil",
-        &["detach".as_ref(), mount.path().as_os_str()],
-    );
-    result.and(detached)
+const MACOS_DIRECTORIES: &[&str] = &[
+    "Focus Editor.app",
+    "Focus Editor.app/Contents",
+    "Focus Editor.app/Contents/MacOS",
+    "Focus Editor.app/Contents/Resources",
+    "Focus Editor.app/Contents/_CodeSignature",
+];
+
+#[cfg(any(target_os = "macos", test))]
+const MACOS_FILES: &[&str] = &[
+    "Focus Editor.app/Contents/MacOS/focus-editor",
+    "Focus Editor.app/Contents/MacOS/focus-editor-server",
+    "Focus Editor.app/Contents/Info.plist",
+    "Focus Editor.app/Contents/Resources/LICENSE",
+    "Focus Editor.app/Contents/Resources/THIRD_PARTY_NOTICES.txt",
+    "Focus Editor.app/Contents/_CodeSignature/CodeResources",
+    "INSTALL.txt",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.txt",
+];
+
+#[cfg(any(target_os = "macos", test))]
+fn extract_macos(archive: &Path, destination: &Path) -> Result<(), String> {
+    use std::{collections::HashSet, os::unix::fs::PermissionsExt};
+
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(
+        File::open(archive).map_err(error)?,
+    ));
+    let mut seen = HashSet::new();
+    let mut total = 0u64;
+    // Raw iteration rejects metadata extensions before they can allocate or override paths.
+    for entry in tar.entries().map_err(error)?.raw(true) {
+        let mut entry = entry.map_err(error)?;
+        let kind = entry.header().entry_type();
+        let size = entry.size();
+        let path = entry.path_bytes();
+        let path = if kind.is_dir() {
+            path.strip_suffix(b"/").unwrap_or(&path)
+        } else {
+            &path
+        };
+        let expected = if kind.is_file() {
+            MACOS_FILES
+        } else if kind.is_dir() && size == 0 {
+            MACOS_DIRECTORIES
+        } else {
+            return Err("Release archive contains an unexpected entry type".into());
+        };
+        let name = expected
+            .iter()
+            .copied()
+            .find(|name| name.as_bytes() == path)
+            .ok_or("Release archive contains an unexpected path")?;
+        if !seen.insert(name) {
+            return Err("Release archive contains duplicate entries".into());
+        }
+        total = total.checked_add(size).ok_or("Archive size overflow")?;
+        if total > 1024 * 1024 * 1024 {
+            return Err("Expanded update exceeds size limit".into());
+        }
+
+        let target = destination.join(name);
+        if kind.is_dir() {
+            fs::create_dir_all(target).map_err(error)?;
+        } else {
+            fs::create_dir_all(target.parent().unwrap()).map_err(error)?;
+            let mut file = File::create_new(target).map_err(error)?;
+            if io::copy(&mut entry, &mut file).map_err(error)? != size {
+                return Err("Release archive contains a truncated file".into());
+            }
+            let mode = if name.starts_with("Focus Editor.app/Contents/MacOS/") {
+                0o755
+            } else {
+                0o644
+            };
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(error)?;
+        }
+    }
+    if seen.len() != MACOS_DIRECTORIES.len() + MACOS_FILES.len() {
+        return Err("Release archive is missing expected files or directories".into());
+    }
+    Ok(())
 }
 #[cfg(not(target_os = "macos"))]
 fn unpack_macos(_: &Path, _: &Path) -> Result<(), String> {

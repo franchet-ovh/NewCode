@@ -77,23 +77,27 @@ class PlatformTests(unittest.TestCase):
              patch.object(publisher, 'definition', return_value=({'version': '1.0.0'}, 'v1.0.0')), \
              patch.object(publisher, 'validate_versions'), patch.object(publisher, 'repair_latest') as latest:
             root = Path(temporary)
-            for group in ('linux-amd64', 'linux-arm64'):
-                directory = root / group
-                directory.mkdir()
-                for target in platform.targets('editor', {}, group):
-                    (directory / asset_name('v1.0.0', target)).write_bytes(target.encode())
-                platform.publish('editor', SHA, directory, group, publisher)
-                self.assertFalse(remote.draft)
-                self.assertIn(f'SHA256SUMS-{group}', remote.files)
-                if group == 'linux-amd64':
-                    self.assertNotIn('SHA256SUMS', remote.files)
-                    self.assertFalse(any('macos' in name for name in remote.files))
-                snapshot = remote.files.copy()
-                platform.publish('editor', SHA, directory, group, publisher)
-                self.assertEqual(remote.files, snapshot)
-            self.assertIn('SHA256SUMS', remote.files)
-            self.assertEqual(len(remote.files['SHA256SUMS'].splitlines()), 2)
-            self.assertEqual(latest.call_count, 4)
+            for os_name, legacy in (('linux', 'SHA256SUMS'), ('macos', 'SHA256SUMS-macos')):
+                checksum_lines = []
+                for arch in ('amd64', 'arm64'):
+                    group = f'{os_name}-{arch}'
+                    directory = root / group
+                    directory.mkdir()
+                    name = f'focus-editor-v1.0.0-{group}.tar.gz'
+                    asset = directory / name
+                    asset.write_bytes(group.encode())
+                    checksum_lines.append(f'{digest(asset)}  {name}')
+                    platform.publish('editor', SHA, directory, group, publisher)
+                    self.assertFalse(remote.draft)
+                    self.assertIn(name, remote.files)
+                    self.assertIn(f'SHA256SUMS-{group}', remote.files)
+                    if arch == 'amd64':
+                        self.assertNotIn(legacy, remote.files)
+                    snapshot = remote.files.copy()
+                    platform.publish('editor', SHA, directory, group, publisher)
+                    self.assertEqual(remote.files, snapshot)
+                self.assertEqual(remote.files[legacy].decode().splitlines(), checksum_lines)
+            self.assertEqual(latest.call_count, 8)
 
     def test_workspace_addon_requires_native_and_musl_only_for_its_architecture(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -33,8 +33,10 @@ restart the editor process.
 Updates replace the binaries where they are installed, following executable
 symlinks to their targets and preserving the links. The editor and companion
 server are updated together; running sessions continue until restarted. macOS
-updates use already-published DMGs and replace the installed app bundle. Update
-checks never trigger release builds. The installation directories must be
+updates use already-published tar.gz archives and replace the installed app bundle.
+Versions that look for DMGs require a one-time manual upgrade using the first macOS
+tar.gz release. Update checks never trigger release builds. The installation
+directories must be
 writable; failures leave the existing installation available and the Updates
 menu provides a manual download link. Source-build binaries are also eligible
 when a newer published version exists.
@@ -48,8 +50,8 @@ Publishing a GitHub release (including a prerelease) builds the tagged source an
 
 - `focus-editor-<tag>-linux-amd64.tar.gz`
 - `focus-editor-<tag>-linux-arm64.tar.gz`
-- `focus-editor-<tag>-macos-amd64.dmg` (Intel)
-- `focus-editor-<tag>-macos-arm64.dmg` (Apple Silicon)
+- `focus-editor-<tag>-macos-amd64.tar.gz` (Intel)
+- `focus-editor-<tag>-macos-arm64.tar.gz` (Apple Silicon)
 - `SHA256SUMS` (Linux) and `SHA256SUMS-macos` (macOS)
 
 Linux binaries are built on Ubuntu 24.04 and require glibc 2.39 or newer. The default native window requires an X11 or Wayland desktop and working OpenGL/EGL libraries. Explicit browser mode (`--browser`) requires installed Chromium or Google Chrome with WebGL 2 and a working browser sandbox. Both modes use the same dynamically linked executable; run `ldd focus-editor` to identify missing runtime libraries. A desktop portal provides native file dialogs. Extract the archive and install both executables with `install -m 755 focus-editor focus-editor-server ~/.local/bin/` after creating that directory.
@@ -60,7 +62,7 @@ HTTPS requests from the editor and bundled Rust addons trust the system certific
 
 Automatic releases build Linux and macOS on native runners from the exact tested main commit. Each architecture publishes after its own tests/builds and shared tooling checks pass, without waiting for other architectures. Builds use committed versions without stamping files or pushing version commits during CI.
 
-Each editor architecture publishes its own checksum file: `SHA256SUMS-linux-amd64`, `SHA256SUMS-linux-arm64`, `SHA256SUMS-macos-amd64`, or `SHA256SUMS-macos-arm64`. Download the matching archive/image and checksum file, then run `shasum -a 256 -c <checksum-file>`. Legacy `SHA256SUMS` and `SHA256SUMS-macos` are added once both architectures for that operating system are available. Current updaters and the release installer prefer architecture checksums and fall back to legacy files; older editors can update once their legacy checksum file exists. Builds are retained as workflow artifacts for seven days. Each DMG contains `Focus Editor.app` with the editor/server, installation notes, and legal files. macOS 11 or newer is required. The app is ad-hoc signed and is not notarized; see the included [macOS installation notes](scripts/release/INSTALL-macos.txt).
+Each editor architecture publishes its own checksum file: `SHA256SUMS-linux-amd64`, `SHA256SUMS-linux-arm64`, `SHA256SUMS-macos-amd64`, or `SHA256SUMS-macos-arm64`. Download the matching archive and checksum file, then run `shasum -a 256 -c <checksum-file>`. Legacy `SHA256SUMS` and `SHA256SUMS-macos` are added once both architectures for that operating system are available. Current updaters and the release installer prefer architecture checksums and fall back to legacy files; older editors that support the archive format can update once their legacy checksum file exists. Builds are retained as workflow artifacts for seven days. Each macOS archive contains `Focus Editor.app`, installation notes, and legal files. The app bundle contains both the editor and server. macOS 11 or newer is required. The app is ad-hoc signed and is not notarized; see the included [macOS installation notes](scripts/release/INSTALL-macos.txt).
 
 Finder launches retain the inherited PATH and add `~/.local/bin`, `~/.opencode/bin`, `/opt/homebrew/bin`, and `/usr/local/bin` for external tools. Git, Docker, Codex, and OpenCode are separate installations; authenticate assistants with their CLI first. Run `focus-editor --version` (or the app's executable path with `--version`) to check the version without opening a window.
 

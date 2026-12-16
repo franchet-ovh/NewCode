@@ -146,11 +146,7 @@ fn check(progress: impl Fn(String)) -> Result<String, String> {
             .unwrap_or_else(|| "Editor is up to date".into()));
     };
     let temporary = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let archive = temporary.path().join(if bundle {
-        "update.dmg"
-    } else {
-        "update.tar.gz"
-    });
+    let archive = temporary.path().join("update.tar.gz");
     progress(format!("Downloading editor {}…", candidate.version));
     network::download(&client, &candidate, &archive)?;
     progress(format!(
