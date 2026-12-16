@@ -1,20 +1,22 @@
 //! Label-driven queue. Coding runs in addon-owned worktrees, publication stays here.
+use crate::automation_lifecycle::RepairReason;
 use crate::{
-    App, Detail, Repo,
-    api::{Host, segment, string},
+    App, Detail, ErrorKind, Item, ItemKind, Listing, NewReview, Page, QueuePage, Recovery, Repo,
+    ReviewContent, api::Host,
 };
 use focus_addon_sdk::{
-    AGENT_REBASE_CONFLICT, Action, AgentCheckpoint, AgentFailure, AgentRebaseConflict, AgentRecord,
-    AgentRequest, AssistantCapabilities, AssistantSelection, AssistantSession, GitOperation,
-    GithubQueuePage, Service,
+    AGENT_REBASE_CONFLICT, Action, AgentCheckpoint, AgentRebaseConflict, AgentRecord, AgentRequest,
+    AssistantCapabilities, AssistantSelection, AssistantSession, GitOperation, Service,
 };
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-pub(crate) fn has_label(issue: &serde_json::Value, name: &str) -> bool {
-    issue["labels"]
-        .as_array()
-        .is_some_and(|labels| labels.iter().any(|label| label["name"] == name))
+pub(crate) fn has_label(issue: &Item, name: &str) -> bool {
+    issue
+        .labels
+        .iter()
+        .flatten()
+        .any(|label| label.name == name)
 }
 
 fn legacy_publication_conflict(record: &AgentRecord) -> bool {
@@ -33,79 +35,35 @@ fn legacy_publication_conflict(record: &AgentRecord) -> bool {
             .message
             .contains("Could not confirm or abort the rebase")
 }
-pub(crate) fn same_repo_pr(pr: &Value, repo: &Repo) -> bool {
-    let slug = repo.slug();
-    ["head", "base"].iter().all(|side| {
-        pr[*side]["repo"]["full_name"]
-            .as_str()
-            .is_some_and(|name| name.eq_ignore_ascii_case(&slug))
-    })
-}
-
-pub(crate) fn repair_matches(pr: &Value, repo: &Repo, request: &AgentRequest) -> bool {
-    pr["state"] == "open"
-        && same_repo_pr(pr, repo)
-        && pr["node_id"].as_str().is_some()
-        && pr["node_id"] == request.metadata["pr_node_id"]
-        && pr["number"] == request.metadata["pr_number"]
-        && pr["head"]["ref"] == request.branch
-        && pr["head"]["sha"].as_str().is_some()
-        && pr["head"]["sha"] == request.metadata["expected_head"]
-        && pr["base"]["ref"].as_str().is_some()
-        && pr["base"]["ref"] == request.metadata["base"]
-}
-
-pub(crate) fn tracked_pr_number(record: &AgentRecord, repo: &Repo) -> Option<u64> {
-    record.request.metadata["pr_number"].as_u64().or_else(|| {
-        let (prefix, number) = record.pr_url.as_deref()?.rsplit_once('/')?;
-        let expected = if repo.instance.is_empty() {
-            format!("https://github.com/{}/pull", repo.slug())
-        } else {
-            format!("{}/-/merge_requests", repo.scope())
-        };
-        if prefix.eq_ignore_ascii_case(&expected) {
-            number.parse().ok()
-        } else {
-            None
-        }
-    })
-}
-
-pub(crate) const FIX_TESTS_LABEL: &str = "ai:fix_tests";
-
-pub(crate) fn auto_merge_enabled(issue: &Value) -> bool {
-    has_label(issue, "ai:automerge")
-        || (crate::provider() == "github" && has_label(issue, "ai:auto-merge"))
-}
-
-pub(crate) fn repair_eligible(issue: &Value, request: &AgentRequest) -> bool {
-    issue["state"] == "open"
-        && has_label(issue, "ai:validated")
-        && match request.metadata["repair_reason"].as_str() {
-            Some("checks") if crate::provider() == "github" => has_label(issue, FIX_TESTS_LABEL),
-            Some("conflict") => true,
-            Some("checks" | "behind") => auto_merge_enabled(issue),
-            // Older jobs recorded only whether this was a conflict repair.
-            _ => request.metadata["conflict_repair"] == true || auto_merge_enabled(issue),
-        }
+pub(crate) fn repair_matches(pr: &Item, repo: &Repo, request: &AgentRequest) -> bool {
+    pr.is_open()
+        && pr.in_repository(repo)
+        && pr.id.is_some()
+        && pr.id.as_deref() == request.metadata["pr_node_id"].as_str()
+        && pr.number == request.metadata["pr_number"].as_u64()
+        && pr.source.branch.as_deref() == Some(&request.branch)
+        && pr.source.sha.is_some()
+        && pr.source.sha.as_deref() == request.metadata["expected_head"].as_str()
+        && pr.target.branch.is_some()
+        && pr.target.branch.as_deref() == request.metadata["base"].as_str()
 }
 
 enum ExistingPull {
     None,
     Deferred,
-    Open(Value),
+    Open(Box<Item>),
 }
 
 fn label_selection(
-    issue: &serde_json::Value,
+    issue: &Item,
     caps: &AssistantCapabilities,
 ) -> Result<AssistantSelection, String> {
     let read = |prefix: &str| -> Result<String, String> {
-        let values: Vec<_> = issue["labels"]
-            .as_array()
-            .into_iter()
+        let values: Vec<_> = issue
+            .labels
+            .iter()
             .flatten()
-            .filter_map(|l| l["name"].as_str()?.strip_prefix(prefix))
+            .filter_map(|l| l.name.strip_prefix(prefix))
             .collect();
         if values.len() != 1 || values[0].is_empty() {
             return Err(format!("Expected exactly one {prefix} label"));
@@ -136,24 +94,48 @@ fn implementation_mode(caps: &AssistantCapabilities) -> Result<String, String> {
 }
 pub(crate) const SKILL: &str = include_str!("../skills/solve-issue/SKILL.md");
 impl App {
+    pub(crate) fn auto_merge_enabled(&self, issue: &Item) -> bool {
+        has_label(issue, "ai:automerge")
+            || self
+                .provider
+                .capabilities()
+                .auto_merge_label_alias
+                .is_some_and(|label| has_label(issue, label))
+    }
+
+    pub(crate) fn repair_eligible(&self, issue: &Item, request: &AgentRequest) -> bool {
+        issue.is_open()
+            && has_label(issue, "ai:validated")
+            && match request.metadata["repair_reason"].as_str() {
+                Some("checks") => self.provider.capabilities().check_repair_label.map_or_else(
+                    || self.auto_merge_enabled(issue),
+                    |label| has_label(issue, label),
+                ),
+                Some("conflict") => true,
+                Some("behind") => self.auto_merge_enabled(issue),
+                // Older jobs recorded only whether this was a conflict repair.
+                _ => request.metadata["conflict_repair"] == true || self.auto_merge_enabled(issue),
+            }
+    }
+
     pub(crate) fn automation_enabled(&self) -> bool {
         self.repo()
             .ok()
-            .and_then(|r| self.stored.automation.get(&r.scope()).copied())
+            .and_then(|r| self.state.stored.automation.get(&r.scope()).copied())
             .unwrap_or(true)
     }
     pub(crate) fn toggle_automation(&mut self) -> Result<(), String> {
         let repo = self.repo()?;
         let enabled = !self.automation_enabled();
-        self.stored.automation.insert(repo.scope(), enabled);
+        self.state.stored.automation.insert(repo.scope(), enabled);
         self.store()?;
         eprintln!(
             "INFO Agents queue for {} is {}",
             repo.slug(),
             if enabled { "enabled" } else { "paused" }
         );
-        self.automation_checked = None;
-        self.notice = if enabled {
+        self.state.automation_checked = None;
+        self.state.notice = if enabled {
             "Issue queue enabled"
         } else {
             "Issue queue paused; running agents are unchanged"
@@ -170,11 +152,11 @@ impl App {
         pr_url: Option<String>,
     ) -> Result<(), String> {
         host.service(
-            self.context.generation,
+            self.state.context.generation,
             Service::AgentUpdate {
                 id: record.id.clone(),
                 status: status.into(),
-                message: crate::provider_text(message),
+                message: message.into(),
                 pr_url,
                 checkpoint: None,
             },
@@ -189,7 +171,7 @@ impl App {
         operation: GitOperation,
     ) -> Result<String, String> {
         host.service(
-            self.context.generation,
+            self.state.context.generation,
             Service::AgentGit {
                 id: record.id.clone(),
                 operation,
@@ -197,19 +179,22 @@ impl App {
         )
         .and_then(|r| r.result())
     }
+    pub(crate) fn tracked_pr_number(&self, record: &AgentRecord, repo: &Repo) -> Option<u64> {
+        record.request.metadata["pr_number"].as_u64().or_else(|| {
+            self.provider
+                .review_number_from_url(repo, record.pr_url.as_deref()?)
+        })
+    }
+
     pub(crate) fn pull_by_number(
         &mut self,
         host: &mut impl Host,
         repo: &Repo,
         number: u64,
-    ) -> Result<Value, String> {
-        self.api.request(
-            host,
-            self.context.generation,
-            "GET",
-            &format!("{}/pulls/{number}", repo.endpoint()),
-            None,
-        )
+    ) -> Result<Item, String> {
+        Ok(self.call(host, |provider, cx| {
+            provider.item(cx, repo, ItemKind::Review, number)
+        })?)
     }
 
     fn issue_pull(
@@ -217,98 +202,46 @@ impl App {
         host: &mut impl Host,
         repo: &Repo,
         number: u64,
-        conventional: &[Value],
+        conventional: &Page<Item>,
     ) -> Result<ExistingPull, String> {
-        if crate::provider() == "gitlab" {
-            let linked = self.api.request(
-                host,
-                self.context.generation,
-                "GET",
-                &format!(
-                    "{}/issues/{number}/related_merge_requests?per_page=100",
-                    repo.endpoint()
-                ),
-                None,
-            )?;
-            let linked = linked.as_array().ok_or("Missing related merge requests")?;
-            if conventional.len() >= 100 || linked.len() >= 100 {
-                return Ok(ExistingPull::Deferred);
-            }
-            let mut candidates = std::collections::BTreeMap::new();
-            for pr in conventional
-                .iter()
-                .chain(linked)
-                .filter(|pr| pr["state"] == "open")
-            {
-                if !same_repo_pr(pr, repo) {
-                    return Ok(ExistingPull::Deferred);
-                }
-                let id = pr["node_id"]
-                    .as_str()
-                    .ok_or("Missing merge request identity")?;
-                let iid = pr["number"].as_u64().ok_or("Missing merge request IID")?;
-                candidates.insert(id, iid);
-            }
-            return match candidates.len() {
-                0 if conventional.is_empty() => Ok(ExistingPull::None),
-                1 => {
-                    let (id, iid) = candidates.into_iter().next().unwrap();
-                    let pr = self.pull_by_number(host, repo, iid)?;
-                    if pr["node_id"] == id && pr["state"] == "open" && same_repo_pr(&pr, repo) {
-                        Ok(ExistingPull::Open(pr))
-                    } else {
-                        Ok(ExistingPull::Deferred)
-                    }
-                }
-                _ => Ok(ExistingPull::Deferred),
-            };
-        }
-        let linked = self.api.graphql(host, self.context.generation,
-            "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){issue(number:$number){closedByPullRequestsReferences(first:100){nodes{id number state repository{nameWithOwner}} pageInfo{hasNextPage}}}}}",
-            json!({"owner":repo.owner,"repo":repo.name,"number":number}))?;
-        let links = &linked["repository"]["issue"]["closedByPullRequestsReferences"];
-        let nodes = links["nodes"]
-            .as_array()
-            .ok_or("Missing linked pull requests")?;
-        if conventional.len() == 100 || links["pageInfo"]["hasNextPage"] != false {
+        let linked = self.call(host, |provider, cx| {
+            provider.linked_reviews(cx, repo, number)
+        })?;
+        if conventional.more || linked.more {
             return Ok(ExistingPull::Deferred);
         }
         let mut candidates = std::collections::BTreeMap::new();
-        for pr in conventional.iter().filter(|pr| pr["state"] == "open") {
-            candidates.insert(
-                pr["node_id"]
-                    .as_str()
-                    .ok_or("Missing pull request identity")?,
-                pr["number"].as_u64().ok_or("Missing pull request number")?,
-            );
-        }
-        for pr in nodes.iter().filter(|pr| pr["state"] == "OPEN") {
-            if !pr["repository"]["nameWithOwner"]
-                .as_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&repo.slug()))
+        for review in conventional.items.iter().filter(|review| review.is_open()) {
+            if !review.in_repository(repo)
+                && self.provider.capabilities().require_same_repository_review
             {
                 return Ok(ExistingPull::Deferred);
             }
             candidates.insert(
-                pr["id"]
-                    .as_str()
-                    .ok_or("Missing linked pull request identity")?,
-                pr["number"]
-                    .as_u64()
-                    .ok_or("Missing linked pull request number")?,
+                review
+                    .id
+                    .as_deref()
+                    .ok_or("Missing review request identity")?,
+                review.number.ok_or("Missing review request number")?,
             );
         }
+        for link in &linked.items {
+            if !link.same_repository {
+                return Ok(ExistingPull::Deferred);
+            }
+            candidates.insert(&link.id, link.number);
+        }
         match candidates.len() {
-            0 if conventional.is_empty() => Ok(ExistingPull::None),
+            0 if conventional.items.is_empty() => Ok(ExistingPull::None),
             1 => {
                 let (id, number) = candidates.into_iter().next().unwrap();
-                let pr = self.pull_by_number(host, repo, number)?;
-                if pr["node_id"] == id
-                    && pr["number"] == number
-                    && pr["state"] == "open"
-                    && same_repo_pr(&pr, repo)
+                let review = self.pull_by_number(host, repo, number)?;
+                if review.id.as_deref() == Some(id)
+                    && review.number == Some(number)
+                    && review.is_open()
+                    && review.in_repository(repo)
                 {
-                    Ok(ExistingPull::Open(pr))
+                    Ok(ExistingPull::Open(Box::new(review)))
                 } else {
                     Ok(ExistingPull::Deferred)
                 }
@@ -322,18 +255,18 @@ impl App {
         host: &mut impl Host,
         repo: &Repo,
         branch: &str,
-    ) -> Result<Value, String> {
-        self.api.request(
-            host,
-            self.context.generation,
-            "GET",
-            &format!(
-                "{}/pulls?state=all&per_page=100&head={}",
-                repo.endpoint(),
-                segment(&format!("{}:{branch}", repo.owner))
-            ),
-            None,
-        )
+    ) -> Result<Page<Item>, String> {
+        Ok(self.call(host, |provider, cx| {
+            provider.list(
+                cx,
+                repo,
+                Listing::Branch {
+                    name: branch,
+                    open_only: false,
+                },
+                1,
+            )
+        })?)
     }
 
     pub(crate) fn prepare_draft(
@@ -352,104 +285,106 @@ impl App {
         let number = request.metadata["number"]
             .as_u64()
             .ok_or("Missing issue number")?;
-        let base = request.metadata["base"].as_str().ok_or("Missing PR base")?;
+        let base = request.metadata["base"]
+            .as_str()
+            .ok_or("Missing review base")?;
         let marker = request.metadata["draft_marker"]
             .as_str()
             .ok_or("Missing draft marker")?;
         let branch = &request.branch;
-        let issue = self.api.request(
-            host,
-            self.context.generation,
-            "GET",
-            &format!("{}/issues/{number}", repo.endpoint()),
-            None,
-        )?;
-        if issue["state"] != "open"
+        let issue = self.issue(host, &repo, number)?;
+        if !issue.is_open()
             || (request.metadata["queued"] == true
                 && (!self.automation_enabled() || !has_label(&issue, "ai:validated")))
         {
             return Err("Issue is no longer eligible for draft preparation".into());
         }
-        if branch == base || issue["pull_request"].is_object() {
+        if branch == base {
             return Err(
-                "Draft preparation requires an issue and a branch distinct from the PR base".into(),
+                "Draft preparation requires an issue and a branch distinct from the review base"
+                    .into(),
             );
         }
         let url = crate::api::read(
             host,
-            self.context.generation,
+            self.state.context.generation,
             &["remote", "get-url", "--push", &request.remote],
         )?;
-        if crate::parse_remote(&request.remote, url.trim())
+        if self
+            .provider
+            .parse_remote(&request.remote, url.trim())
             .is_none_or(|remote| !remote.scope().eq_ignore_ascii_case(&repo.scope()))
         {
             return Err("Agent remote pushes to another repository".into());
         }
         let pulls = self.branch_pulls(host, &repo, branch)?;
-        let pulls = pulls.as_array().ok_or("Invalid pull request list")?;
-        let branch_endpoint = format!("{}/branches/{}", repo.endpoint(), segment(branch));
-        let starter =
-            match self
-                .api
-                .request(host, self.context.generation, "GET", &branch_endpoint, None)
+        let pulls = pulls.items;
+        let starter = match self.call(host, |provider, cx| provider.branch(cx, &repo, branch)) {
+            Ok(existing) if existing.message.as_deref() == Some(marker) => {
+                existing.sha.ok_or("Missing draft starter SHA")?
+            }
+            Ok(_) => return Err("The remote branch already exists with a different tip".into()),
+            Err(error)
+                if error.kind == ErrorKind::Missing
+                    && pulls.is_empty()
+                    && request.metadata["starter_sha"].is_null() =>
             {
-                Ok(existing) if existing["commit"]["commit"]["message"] == marker => {
-                    existing["commit"]["sha"]
-                        .as_str()
-                        .ok_or("Missing draft starter SHA")?
-                        .to_owned()
-                }
-                Ok(_) => return Err("The remote branch already exists with a different tip".into()),
-                Err(error)
-                    if error.contains("404")
-                        && pulls.is_empty()
-                        && request.metadata["starter_sha"].is_null() =>
-                {
-                    crate::api::git(
-                        host,
-                        self.context.generation,
-                        GitOperation::PushDraftStarter {
-                            remote: request.remote.clone(),
-                            branch: branch.clone(),
-                            base: base.into(),
-                            message: marker.into(),
-                            url: url.trim().into(),
-                        },
-                    )?
-                }
-                Err(error) => return Err(error),
-            };
+                crate::api::git(
+                    host,
+                    self.state.context.generation,
+                    GitOperation::PushDraftStarter {
+                        remote: request.remote.clone(),
+                        branch: branch.clone(),
+                        base: base.into(),
+                        message: marker.into(),
+                        url: url.trim().into(),
+                    },
+                )?
+            }
+            Err(error) => return Err(error.into()),
+        };
         let starter = starter.trim();
         let pr = match pulls.as_slice() {
-            [] if request.metadata["pr_number"].is_null() => self.api.request(host, self.context.generation, "POST",
-                &format!("{}/pulls", repo.endpoint()),
-                Some(json!({"title": issue["title"], "body": format!("Implementing #{number}.\n\n<!-- {marker} -->"), "head": branch, "base": base, "draft": true})))?,
+            [] if request.metadata["pr_number"].is_null() => self.call(host, |provider, cx| {
+                provider.create_review(
+                    cx,
+                    &repo,
+                    NewReview {
+                        content: ReviewContent {
+                            title: &issue.title,
+                            body: &format!("Implementing #{number}.\n\n<!-- {marker} -->"),
+                        },
+                        source: branch,
+                        target: base,
+                        draft: true,
+                    },
+                )
+            })?,
             [pr] => pr.clone(),
             [] => return Err("The tracked draft no longer exists".into()),
-            _ => return Err("Multiple pull requests match the draft branch".into()),
+            _ => return Err("Multiple review requests match the draft branch".into()),
         };
-        if !same_repo_pr(&pr, &repo)
-            || pr["head"]["ref"] != *branch
-            || pr["base"]["ref"] != base
-            || pr["head"]["sha"] != starter
-            || pr["state"] != "open"
-            || pr["draft"] != true
-            || !pr["body"]
-                .as_str()
+        if !pr.in_repository(&repo)
+            || pr.source.branch.as_deref() != Some(branch.as_str())
+            || pr.target.branch.as_deref() != Some(base)
+            || pr.source.sha.as_deref() != Some(starter)
+            || !pr.is_open()
+            || pr.draft != Some(true)
+            || !pr
+                .body
+                .as_deref()
                 .is_some_and(|body| body.contains(&format!("<!-- {marker} -->")))
-            || !pr["number"].is_u64()
-            || !pr["node_id"].is_string()
-            || !pr["html_url"].is_string()
+            || pr.number.is_none()
+            || pr.id.is_none()
+            || pr.url.is_none()
             || (request.metadata["pr_number"].is_u64()
-                && (pr["number"] != request.metadata["pr_number"]
-                    || pr["node_id"] != request.metadata["pr_node_id"]
-                    || pr["head"]["sha"] != request.metadata["starter_sha"]))
+                && (pr.number != request.metadata["pr_number"].as_u64()
+                    || pr.id.as_deref() != request.metadata["pr_node_id"].as_str()
+                    || pr.source.sha.as_deref() != request.metadata["starter_sha"].as_str()))
         {
-            return Err("Existing pull request does not match this job's draft".into());
+            return Err("Existing review request does not match this job's draft".into());
         }
-        Ok(
-            json!({"starter_sha":starter,"pr_number":pr["number"],"pr_node_id":pr["node_id"],"pr_url":pr["html_url"]}),
-        )
+        Ok(json!({"starter_sha":starter,"pr_number":pr.number,"pr_node_id":pr.id,"pr_url":pr.url}))
     }
 
     fn publish_agent(
@@ -493,14 +428,8 @@ impl App {
             "Checking remote state before publication",
             record.pr_url.clone(),
         )?;
-        let issue = self.api.request(
-            host,
-            self.context.generation,
-            "GET",
-            &format!("{}/issues/{number}", repo.endpoint()),
-            None,
-        )?;
-        if issue["state"].as_str() != Some("open") {
+        let issue = self.issue(host, &repo, number)?;
+        if !issue.is_open() {
             return Err("The issue is no longer open".into());
         }
         let required_label = if record.request.metadata["phase"] == "implementation" {
@@ -527,7 +456,9 @@ impl App {
                 ],
             },
         )?;
-        if crate::parse_remote(&record.request.remote, current.trim())
+        if self
+            .provider
+            .parse_remote(&record.request.remote, current.trim())
             .is_none_or(|r| !r.scope().eq_ignore_ascii_case(&repo.scope()))
         {
             return Err("Agent remote pushes to another repository".into());
@@ -538,41 +469,46 @@ impl App {
             .filter(|_| !repair);
         let pushed_head = starter.and_then(|_| record.request.metadata["published_head"].as_str());
         let draft = if let Some(starter) = starter {
-            let pr_number = tracked_pr_number(record, &repo).ok_or("Missing draft PR number")?;
+            let pr_number = self
+                .tracked_pr_number(record, &repo)
+                .ok_or("Missing draft review number")?;
             let pr = self.pull_by_number(host, &repo, pr_number)?;
-            if !same_repo_pr(&pr, &repo)
-                || pr["number"] != pr_number
-                || pr["node_id"] != record.request.metadata["pr_node_id"]
-                || pr["state"] != "open"
-                || pr["base"]["ref"] != base
-                || pr["head"]["ref"] != branch.as_str()
-                || pr["head"]["sha"] != pushed_head.unwrap_or(starter)
-                || (pushed_head.is_none() && pr["draft"] != true)
+            if !pr.in_repository(&repo)
+                || pr.number != Some(pr_number)
+                || pr.id.as_deref() != record.request.metadata["pr_node_id"].as_str()
+                || !pr.is_open()
+                || pr.target.branch.as_deref() != Some(base)
+                || pr.source.branch.as_deref() != Some(branch.as_str())
+                || pr.source.sha.as_deref() != Some(pushed_head.unwrap_or(starter))
+                || (pushed_head.is_none() && pr.draft != Some(true))
             {
-                return Err("Draft PR identity, state or head changed; worktree retained".into());
+                return Err(
+                    "Draft review identity, state or head changed; worktree retained".into(),
+                );
             }
             Some(pr)
         } else {
             None
         };
         let repair_target = if repair {
-            if !repair_eligible(&issue, &record.request) {
+            if !self.repair_eligible(&issue, &record.request) {
                 return Err("Issue labels changed before repair publication".into());
             }
-            let pr_number = tracked_pr_number(record, &repo)
-                .ok_or("Repair is missing its original pull request identity")?;
+            let pr_number = self
+                .tracked_pr_number(record, &repo)
+                .ok_or("Repair is missing its original review request identity")?;
             let pr = self.pull_by_number(host, &repo, pr_number)?;
             let mut request = record.request.clone();
             // Repairs queued by earlier versions stored the PR URL and original head.
             if request.metadata["pr_number"].is_null()
-                && pr["html_url"].as_str() == record.pr_url.as_deref()
+                && pr.url.as_deref() == record.pr_url.as_deref()
             {
                 request.metadata["pr_number"] = json!(pr_number);
-                request.metadata["pr_node_id"] = pr["node_id"].clone();
+                request.metadata["pr_node_id"] = json!(pr.id);
             }
             if !repair_matches(&pr, &repo, &request) {
                 return Err(
-                    "Repair PR changed or closed before publication; worktree retained".into(),
+                    "Repair review changed or closed before publication; worktree retained".into(),
                 );
             }
             Some((request, pr_number))
@@ -581,27 +517,24 @@ impl App {
         } else {
             // Reconcile publication after a crash/timeout before making any new mutation.
             let pulls = self.branch_pulls(host, &repo, branch)?;
-            let existing;
-            let pr = if crate::provider() == "gitlab" {
-                let conventional = pulls.as_array().ok_or("Invalid merge request list")?;
-                existing = self.issue_pull(host, &repo, number, conventional)?;
-                match &existing {
+            let pr = if self.provider.capabilities().recheck_before_publication {
+                match self.issue_pull(host, &repo, number, &pulls)? {
                     ExistingPull::Open(pr)
-                        if same_repo_pr(pr, &repo)
-                            && pr["head"]["ref"] == branch.as_str()
-                            && pr["base"]["ref"] == base =>
+                        if pr.in_repository(&repo)
+                            && pr.source.branch.as_deref() == Some(branch.as_str())
+                            && pr.target.branch.as_deref() == Some(base) =>
                     {
-                        Some(pr)
+                        Some(*pr)
                     }
                     ExistingPull::None => None,
                     _ => {
                         return Err(
-                            "Existing merge request is ambiguous or has different branches".into(),
+                            "Existing review request is ambiguous or has different branches".into(),
                         );
                     }
                 }
             } else {
-                pulls.as_array().and_then(|v| v.first())
+                pulls.items.into_iter().next()
             };
             if let Some(pr) = pr {
                 self.publish_issue_usage(host, record, jobs)?;
@@ -609,8 +542,8 @@ impl App {
                     host,
                     record,
                     "published",
-                    "Existing pull request found",
-                    pr["html_url"].as_str().map(str::to_owned),
+                    "Existing review request found",
+                    pr.url.as_deref().map(str::to_owned),
                 );
             }
             None
@@ -621,11 +554,11 @@ impl App {
             record,
             "publishing",
             if repair {
-                "Committing verified pull request repair"
+                "Committing verified review request repair"
             } else if draft.is_some() {
-                "Publishing verified changes to the draft pull request"
+                "Publishing verified changes to the draft review request"
             } else {
-                "Committing verified changes and creating pull request"
+                "Committing verified changes and creating review request"
             },
             record.pr_url.clone(),
         )?;
@@ -654,21 +587,17 @@ impl App {
             if record.request.metadata["expected_head"].as_str() == Some(head.trim()) {
                 return Err("Repair returned ready without a new commit; inspect the failed checks before retrying".into());
             }
-            let issue = self.api.request(
-                host,
-                self.context.generation,
-                "GET",
-                &format!("{}/issues/{number}", repo.endpoint()),
-                None,
-            )?;
-            if !repair_eligible(&issue, &record.request) {
+            let issue = self.issue(host, &repo, number)?;
+            if !self.repair_eligible(&issue, &record.request) {
                 return Err(
                     "Issue eligibility changed before repair push; worktree retained".into(),
                 );
             }
             let latest = self.pull_by_number(host, &repo, pr_number)?;
             if !repair_matches(&latest, &repo, &request) {
-                return Err("Repair PR changed or closed before push; worktree retained".into());
+                return Err(
+                    "Repair review changed or closed before push; worktree retained".into(),
+                );
             }
             self.agent_git(
                 host,
@@ -687,13 +616,13 @@ impl App {
                 host,
                 record,
                 "published",
-                "Verified repair published to existing pull request",
+                "Verified repair published to existing review request",
                 record.pr_url.clone(),
             );
         }
         let final_head = {
             let publication = host.service(
-                self.context.generation,
+                self.state.context.generation,
                 Service::AgentGit {
                     id: record.id.clone(),
                     operation: if let Some(expected) = pushed_head.or(starter) {
@@ -763,108 +692,100 @@ impl App {
             record.session_id.as_deref().unwrap_or("unavailable")
         );
         if let Some(pr) = draft {
-            let latest = self.api.request(
-                host,
-                self.context.generation,
-                "PATCH",
-                &format!("{}/pulls/{}", repo.endpoint(), pr["number"]),
-                Some(json!({"title":title,"body":body})),
-            )?;
-            if !same_repo_pr(&latest, &repo)
-                || latest["state"] != "open"
-                || latest["node_id"] != pr["node_id"]
-                || latest["base"]["ref"] != base
-                || latest["head"]["ref"] != branch.as_str()
-                || latest["head"]["sha"].as_str() != final_head.as_deref()
+            let review_number = pr.number.ok_or("Missing draft review number")?;
+            let latest = self.call(host, |provider, cx| {
+                provider.update_draft(
+                    cx,
+                    &repo,
+                    review_number,
+                    ReviewContent { title, body: &body },
+                )
+            })?;
+            if !latest.in_repository(&repo)
+                || !latest.is_open()
+                || latest.number != Some(review_number)
+                || latest.id != pr.id
+                || latest.target.branch.as_deref() != Some(base)
+                || latest.source.branch.as_deref() != Some(branch.as_str())
+                || latest.source.sha.as_deref() != final_head.as_deref()
             {
                 return Err(
-                    "Pull request changed during publication; inspect the retained worktree".into(),
+                    "Review request changed during publication. Inspect the retained worktree."
+                        .into(),
                 );
             }
-            if latest["draft"] == true {
-                let ready = self.api.graphql(host, self.context.generation,
-                    "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft headRefOid}}}",
-                    json!({"id":pr["node_id"]}))?;
-                let ready = &ready["markPullRequestReadyForReview"]["pullRequest"];
-                if ready["isDraft"] != false
-                    || ready["headRefOid"].as_str() != final_head.as_deref()
-                {
-                    return Err("Could not verify the ready-for-review pull request head".into());
-                }
+            if latest.draft == Some(true) {
+                let head = final_head.as_deref().ok_or("Missing published head")?;
+                self.call(host, |provider, cx| provider.mark_ready(cx, &latest, head))?;
             }
             return self.agent_update(
                 host,
                 record,
                 "published",
-                "Pull request ready for review",
+                "Review request ready for review",
                 record.pr_url.clone(),
             );
         }
-        if crate::provider() == "gitlab" {
-            let issue = self.api.request(
-                host,
-                self.context.generation,
-                "GET",
-                &format!("{}/issues/{number}", repo.endpoint()),
-                None,
-            )?;
-            if issue["state"] != "open"
+        if self.provider.capabilities().recheck_before_publication {
+            let issue = self.issue(host, &repo, number)?;
+            if !issue.is_open()
                 || (record.request.metadata["queued"] == true && !has_label(&issue, required_label))
             {
                 return Err("Issue eligibility changed during publication".into());
             }
             let conventional = self.branch_pulls(host, &repo, branch)?;
             if !matches!(
-                self.issue_pull(
-                    host,
-                    &repo,
-                    number,
-                    conventional
-                        .as_array()
-                        .ok_or("Invalid merge request list")?
-                )?,
+                self.issue_pull(host, &repo, number, &conventional)?,
                 ExistingPull::None
             ) {
-                return Err("A merge request appeared during publication. Check remote state before retrying".into());
+                return Err("A review request appeared during publication. Check remote state before retrying".into());
             }
         }
-        let pr = self.api.request(
-            host,
-            self.context.generation,
-            "POST",
-            &format!("{}/pulls", repo.endpoint()),
-            Some(json!({"title":title,"body":body,"head":branch,"base":base,"draft":false})),
-        )?;
-        let url = pr["html_url"]
-            .as_str()
-            .ok_or("GitHub did not return a PR URL; check remote state before retrying")?;
+        let pr = self.call(host, |provider, cx| {
+            provider.create_review(
+                cx,
+                &repo,
+                NewReview {
+                    content: ReviewContent { title, body: &body },
+                    source: branch,
+                    target: base,
+                    draft: false,
+                },
+            )
+        })?;
+        let url = pr
+            .url
+            .ok_or("Missing review URL. Check remote state before retrying.")?;
         self.agent_update(
             host,
             record,
             "published",
-            "Ready-for-review pull request created",
-            Some(url.into()),
+            "Review request created and ready for review",
+            Some(url),
         )
     }
     pub(crate) fn queue_cooldown_remaining(&self) -> Option<Duration> {
-        self.cooldown
+        self.state
+            .cooldown
             .and_then(|until| until.checked_duration_since(Instant::now()))
     }
 
     pub(crate) fn automation_tick(&mut self, host: &mut impl Host) -> Result<(), String> {
-        if self.repos.is_empty()
+        if self.state.repos.is_empty()
             || self.queue_cooldown_remaining().is_some()
             || self
+                .state
                 .automation_checked
                 .is_some_and(|t| t.elapsed() < crate::issue_workflow::ISSUE_POLL_INTERVAL)
         {
             return Ok(());
         }
-        self.automation_checked = Some(Instant::now());
+        self.state.automation_checked = Some(Instant::now());
         let jobs = self.tracked_jobs(host)?;
         let mut publication_finished = false;
+        let owner = self.provider.identity().id;
         for record in jobs.iter().filter(|r| {
-            r.owner == crate::provider()
+            r.owner == owner
                 && (matches!(r.status.as_str(), "completed" | "publishing")
                     || legacy_publication_conflict(r))
         }) {
@@ -876,7 +797,7 @@ impl App {
                 continue;
             }
             if record.request.metadata["phase"] == "plan"
-                && !self.assistants.iter().any(|a| {
+                && !self.state.assistants.iter().any(|a| {
                     a.id == record.request.assistant
                         && a.enabled
                         && a.capabilities
@@ -922,13 +843,14 @@ impl App {
         let publication_pending = queue_jobs
             .iter()
             .any(|r| matches!(r.status.as_str(), "completed" | "publishing"));
-        self.automation_workers = crate::issue_workflow::worker_count(queue_jobs);
+        self.state.automation_workers = crate::issue_workflow::worker_count(queue_jobs);
         let mut slots = self
+            .state
             .max_parallel_tasks
             .get()
-            .saturating_sub(self.automation_workers);
+            .saturating_sub(self.state.automation_workers);
         for record in jobs.iter().filter(|r| {
-            r.owner == crate::provider()
+            r.owner == owner
                 && matches!(r.status.as_str(), "published" | "merging")
                 && matches!(
                     r.request.metadata["phase"].as_str(),
@@ -961,18 +883,17 @@ impl App {
         &mut self,
         host: &mut impl Host,
         cursor: u16,
-    ) -> Result<GithubQueuePage, String> {
-        if self.repos.is_empty() || !self.automation_enabled() {
-            return Ok(GithubQueuePage::default());
+    ) -> Result<QueuePage, String> {
+        if self.state.repos.is_empty() || !self.automation_enabled() {
+            return Ok(QueuePage::default());
         }
         if let Some(remaining) = self.queue_cooldown_remaining() {
             return Err(format!(
-                "GitHub rate limit. Retry after {} seconds",
+                "Provider rate limit. Retry after {} seconds",
                 remaining.as_secs().max(1)
             ));
         }
         // Keep individual replies comfortably below the addon message size limit.
-        const PAGE_SIZE: usize = 20;
         const PAGES_PER_LABEL: u16 = 50;
         let label = match cursor / PAGES_PER_LABEL {
             0 => "ai:validated",
@@ -982,11 +903,11 @@ impl App {
         let page = cursor % PAGES_PER_LABEL + 1;
         let repo = self.repo()?;
         let harness = host
-            .service(self.context.generation, Service::AgentHarness)?
+            .service(self.state.context.generation, Service::AgentHarness)?
             .result()?;
-        // A newly started GitHub process may receive the first pull before
+        // A newly started addon process may receive the first pull before
         // the editor's assistant-catalog notification.
-        if !self.assistants.iter().any(|a| {
+        if !self.state.assistants.iter().any(|a| {
             a.id == harness
                 && a.enabled
                 && a.capabilities
@@ -996,6 +917,7 @@ impl App {
             self.load_assistants(host);
         }
         let caps = self
+            .state
             .assistants
             .iter()
             .find(|a| a.id == harness && a.enabled)
@@ -1003,11 +925,10 @@ impl App {
             .filter(|c| !c.models.is_empty())
             .ok_or_else(|| format!("Waiting for the {harness} harness to connect"))?;
         let jobs = self.tracked_jobs(host)?;
-        let list = self.api.request(host, self.context.generation, "GET", &format!(
-            "{}/issues?state=open&labels={}&sort=created&direction=asc&per_page={PAGE_SIZE}&page={page}",
-            repo.endpoint(), segment(label)), None)?;
-        let issues = list.as_array().ok_or("Invalid issue queue response")?;
-        let next = if issues.len() < PAGE_SIZE {
+        let issues = self.call(host, |provider, cx| {
+            provider.list(cx, &repo, Listing::Queued(label), page.into())
+        })?;
+        let next = if !issues.more {
             (label == "ai:validated").then_some(PAGES_PER_LABEL)
         } else if page < PAGES_PER_LABEL {
             Some(cursor + 1)
@@ -1017,19 +938,16 @@ impl App {
             ));
         };
         let mut requests = Vec::new();
-        for issue in issues {
-            if issue.get("pull_request").is_some() {
-                continue;
-            }
-            let number = issue["number"].as_u64().ok_or("Invalid queued issue")?;
+        for issue in &issues.items {
+            let number = issue.number.ok_or("Invalid queued issue")?;
             let key = repo.issue_key(number);
             let plan_key = format!("{key}:plan");
-            let plan = jobs
-                .iter()
-                .find(|job| job.owner == crate::provider() && job.request.key == plan_key);
+            let plan = jobs.iter().find(|job| {
+                job.owner == self.provider.identity().id && job.request.key == plan_key
+            });
             if jobs
                 .iter()
-                .any(|job| job.owner == crate::provider() && job.request.key == key)
+                .any(|job| job.owner == self.provider.identity().id && job.request.key == key)
                 || (label == "ai:ready" && plan.is_some())
             {
                 continue;
@@ -1047,20 +965,20 @@ impl App {
                 None
             };
             let existing = self.branch_pulls(host, &repo, &branch)?;
-            let conventional = existing.as_array().ok_or("Invalid pull request response")?;
+            let conventional = &existing;
             let adoption = if label == "ai:validated" {
                 match self.issue_pull(host, &repo, number, conventional)? {
-                    ExistingPull::Open(pr) if pr["mergeable"] == false => Some(pr),
+                    ExistingPull::Open(pr) if pr.conflicts => Some(pr),
                     ExistingPull::None if plan.is_some_and(|job| job.status == "planned") => None,
                     ExistingPull::Deferred => {
                         eprintln!(
-                            "WARN Deferring pull request selection for {key}; inspect existing PRs"
+                            "WARN Deferring review request selection for {key}; inspect existing PRs"
                         );
                         continue;
                     }
                     _ => continue,
                 }
-            } else if conventional.is_empty() {
+            } else if conventional.items.is_empty() {
                 None
             } else {
                 continue;
@@ -1068,9 +986,9 @@ impl App {
             let mut prompt = format!(
                 "Repository: {}\nIssue #{number}: {}\nURL: {}\nIssue description:\n{}",
                 repo.slug(),
-                string(issue, "title"),
-                string(issue, "html_url"),
-                string(issue, "body")
+                issue.title,
+                issue.url.as_deref().unwrap_or_default(),
+                issue.body.as_deref().unwrap_or_default()
             );
             let (key, branch, selection, skill, phase) = if label == "ai:ready" {
                 let mut selection = caps.preferred();
@@ -1099,7 +1017,7 @@ impl App {
                     .map_or("", |result| result.body.as_str());
                 prompt = format!(
                     "Work on this {} issue in the current workspace using the selected mode.\n\n{prompt}\n\nValidated implementation plan:\n{plan}",
-                    crate::provider_text("GitHub")
+                    self.provider.identity().name
                 );
                 (key, branch, selection, SKILL, "implementation")
             };
@@ -1109,37 +1027,34 @@ impl App {
                 remote: repo.remote.clone(),
                 branch,
                 session: AssistantSession { selection, prompt },
-                skill: crate::provider_text(skill),
-                metadata: json!({"repo":repo,"number":number,"title":string(issue,"title"),
-                    "state":string(issue,"state"),"base":string(&self.metadata,"_base"),
-                    "url":string(issue,"html_url"),"phase":phase,"queued":true}),
+                skill: skill.into(),
+                metadata: json!({"repo":repo,"number":number,"title":issue.title,
+                    "state":issue.state,"base":self.state.metadata.preferred_base,
+                    "url":issue.url.as_deref().unwrap_or_default(),"phase":phase,"queued":true}),
                 retry: false,
             };
             if let Some(pr) = adoption {
                 crate::automation_lifecycle::prepare_repair(
                     &mut request,
                     &pr,
-                    crate::automation_lifecycle::RepairReason::Conflict,
+                    RepairReason::Conflict,
                     "",
                 )?;
             }
             requests.push(request);
         }
-        Ok(GithubQueuePage { requests, next })
+        Ok(QueuePage { requests, next })
     }
 
     pub(crate) fn prepare_queued_issue(
         &mut self,
         host: &mut impl Host,
         mut request: AgentRequest,
-        recovery: Option<AgentFailure>,
+        recovery: Option<Recovery>,
     ) -> Result<Option<AgentRequest>, String> {
         let repo = self.repo()?;
         let planning = request.metadata["phase"] == "plan";
-        let finishing = matches!(
-            recovery,
-            Some(AgentFailure::GithubMerge | AgentFailure::GithubPublication)
-        );
+        let finishing = matches!(recovery, Some(Recovery::Merge | Recovery::Publication));
         if request.metadata["repo"] != json!(repo)
             || (!finishing && !self.automation_enabled() && request.metadata["queued"] == true)
         {
@@ -1148,13 +1063,7 @@ impl App {
         let number = request.metadata["number"]
             .as_u64()
             .ok_or("Invalid queued issue")?;
-        let issue = self.api.request(
-            host,
-            self.context.generation,
-            "GET",
-            &format!("{}/issues/{number}", repo.endpoint()),
-            None,
-        )?;
+        let issue = self.issue(host, &repo, number)?;
         let label = if request.metadata["repair"] == true {
             "ai:validated"
         } else if planning || request.metadata["queued"] != true {
@@ -1162,16 +1071,16 @@ impl App {
         } else {
             "ai:validated"
         };
-        if recovery != Some(AgentFailure::GithubMerge)
-            && (issue["state"] != "open"
+        if recovery != Some(Recovery::Merge)
+            && (!issue.is_open()
                 || ((planning || request.metadata["queued"] == true || finishing)
                     && !has_label(&issue, label))
-                || (request.metadata["repair"] == true && !repair_eligible(&issue, &request)))
+                || (request.metadata["repair"] == true && !self.repair_eligible(&issue, &request)))
         {
             return Ok(None);
         }
         if recovery.is_some() {
-            self.automation_checked = None;
+            self.state.automation_checked = None;
             return Ok(Some(request));
         }
         if !planning {
@@ -1179,7 +1088,7 @@ impl App {
             let repair = request.metadata["repair"] == true;
             if !repair
                 && !self.tracked_jobs(host)?.iter().any(|job| {
-                    job.owner == crate::provider()
+                    job.owner == self.provider.identity().id
                         && job.request.key == plan_key
                         && job.status == "planned"
                 })
@@ -1187,6 +1096,7 @@ impl App {
                 return Ok(None);
             }
             let Some(caps) = self
+                .state
                 .assistants
                 .iter()
                 .find(|a| a.id == request.assistant && a.enabled)
@@ -1201,18 +1111,11 @@ impl App {
         if !planning {
             // Recheck the selection before preparing a branch or starting an adopted repair.
             let conventional = self.branch_pulls(host, &repo, &format!("ai/issue-{number}"))?;
-            let existing = self.issue_pull(
-                host,
-                &repo,
-                number,
-                conventional
-                    .as_array()
-                    .ok_or("Invalid pull request response")?,
-            )?;
+            let existing = self.issue_pull(host, &repo, number, &conventional)?;
             match existing {
                 ExistingPull::Open(pr)
                     if request.metadata["repair"] == true
-                        && pr["mergeable"] == false
+                        && pr.conflicts
                         && repair_matches(&pr, &repo, &request) => {}
                 ExistingPull::None if request.metadata["repair"] != true => (),
                 _ => return Ok(None),
@@ -1220,19 +1123,25 @@ impl App {
         }
         request.metadata["workflow_launcher"] =
             json!(self.issue_launcher(host, &repo, number, Some(label))?);
-        if !planning && request.metadata["repair"] != true && crate::provider() == "github" {
+        if !planning
+            && request.metadata["repair"] != true
+            && self.provider.capabilities().prepare_draft
+        {
             request.metadata["open_draft"] = json!(true);
         }
-        if crate::provider() == "gitlab" && !planning && request.metadata["repair"] != true {
+        if !self.provider.capabilities().prepare_draft
+            && !planning
+            && request.metadata["repair"] != true
+        {
             let previous = std::mem::replace(
-                &mut self.detail,
+                &mut self.state.detail,
                 Detail::Item {
-                    value: issue,
+                    value: Box::new(issue),
                     pull: false,
                 },
             );
             let action = Action {
-                generation: self.context.generation,
+                generation: self.state.context.generation,
                 id: "issue_assistant".into(),
                 values: [
                     ("branch".into(), json!(request.branch)),
@@ -1242,10 +1151,10 @@ impl App {
                 .into(),
             };
             let result = self.prepare_issue_branch(host, &action, false);
-            self.detail = previous;
+            self.state.detail = previous;
             result?;
         }
-        self.automation_checked = None;
+        self.state.automation_checked = None;
         Ok(Some(request))
     }
 }

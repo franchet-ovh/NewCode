@@ -1,54 +1,60 @@
 //! Issue-to-assistant handoff using catalogs advertised by installed addons.
-use crate::{
-    App, Detail,
-    api::{Host, string},
-};
+use crate::{App, Detail, api::Host};
 use focus_addon_sdk::{
     Action, AssistantCapabilities, AssistantSession, InstalledAssistant, Service, Widget as W,
 };
 
 impl App {
     fn selected_assistant(&self) -> Option<&InstalledAssistant> {
-        self.assistants.iter().find(|a| a.id == self.assistant)
+        self.state
+            .assistants
+            .iter()
+            .find(|a| a.id == self.state.assistant)
     }
     pub(crate) fn update_assistants(&mut self, entries: Vec<InstalledAssistant>) {
-        self.assistants = entries;
-        if !self.assistants.iter().any(|a| a.id == self.assistant) {
-            self.assistant = self
+        self.state.assistants = entries;
+        if !self
+            .state
+            .assistants
+            .iter()
+            .any(|a| a.id == self.state.assistant)
+        {
+            self.state.assistant = self
+                .state
                 .assistants
                 .iter()
                 .find(|a| a.enabled)
-                .or_else(|| self.assistants.first())
+                .or_else(|| self.state.assistants.first())
                 .map(|a| a.id.clone())
                 .unwrap_or_default();
-            self.assistant_selection = Default::default();
+            self.state.assistant_selection = Default::default();
         }
         if let Some(caps) = self
             .selected_assistant()
             .and_then(|a| a.capabilities.as_ref())
-            && caps.validate(&self.assistant_selection).is_err()
+            && caps.validate(&self.state.assistant_selection).is_err()
         {
-            self.assistant_selection = caps.preferred();
+            self.state.assistant_selection = caps.preferred();
         }
-        self.assistant_notice.clear();
+        self.state.assistant_notice.clear();
     }
     pub(crate) fn load_assistants(&mut self, host: &mut impl Host) {
         let result = host
-            .service(self.context.generation, Service::Assistants)
+            .service(self.state.context.generation, Service::Assistants)
             .and_then(|reply| reply.result())
             .and_then(|text| {
                 serde_json::from_str(&text).map_err(|e| format!("Invalid assistant catalog: {e}"))
             });
         match result {
             Ok(entries) => self.update_assistants(entries),
-            Err(error) => self.assistant_notice = format!("Cannot load AI options: {error}"),
+            Err(error) => self.state.assistant_notice = format!("Cannot load AI options: {error}"),
         }
     }
     pub(crate) fn assistant_options(&mut self, action: &Action) {
         let id = action.text("assistant");
-        let changed = id != self.assistant;
-        if self.assistants.iter().any(|a| a.id == id) {
-            self.assistant = id;
+        let changed = id != self.state.assistant;
+        if self.state.assistants.iter().any(|a| a.id == id) {
+            self.state.assistant = id;
         }
         let Some(mut caps) = self
             .selected_assistant()
@@ -57,7 +63,7 @@ impl App {
             return;
         };
         if changed {
-            self.assistant_selection = caps.preferred();
+            self.state.assistant_selection = caps.preferred();
             return;
         }
         let model = action.text("assistant_model");
@@ -80,7 +86,7 @@ impl App {
         {
             selection.reasoning = Some(reasoning);
         }
-        self.assistant_selection = selection;
+        self.state.assistant_selection = selection;
     }
     pub(crate) fn issue_assistant(
         &mut self,
@@ -89,7 +95,7 @@ impl App {
     ) -> Result<bool, String> {
         let chosen = action.text("assistant");
         if !chosen.is_empty() {
-            self.assistant = chosen;
+            self.state.assistant = chosen;
         }
         let selected = self
             .selected_assistant()
@@ -105,7 +111,7 @@ impl App {
         if !caps.ready && !isolated {
             return Err(format!("{} is not ready: {}", selected.name, caps.status));
         }
-        let mut selection = self.assistant_selection.clone();
+        let mut selection = self.state.assistant_selection.clone();
         if action.values.contains_key("assistant_model") {
             selection.model = action.text("assistant_model");
         }
@@ -123,7 +129,7 @@ impl App {
                     .into(),
             );
         }
-        let Detail::Item { value, pull: false } = &self.detail else {
+        let Detail::Item { value, pull: false } = &self.state.detail else {
             return Err("Select an issue first".into());
         };
         let name = selected.name.clone();
@@ -131,29 +137,29 @@ impl App {
             selection,
             prompt: format!(
                 "Work on this {} issue in the current workspace using the selected mode.\n\nRepository: {}\nIssue #{}: {}\nURL: {}\n\nIssue description:\n{}",
-                crate::provider_text("GitHub"),
+                self.provider.identity().name,
                 self.repo()?.scope(),
-                value["number"],
-                string(value, "title"),
-                string(value, "html_url"),
-                value["body"].as_str().unwrap_or("No description provided.")
+                value.number.unwrap_or_default(),
+                value.title,
+                value.url.as_deref().unwrap_or_default(),
+                value.body.as_deref().unwrap_or("No description provided.")
             ),
         };
         if isolated {
             let harness = host
-                .service(self.context.generation, Service::AgentHarness)?
+                .service(self.state.context.generation, Service::AgentHarness)?
                 .result()?;
-            if self.assistant != harness {
+            if self.state.assistant != harness {
                 return Err(format!(
                     "Select {harness}, the configured Agents harness, before starting an isolated job"
                 ));
             }
-            let Detail::Item { value, pull: false } = &self.detail else {
+            let Detail::Item { value, pull: false } = &self.state.detail else {
                 return Err("Select an issue first".into());
             };
             let repo = self.repo()?;
-            let number = value["number"].as_u64().ok_or("Invalid issue number")?;
-            let mut metadata = serde_json::json!({"repo":repo,"number":number,"title":string(value,"title"),"state":string(value,"state"),"base":action.text("base"),"url":string(value,"html_url"),"queued":action.checked("queued"),"phase":if action.checked("queued") {"implementation"} else {"manual"}});
+            let number = value.number.ok_or("Invalid issue number")?;
+            let mut metadata = serde_json::json!({"repo":repo,"number":number,"title":value.title,"state":value.state,"base":action.text("base"),"url":value.url.as_deref().unwrap_or_default(),"queued":action.checked("queued"),"phase":if action.checked("queued") {"implementation"} else {"manual"}});
             let launcher = self.issue_launcher(
                 host,
                 &repo,
@@ -167,23 +173,23 @@ impl App {
                     action.text("plan")
                 ));
             }
-            if crate::provider() == "gitlab" {
-                self.prepare_issue_branch(host, action, false)?;
-            } else {
+            if self.provider.capabilities().prepare_draft {
                 metadata["open_draft"] = serde_json::json!(true);
+            } else {
+                self.prepare_issue_branch(host, action, false)?;
             }
             let request = focus_addon_sdk::AgentRequest {
                 key: repo.issue_key(number),
-                assistant: self.assistant.clone(),
+                assistant: self.state.assistant.clone(),
                 remote: repo.remote,
                 branch: action.text("branch"),
                 session,
-                skill: crate::provider_text(crate::automation::SKILL),
+                skill: crate::automation::SKILL.into(),
                 metadata,
                 retry: false,
             };
             let record = self.start_issue_job(host, request)?;
-            self.notice = format!(
+            self.state.notice = format!(
                 "Issue agent {}. Worktree: {}. See Agents for progress.",
                 record.status,
                 record.worktree.display()
@@ -192,9 +198,9 @@ impl App {
         }
         self.issue_branch(host, action)?;
         host.service(
-            self.context.generation,
+            self.state.context.generation,
             Service::StartAssistant {
-                addon: self.assistant.clone(),
+                addon: self.state.assistant.clone(),
                 session,
             },
         )
@@ -202,15 +208,16 @@ impl App {
         .map_err(|error| {
             format!("Issue branch checked out, but {name} could not start: {error}")
         })?;
-        self.notice = format!("Issue branch checked out. A new session is starting in {name}.");
+        self.state.notice =
+            format!("Issue branch checked out. A new session is starting in {name}.");
         Ok(false)
     }
     pub(crate) fn issue_assistant_widgets(&self) -> Vec<W> {
         let mut widgets = vec![W::heading("Work with an assistant")];
-        if !self.assistant_notice.is_empty() {
-            widgets.push(W::text(&self.assistant_notice));
+        if !self.state.assistant_notice.is_empty() {
+            widgets.push(W::text(&self.state.assistant_notice));
         }
-        if self.assistants.is_empty() {
+        if self.state.assistants.is_empty() {
             widgets.push(W::text(
                 "Install and enable Codex or OpenCode in Addons to start an AI session.",
             ));
@@ -218,8 +225,9 @@ impl App {
             widgets.push(select(
                 "assistant",
                 "Assistant",
-                &self.assistant,
-                self.assistants
+                &self.state.assistant,
+                self.state
+                    .assistants
                     .iter()
                     .map(|a| {
                         (
@@ -262,12 +270,14 @@ impl App {
             id: "issue_assistant".into(),
             label: "Create branch, checkout & start AI".into(),
             enabled: assistant.is_some_and(|a| a.enabled && a.error.is_none())
-                && caps.is_some_and(|c| c.ready && c.validate(&self.assistant_selection).is_ok()),
+                && caps.is_some_and(|c| {
+                    c.ready && c.validate(&self.state.assistant_selection).is_ok()
+                }),
         });
         widgets
     }
     fn capability_widgets(&self, caps: &AssistantCapabilities) -> Vec<W> {
-        let selection = &self.assistant_selection;
+        let selection = &self.state.assistant_selection;
         let mut widgets = vec![
             select(
                 "assistant_model",

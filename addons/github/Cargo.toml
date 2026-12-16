@@ -7,6 +7,9 @@ license = "Apache-2.0"
 build = "../../scripts/addon-info.rs"
 
 [dependencies]
+focus-addon-sdk = { path = "../../crates/addon-sdk" }
+serde_json = "1"
+url = "2"
 focus-ci-cd-addon = { path = "../../crates/ci-cd-addon" }
 
 [build-dependencies]

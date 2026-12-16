@@ -8,8 +8,9 @@ impl GitUi {
     pub(super) fn panel_header(&self, ui: &mut egui::Ui) -> bool {
         let mut refresh = false;
         ui.horizontal(|ui| {
+            let spinner_size = 20.0;
             let width = (ui.available_width()
-                - 20.0
+                - spinner_size
                 - ui.spacing().interact_size.y
                 - 2.0 * ui.spacing().item_spacing.x)
                 .max(1.0);
@@ -24,8 +25,9 @@ impl GitUi {
                 .halign(egui::Align::Min)
                 .truncate(),
             );
-            ui.allocate_ui(egui::vec2(20.0, 28.0), |ui| {
-                ui.set_min_size(egui::vec2(20.0, 28.0));
+            let spinner_slot = egui::vec2(spinner_size, 28.0);
+            ui.allocate_ui(spinner_slot, |ui| {
+                ui.set_min_size(spinner_slot);
                 if self
                     .refresh
                     .as_ref()
@@ -43,7 +45,7 @@ impl GitUi {
                             && request.started.elapsed() >= Duration::from_millis(200)
                     })
                 {
-                    ui.spinner();
+                    ui.add(egui::Spinner::new().size(spinner_size));
                 }
             });
             refresh = ui

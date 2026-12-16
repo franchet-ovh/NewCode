@@ -1,7 +1,4 @@
-use crate::{
-    App, Repo,
-    api::{Host, segment},
-};
+use crate::{App, ErrorKind, Host, Repo};
 use focus_addon_sdk::{AgentCheckpoint, AgentRecord, AgentRequest, Service};
 use serde_json::json;
 use std::{
@@ -18,8 +15,8 @@ pub(crate) struct WorkflowLabels {
 }
 pub(crate) type LabelChecks = BTreeMap<IssueKey, (Repo, WorkflowLabels, Option<Instant>)>;
 
-pub(crate) fn target(record: &AgentRecord) -> Option<(Repo, u64)> {
-    if record.owner != crate::provider() {
+pub(crate) fn target(record: &AgentRecord, owner: &str) -> Option<(Repo, u64)> {
+    if record.owner != owner {
         return None;
     }
     let repo = serde_json::from_value(record.request.metadata["repo"].clone()).ok()?;
@@ -57,7 +54,7 @@ impl App {
     pub(crate) fn tracked_jobs(&self, host: &mut impl Host) -> Result<Vec<AgentRecord>, String> {
         serde_json::from_str(
             &host
-                .service(self.context.generation, Service::Agents)?
+                .service(self.state.context.generation, Service::Agents)?
                 .result()?,
         )
         .map_err(|error| error.to_string())
@@ -70,17 +67,20 @@ impl App {
     ) -> Result<AgentRecord, String> {
         let job: AgentRecord = serde_json::from_str(
             &host
-                .service(self.context.generation, Service::StartAgent { request })?
+                .service(
+                    self.state.context.generation,
+                    Service::StartAgent { request },
+                )?
                 .result()?,
         )
         .map_err(|error| error.to_string())?;
         if matches!(job.status.as_str(), "preparing" | "running")
-            && let Some((repo, number)) = target(&job)
+            && let Some((repo, number)) = target(&job, self.provider.identity().id)
         {
-            self.automation_workers += 1;
+            self.state.automation_workers += 1;
             // Dispatch already succeeded. Leave the issue dirty so the next tick retries any
             // failed label update and reconciles the job's latest state.
-            self.issue_label_checks.insert(
+            self.state.issue_label_checks.insert(
                 issue_key(&repo, number),
                 (
                     repo.clone(),
@@ -105,35 +105,37 @@ impl App {
         let finished: BTreeSet<_> = jobs
             .iter()
             .filter_map(|job| {
-                let (repo, number) = target(job)?;
+                let (repo, number) = target(job, self.provider.identity().id)?;
                 (job.request.metadata["phase"] != "plan"
                     && matches!(job.status.as_str(), "published" | "merging" | "merged"))
                 .then(|| issue_key(&repo, number))
             })
             .collect();
-        for key in finished.difference(&self.finished_issues) {
-            self.issue_label_checks.remove(key);
+        for key in finished.difference(&self.state.finished_issues) {
+            self.state.issue_label_checks.remove(key);
         }
-        self.finished_issues = finished;
+        self.state.finished_issues = finished;
     }
 
     pub(crate) fn issue_finished(&self, repo: &Repo, number: u64) -> bool {
-        self.finished_issues.contains(&issue_key(repo, number))
+        self.state
+            .finished_issues
+            .contains(&issue_key(repo, number))
     }
 
     pub(crate) fn issue_workflow_tick(&mut self, host: &mut impl Host) -> Result<(), String> {
         let mut jobs = self.tracked_jobs(host)?;
         let workers = worker_count(&jobs);
-        if workers < self.automation_workers {
-            self.automation_checked = None;
+        if workers < self.state.automation_workers {
+            self.state.automation_checked = None;
         }
-        self.automation_workers = workers;
+        self.state.automation_workers = workers;
         self.update_finished_issues(&jobs);
         let mut error = None;
         let mut desired: BTreeMap<IssueKey, (Repo, WorkflowLabels)> = BTreeMap::new();
         let mut waiting_attempts = BTreeSet::new();
         for job in &mut jobs {
-            let Some((repo, number)) = target(job) else {
+            let Some((repo, number)) = target(job, self.provider.identity().id) else {
                 continue;
             };
             if self.issue_finished(&repo, number) {
@@ -154,11 +156,12 @@ impl App {
                 && job.request.metadata["workflow_question_id"].is_u64()
                 && job.request.metadata["workflow_reply"].is_null();
         }
-        self.reply_checks
+        self.state
+            .reply_checks
             .retain(|key, _| waiting_attempts.contains(key));
 
         // Explicit deletion can remove the last job for an issue before its next sync.
-        for (key, (repo, labels, _)) in &self.issue_label_checks {
+        for (key, (repo, labels, _)) in &self.state.issue_label_checks {
             if *labels != WorkflowLabels::default() {
                 desired
                     .entry(key.clone())
@@ -178,7 +181,7 @@ impl App {
             .iter()
             .any(|job| job.status == "completed" || (job.status == "publishing" && !waiting(job)));
         if !busy {
-            let mut slots = self.max_parallel_tasks.get().saturating_sub(workers);
+            let mut slots = self.state.max_parallel_tasks.get().saturating_sub(workers);
             for job in jobs.iter().filter(|job| waiting(job)) {
                 if slots == 0 {
                     break;
@@ -186,7 +189,7 @@ impl App {
                 let Some(reply_id) = job.request.metadata["workflow_reply"]["id"].as_u64() else {
                     continue;
                 };
-                let Some((repo, number)) = target(job) else {
+                let Some((repo, number)) = target(job, self.provider.identity().id) else {
                     continue;
                 };
                 if self.issue_finished(&repo, number) || !synced.contains(&issue_key(&repo, number))
@@ -220,6 +223,7 @@ impl App {
     ) -> Result<(), String> {
         let key = issue_key(repo, number);
         if self
+            .state
             .issue_label_checks
             .get(&key)
             .is_some_and(|(_, previous, checked)| {
@@ -232,39 +236,29 @@ impl App {
         {
             return Ok(());
         }
-        let endpoint = format!("{}/issues/{number}", repo.endpoint());
-        let issue = self
-            .api
-            .request(host, self.context.generation, "GET", &endpoint, None)?;
-        let current_labels = issue["labels"]
-            .as_array()
-            .ok_or("Invalid issue labels response")?;
+        let issue = self.issue(host, repo, number)?;
+        let current_labels = issue.labels.ok_or("Invalid issue labels response")?;
         for (label, wanted) in [("ai:running", labels.running), ("ai:asking", labels.asking)] {
-            let present = current_labels.iter().any(|entry| {
-                entry["name"]
-                    .as_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(label))
-            });
+            let present = current_labels
+                .iter()
+                .any(|entry| entry.name.eq_ignore_ascii_case(label));
             match (present, wanted) {
                 (false, true) => self.add_issue_label(host, repo, number, label)?,
                 (true, false) => {
-                    let result = self.api.request(
-                        host,
-                        self.context.generation,
-                        "DELETE",
-                        &format!("{endpoint}/labels/{}", segment(label)),
-                        None,
-                    );
+                    let result = self.call(host, |provider, cx| {
+                        provider.remove_label(cx, repo, number, label)
+                    });
                     if let Err(error) = result
-                        && !error.contains("404")
+                        && error.kind != ErrorKind::Missing
                     {
-                        return Err(error);
+                        return Err(error.into());
                     }
                 }
                 _ => {}
             }
         }
-        self.issue_label_checks
+        self.state
+            .issue_label_checks
             .insert(key, (repo.clone(), labels, Some(Instant::now())));
         Ok(())
     }
@@ -277,13 +271,9 @@ impl App {
         label: &str,
     ) -> Result<(), String> {
         self.ensure_label(host, repo, label)?;
-        self.api.request(
-            host,
-            self.context.generation,
-            "POST",
-            &format!("{}/issues/{number}/labels", repo.endpoint()),
-            Some(json!({"labels":[label]})),
-        )?;
+        self.call(host, |provider, cx| {
+            provider.add_labels(cx, repo, number, &[label])
+        })?;
         Ok(())
     }
 
@@ -295,42 +285,21 @@ impl App {
         label: Option<&str>,
     ) -> Result<Option<u64>, String> {
         let Some(label) = label else {
-            let user = self
-                .api
-                .request(host, self.context.generation, "GET", "user", None)?;
-            return Ok(user["id"].as_u64());
+            return Ok(self.call(host, |provider, cx| provider.user(cx))?);
         };
         let mut latest = None;
         for page in 1..=100 {
-            let events = self.api.request(
-                host,
-                self.context.generation,
-                "GET",
-                &format!(
-                    "{}/issues/{number}/events?per_page=100&page={page}",
-                    repo.endpoint()
-                ),
-                None,
-            )?;
-            let events = events.as_array().ok_or("Invalid issue events response")?;
-            for event in events {
-                if event["event"] == "labeled"
-                    && event["label"]["name"]
-                        .as_str()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(label))
-                    && let Some(id) = event["id"].as_u64()
-                    && latest.is_none_or(|(previous, _)| id > previous)
+            let events = self.call(host, |provider, cx| {
+                provider.label_events(cx, repo, number, page)
+            })?;
+            for event in events.items {
+                if event.label.eq_ignore_ascii_case(label)
+                    && latest.is_none_or(|(previous, _)| event.id > previous)
                 {
-                    let actor = &event["actor"];
-                    latest = Some((
-                        id,
-                        (actor["type"] == "User")
-                            .then(|| actor["id"].as_u64())
-                            .flatten(),
-                    ));
+                    latest = Some((event.id, event.human_actor));
                 }
             }
-            if events.len() < 100 {
+            if !events.more {
                 return Ok(latest.and_then(|(_, actor)| actor));
             }
         }
@@ -346,7 +315,7 @@ impl App {
         checkpoint: AgentCheckpoint,
     ) -> Result<(), String> {
         host.service(
-            self.context.generation,
+            self.state.context.generation,
             Service::AgentUpdate {
                 id: job.id.clone(),
                 status: status.into(),
@@ -367,7 +336,6 @@ impl App {
         number: u64,
     ) -> Result<(), String> {
         let attempt = attempt(job);
-        let endpoint = format!("{}/issues/{number}", repo.endpoint());
         let Some(question_id) = job.request.metadata["workflow_question_id"].as_u64() else {
             self.checkpoint(
                 host,
@@ -376,9 +344,9 @@ impl App {
                 "Posting clarification to the issue",
                 AgentCheckpoint::ClaimQuestion { attempt },
             )?;
-            let result = self.post_question(host, job, &endpoint).and_then(|id| {
+            let result = self.post_question(host, job, repo, number).and_then(|id| {
                 let message = if job.request.metadata["workflow_launcher"].is_u64() {
-                    "Waiting for a reply on the GitHub issue"
+                    "Waiting for a reply on the issue"
                 } else {
                     "Question posted. Use Retry / resume to answer because the launching account is unavailable."
                 };
@@ -396,7 +364,7 @@ impl App {
                         host,
                         job,
                         "needs_input",
-                        "Retrying clarification on the GitHub issue",
+                        "Retrying clarification on the issue",
                         AgentCheckpoint::ReleaseQuestion { attempt },
                     )?;
                     job.status = "needs_input".into();
@@ -410,18 +378,19 @@ impl App {
         let key = (job.id.clone(), attempt);
         if !job.request.metadata["workflow_reply"].is_null()
             || self
+                .state
                 .reply_checks
                 .get(&key)
                 .is_some_and(|t| t.elapsed() < ISSUE_POLL_INTERVAL)
         {
             return Ok(());
         }
-        if let Some((id, body)) = self.find_reply(host, &endpoint, question_id, launcher)? {
+        if let Some((id, body)) = self.find_reply(host, repo, number, question_id, launcher)? {
             self.checkpoint(
                 host,
                 job,
                 "needs_input",
-                "GitHub reply received; waiting for the issue worker",
+                "Issue reply received; waiting for the issue worker",
                 AgentCheckpoint::Reply {
                     attempt,
                     question_id,
@@ -431,7 +400,7 @@ impl App {
             )?;
             job.request.metadata["workflow_reply"] = json!({"id": id, "body": body});
         }
-        self.reply_checks.insert(key, Instant::now());
+        self.state.reply_checks.insert(key, Instant::now());
         Ok(())
     }
 
@@ -439,12 +408,11 @@ impl App {
         &mut self,
         host: &mut impl Host,
         job: &AgentRecord,
-        endpoint: &str,
+        repo: &Repo,
+        number: u64,
     ) -> Result<u64, String> {
-        let issue = self
-            .api
-            .request(host, self.context.generation, "GET", endpoint, None)?;
-        if issue["state"] != "open" {
+        let issue = self.issue(host, repo, number)?;
+        if !issue.is_open() {
             return Err("Issue closed before clarification could be posted".into());
         }
         let result = job.result.as_ref().ok_or("Missing clarification result")?;
@@ -474,46 +442,41 @@ impl App {
             )
         };
         let body = format!("{marker}\nThe agent needs more information to continue.\n\n{detail}");
-        let comment = self.post_agent_comment(host, endpoint, &body, |existing| {
+        let comment = self.post_agent_comment(host, repo, number, &body, |existing| {
             if attempt(job) == 0 {
                 existing.trim() == body.trim()
             } else {
                 existing.lines().next() == Some(marker.as_str())
             }
         })?;
-        comment["id"]
-            .as_u64()
-            .ok_or_else(|| "GitHub did not return the question's comment ID".into())
+        comment
+            .id
+            .ok_or_else(|| "Missing question comment ID".into())
     }
 
     fn find_reply(
         &mut self,
         host: &mut impl Host,
-        endpoint: &str,
+        repo: &Repo,
+        number: u64,
         question_id: u64,
         launcher: u64,
     ) -> Result<Option<(u64, String)>, String> {
         for page in 1..=100 {
-            let comments = self.api.request(
-                host,
-                self.context.generation,
-                "GET",
-                &format!("{endpoint}/comments?per_page=100&page={page}"),
-                None,
-            )?;
-            let comments = comments.as_array().ok_or("Invalid comments response")?;
-            for comment in comments {
-                if let (Some(id), Some(body)) = (comment["id"].as_u64(), comment["body"].as_str())
+            let comments = self.call(host, |provider, cx| {
+                provider.comments(cx, repo, number, page)
+            })?;
+            for comment in comments.items {
+                if let (Some(id), Some(body)) = (comment.id, comment.body)
                     && id > question_id
-                    && comment["user"]["id"].as_u64() == Some(launcher)
-                    && comment["user"]["type"] == "User"
+                    && comment.human_author == Some(launcher)
                     && !body.trim().is_empty()
                     && !body.trim_start().starts_with("<!-- focus-agent-")
                 {
-                    return Ok(Some((id, body.into())));
+                    return Ok(Some((id, body)));
                 }
             }
-            if comments.len() < 100 {
+            if !comments.more {
                 return Ok(None);
             }
         }

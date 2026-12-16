@@ -2,18 +2,19 @@ mod api;
 mod assistant;
 mod automation;
 mod automation_lifecycle;
-mod github;
-mod gitlab;
 mod issue_workflow;
+mod provider;
 #[cfg(test)]
 mod tests;
 mod view;
 mod workflows;
 
-use api::{Api, Host, read};
+pub use api::Host;
+use api::read;
 use focus_addon_sdk::{
-    Action, Connection, Context, Message, PROTOCOL_VERSION, Service, ServiceCall, ServiceReply,
+    Action, Connection, Context, Message, PROTOCOL_VERSION, ServiceCall, ServiceReply,
 };
+pub use provider::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -22,80 +23,6 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-
-static GITLAB_ORIGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-fn provider() -> &'static str {
-    if GITLAB_ORIGIN.get().is_some() {
-        "gitlab"
-    } else {
-        "github"
-    }
-}
-fn provider_text(text: &str) -> String {
-    if provider() == "github" {
-        return text.into();
-    }
-    text.replace("GitHub.com", "GitLab")
-        .replace("GitHub", "GitLab")
-        .replace("Pull requests", "Merge requests")
-        .replace("Pull request", "Merge request")
-        .replace("pull requests", "merge requests")
-        .replace("pull request", "merge request")
-        .replace("PR", "MR")
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Repo {
-    remote: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    instance: String,
-    owner: String,
-    name: String,
-}
-impl Repo {
-    fn slug(&self) -> String {
-        format!("{}/{}", self.owner, self.name)
-    }
-    fn scope(&self) -> String {
-        if self.instance.is_empty() {
-            self.slug()
-        } else {
-            format!("{}/{}", self.instance, self.slug())
-        }
-    }
-    fn issue_key(&self, number: u64) -> String {
-        format!("{}#{number}", self.scope())
-    }
-    fn endpoint(&self) -> String {
-        if self.instance.is_empty() {
-            format!("repos/{}", self.slug())
-        } else {
-            format!(
-                "{}/api/v4/projects/{}",
-                self.instance,
-                api::segment(&self.slug())
-            )
-        }
-    }
-}
-fn parse_remote(remote: &str, url: &str) -> Option<Repo> {
-    if let Some(instance) = GITLAB_ORIGIN.get() {
-        let (owner, name) = gitlab::project_path(instance, url)?;
-        return Some(Repo {
-            remote: remote.into(),
-            instance: instance.clone(),
-            owner,
-            name,
-        });
-    }
-    let (owner, name) = github::project_path(url)?;
-    Some(Repo {
-        remote: remote.into(),
-        instance: String::new(),
-        owner,
-        name,
-    })
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Cleanup {
@@ -121,9 +48,10 @@ struct Stored {
     #[serde(default)]
     remotes: BTreeMap<PathBuf, String>,
 }
+#[derive(Default)]
 enum Detail {
     Item {
-        value: Value,
+        value: Box<Item>,
         pull: bool,
     },
     CreatePr {
@@ -131,19 +59,24 @@ enum Detail {
         title: String,
         body: String,
     },
+    #[default]
     None,
 }
 struct App {
+    provider: Box<dyn Provider>,
+    state: State,
+}
+
+struct State {
     assistants: Vec<focus_addon_sdk::InstalledAssistant>,
     assistant: String,
     assistant_selection: focus_addon_sdk::AssistantSelection,
     assistant_notice: String,
     context: Context,
-    api: Api,
     repos: Vec<Repo>,
     selected: usize,
-    metadata: Value,
-    items: Vec<Value>,
+    metadata: Repository,
+    items: Vec<Item>,
     pulls: bool,
     page: u32,
     more: bool,
@@ -163,14 +96,13 @@ struct App {
     cooldown: Option<Instant>,
     branch: String,
 }
-impl Default for App {
+impl Default for State {
     fn default() -> Self {
         Self {
             context: Context::default(),
-            api: Api::default(),
             repos: vec![],
             selected: 0,
-            metadata: Value::Null,
+            metadata: Repository::default(),
             items: vec![],
             pulls: false,
             page: 1,
@@ -198,16 +130,57 @@ impl Default for App {
     }
 }
 impl App {
+    fn new(provider: impl Provider + 'static) -> Self {
+        Self {
+            provider: Box::new(provider),
+            state: State::default(),
+        }
+    }
+
+    fn call<T>(
+        &mut self,
+        host: &mut impl Host,
+        operation: impl FnOnce(&mut dyn Provider, &mut Request) -> ProviderResult<T>,
+    ) -> ProviderResult<T> {
+        let mut cx = Request {
+            host,
+            generation: self.state.context.generation,
+        };
+        let result = operation(self.provider.as_mut(), &mut cx);
+        if let Err(ProviderError {
+            kind: ErrorKind::RateLimit { retry_seconds },
+            ..
+        }) = &result
+        {
+            self.state.cooldown =
+                Some(Instant::now() + Duration::from_secs((*retry_seconds).clamp(1, 86400)));
+        }
+        result
+    }
+
+    fn issue(&mut self, host: &mut impl Host, repo: &Repo, number: u64) -> Result<Item, String> {
+        Ok(self.call(host, |provider, cx| {
+            provider.item(cx, repo, ItemKind::Issue, number)
+        })?)
+    }
+
     fn repo(&self) -> Result<Repo, String> {
-        self.repos
-            .get(self.selected)
+        self.state
+            .repos
+            .get(self.state.selected)
             .cloned()
-            .ok_or_else(|| "The workspace has no GitHub.com remote".into())
+            .ok_or_else(|| {
+                format!(
+                    "The workspace has no {} remote",
+                    self.provider.identity().remote_name
+                )
+            })
     }
     fn association(&self, repo: &Repo, branch: &str) -> String {
         format!(
             "{}:{}:{branch}",
-            self.context
+            self.state
+                .context
                 .workspace
                 .as_deref()
                 .unwrap_or(std::path::Path::new(""))
@@ -216,65 +189,70 @@ impl App {
         )
     }
     fn store(&self) -> Result<(), String> {
-        fs::create_dir_all(&self.context.storage).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&self.state.context.storage).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.context.storage, fs::Permissions::from_mode(0o700))
-                .map_err(|e| e.to_string())?;
+            fs::set_permissions(
+                &self.state.context.storage,
+                fs::Permissions::from_mode(0o700),
+            )
+            .map_err(|e| e.to_string())?;
         }
-        let path = self.context.storage.join("state.json");
+        let path = self.state.context.storage.join("state.json");
         let temporary = path.with_extension("tmp");
         fs::write(
             &temporary,
-            serde_json::to_vec_pretty(&self.stored).map_err(|e| e.to_string())?,
+            serde_json::to_vec_pretty(&self.state.stored).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
         fs::rename(temporary, path).map_err(|e| e.to_string())
     }
     fn reset(&mut self, context: Context, host: &mut impl Host) -> Result<(), String> {
-        self.drafts.clear();
-        let api = std::mem::take(&mut self.api);
-        *self = Self {
+        self.state = State {
             context,
-            api,
-            issue_label_checks: std::mem::take(&mut self.issue_label_checks),
-            reply_checks: std::mem::take(&mut self.reply_checks),
-            finished_issues: std::mem::take(&mut self.finished_issues),
-            ..Self::default()
+            issue_label_checks: std::mem::take(&mut self.state.issue_label_checks),
+            reply_checks: std::mem::take(&mut self.state.reply_checks),
+            finished_issues: std::mem::take(&mut self.state.finished_issues),
+            ..State::default()
         };
-        self.stored = fs::read(self.context.storage.join("state.json"))
+        self.state.stored = fs::read(self.state.context.storage.join("state.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        if self.context.workspace.is_none() {
+        if self.state.context.workspace.is_none() {
             return Ok(());
         }
-        let names = read(host, self.context.generation, &["remote"])?;
+        let names = read(host, self.state.context.generation, &["remote"])?;
         for remote in names.lines() {
             let url = read(
                 host,
-                self.context.generation,
+                self.state.context.generation,
                 &["remote", "get-url", remote],
             )?;
-            if let Some(repo) = parse_remote(remote, url.trim()) {
-                self.repos.push(repo);
+            if let Some(repo) = self.provider.parse_remote(remote, url.trim()) {
+                self.state.repos.push(repo);
             }
         }
         let preferred = self
+            .state
             .context
             .workspace
             .as_ref()
-            .and_then(|w| self.stored.remotes.get(w))
+            .and_then(|w| self.state.stored.remotes.get(w))
             .map(String::as_str)
             .unwrap_or("origin");
-        self.selected = self
+        self.state.selected = self
+            .state
             .repos
             .iter()
             .position(|r| r.remote == preferred)
             .unwrap_or(0);
-        if self.repos.is_empty() {
-            eprintln!("INFO Agents queue unavailable: workspace has no GitHub.com remote");
+        if self.state.repos.is_empty() {
+            eprintln!(
+                "INFO Agents queue unavailable: workspace has no {} remote",
+                self.provider.identity().remote_name
+            );
             return Ok(());
         }
         eprintln!(
@@ -290,78 +268,65 @@ impl App {
     }
     fn load_repository(&mut self, host: &mut impl Host) -> Result<(), String> {
         let repo = self.repo()?;
-        self.items.clear();
-        self.page = 1;
-        self.detail = Detail::None;
-        self.metadata =
-            self.api
-                .request(host, self.context.generation, "GET", &repo.endpoint(), None)?;
-        let default = self.metadata["default_branch"].clone();
-        self.metadata["_base"] = default.clone();
-        if provider() == "github" && default.as_str() != Some("main") {
-            match self.api.request(
-                host,
-                self.context.generation,
-                "GET",
-                &format!("{}/branches/main", repo.endpoint()),
-                None,
-            ) {
-                Ok(_) => self.metadata["_base"] = json!("main"),
-                Err(error) if error.contains("404") => (),
-                Err(error) => return Err(error),
-            }
-        }
-        self.branch = read(
+        self.state.items.clear();
+        self.state.page = 1;
+        self.state.detail = Detail::None;
+        let mut metadata = self.call(host, |provider, cx| provider.repository(cx, &repo))?;
+        metadata.preferred_base = self.call(host, |provider, cx| {
+            provider.preferred_base(cx, &repo, &metadata.default_branch)
+        })?;
+        self.state.metadata = metadata;
+        self.state.branch = read(
             host,
-            self.context.generation,
+            self.state.context.generation,
             &["rev-parse", "--abbrev-ref", "HEAD"],
         )?
         .trim()
         .to_owned();
-        if let Some(workspace) = &self.context.workspace {
-            self.stored.remotes.insert(workspace.clone(), repo.remote);
+        if let Some(workspace) = &self.state.context.workspace {
+            self.state
+                .stored
+                .remotes
+                .insert(workspace.clone(), repo.remote);
             self.store()?;
         }
         self.refresh(host, false)
     }
     fn refresh(&mut self, host: &mut impl Host, more: bool) -> Result<(), String> {
-        if self.cooldown.is_some_and(|until| until > Instant::now()) {
+        if self
+            .state
+            .cooldown
+            .is_some_and(|until| until > Instant::now())
+        {
             return Err(
-                "GitHub requests are paused until its rate-limit retry time. Try again later."
-                    .into(),
+                "Requests are paused until the rate-limit retry time. Try again later.".into(),
             );
         }
         let repo = self.repo()?;
-        let page = if more { self.page + 1 } else { 1 };
-        let kind = if self.pulls { "pulls" } else { "issues" };
-        let value = self.api.request(
-            host,
-            self.context.generation,
-            "GET",
-            &format!(
-                "{}/{kind}?state=open&sort=updated&direction=desc&per_page=50&page={page}",
-                repo.endpoint()
-            ),
-            None,
-        )?;
-        let values = value.as_array().ok_or("Invalid GitHub list response")?;
-        self.more = values.len() == 50;
+        let page = if more { self.state.page + 1 } else { 1 };
+        let kind = ItemKind::for_review(self.state.pulls);
+        let listing = self.call(host, |provider, cx| {
+            provider.list(cx, &repo, Listing::Updated(kind), page)
+        })?;
+        self.state.more = listing.more;
         if !more {
-            self.items.clear();
+            self.state.items.clear();
         }
-        for value in values {
-            if !self.pulls && value.get("pull_request").is_some() {
-                continue;
-            }
-            if !self.items.iter().any(|v| v["number"] == value["number"]) {
-                self.items.push(value.clone());
+        for item in listing.items {
+            if !self
+                .state
+                .items
+                .iter()
+                .any(|existing| existing.number == item.number)
+            {
+                self.state.items.push(item);
             }
         }
-        self.page = page;
-        self.refreshed = Some(Instant::now());
-        self.branch = read(
+        self.state.page = page;
+        self.state.refreshed = Some(Instant::now());
+        self.state.branch = read(
             host,
-            self.context.generation,
+            self.state.context.generation,
             &["rev-parse", "--abbrev-ref", "HEAD"],
         )?
         .trim()
@@ -369,7 +334,7 @@ impl App {
         Ok(())
     }
     fn perform(&mut self, host: &mut impl Host, action: Action) -> Result<(), String> {
-        if action.generation != self.context.generation {
+        if action.generation != self.state.context.generation {
             return Ok(());
         }
         let form = self.form_key();
@@ -385,30 +350,31 @@ impl App {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         if !draft.is_empty() {
-            self.drafts.insert(form.clone(), draft);
+            self.state.drafts.insert(form.clone(), draft);
         }
         let completes_form = matches!(
             action.id.as_str(),
             "create_pr" | "branch" | "issue_assistant"
         );
-        self.notice.clear();
-        self.notice_error = false;
+        self.state.notice.clear();
+        self.state.notice_error = false;
         match action.id.as_str() {
             "issues" | "pulls" => {
-                self.pulls = action.id == "pulls";
-                self.detail = Detail::None;
+                self.state.pulls = action.id == "pulls";
+                self.state.detail = Detail::None;
                 self.refresh(host, false)?;
             }
             "repository" => {
                 let remote = action.text("remote");
                 let selected = self
+                    .state
                     .repos
                     .iter()
                     .position(|r| r.remote == remote)
                     .ok_or("Select a repository")?;
-                if self.selected != selected {
-                    self.selected = selected;
-                    self.automation_checked = None;
+                if self.state.selected != selected {
+                    self.state.selected = selected;
+                    self.state.automation_checked = None;
                 }
                 self.load_repository(host)?;
             }
@@ -417,7 +383,7 @@ impl App {
                 self.check_cleanup(host)?;
             }
             "more" => self.refresh(host, true)?,
-            "filter" => self.query = action.text("query"),
+            "filter" => self.state.query = action.text("query"),
             "new_pr" => self.prepare_pr(host)?,
             "create_pr" => self.create_pr(host, &action)?,
             "branch" => self.issue_branch(host, &action)?,
@@ -433,64 +399,39 @@ impl App {
             id if id.starts_with("item:") => {
                 let number: u64 = id[5..].parse().map_err(|_| "Invalid issue number")?;
                 let repo = self.repo()?;
-                let kind = if self.pulls { "pulls" } else { "issues" };
-                let value = self.api.request(
-                    host,
-                    self.context.generation,
-                    "GET",
-                    &format!("{}/{kind}/{number}", repo.endpoint()),
-                    None,
-                )?;
-                self.detail = Detail::Item {
-                    value,
-                    pull: self.pulls,
+                let kind = ItemKind::for_review(self.state.pulls);
+                let value =
+                    self.call(host, |provider, cx| provider.item(cx, &repo, kind, number))?;
+                self.state.detail = Detail::Item {
+                    value: Box::new(value),
+                    pull: self.state.pulls,
                 };
-                if !self.pulls {
+                if !self.state.pulls {
                     self.load_assistants(host);
                 }
             }
             _ => (),
         }
         if completes_form {
-            self.drafts.remove(&form);
+            self.state.drafts.remove(&form);
         }
         Ok(())
     }
     fn report(&mut self, result: Result<(), String>) {
         if let Err(error) = result {
-            self.notice_error = true;
-            if error.contains("rate limit") || error.contains("Rate limit") {
-                let seconds = error
-                    .split("Retry after ")
-                    .nth(1)
-                    .and_then(|s| s.split_whitespace().next())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(60)
-                    .clamp(1, 86400);
-                self.cooldown = Some(Instant::now() + Duration::from_secs(seconds));
-            }
-            self.notice = error;
+            self.state.notice_error = true;
+            self.state.notice = error;
         }
     }
 }
 
-/// The CI/CD provider served by the addon process.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Provider {
-    GitHub,
-    GitLab,
-}
-
-/// Serve the selected provider over the editor's addon protocol on stdin and stdout.
-pub fn run(selected_provider: Provider) -> Result<(), String> {
-    if selected_provider == Provider::GitLab {
-        let origin = gitlab::configured_origin()?;
-        GITLAB_ORIGIN
-            .set(origin)
-            .map_err(|_| "GitLab already initialized")?;
-    }
+/// Serve the addon over the editor protocol on stdin and stdout.
+pub fn run(provider: impl Provider + 'static) -> Result<(), String> {
     let mut connection = Connection::new(io::BufReader::new(io::stdin()), io::stdout());
-    let mut app = App::default();
+    let mut app = App::new(provider);
+    let queue_method = app.provider.identity().queue_method;
+    let queue_changed_method = app.provider.identity().queue_changed;
+    let queue_error = app.provider.identity().queue_error;
     while let Some(message) = connection.receive().map_err(|e| e.to_string())? {
         let mut reveal_detail = false;
         match message.method.as_deref() {
@@ -509,7 +450,7 @@ pub fn run(selected_provider: Provider) -> Result<(), String> {
                     serde_json::from_value(params["context"].clone()).map_err(|e| e.to_string())?;
                 let result = app.reset(context, &mut connection);
                 app.report(result);
-                if !app.repos.is_empty()
+                if !app.state.repos.is_empty()
                     && let Ok(jobs) = app.tracked_jobs(&mut connection)
                 {
                     app.update_finished_issues(&jobs);
@@ -524,7 +465,7 @@ pub fn run(selected_provider: Provider) -> Result<(), String> {
             Some("action") => {
                 let action: Action = serde_json::from_value(message.params.unwrap_or_default())
                     .map_err(|e| e.to_string())?;
-                if action.generation != app.context.generation {
+                if action.generation != app.state.context.generation {
                     continue;
                 }
                 reveal_detail = action.id.starts_with("item:")
@@ -543,64 +484,47 @@ pub fn run(selected_provider: Provider) -> Result<(), String> {
                 {
                     connection
                         .send(Message::notification(
-                            &format!("{}.queue_changed", provider()),
+                            queue_changed_method,
                             json!({
-                                "generation":app.context.generation, "invalidate":queue_changed
+                                "generation":app.state.context.generation, "invalidate":queue_changed
                             }),
                         ))
                         .map_err(|error| error.to_string())?;
                 }
                 app.report(result);
             }
-            Some(method) if method == format!("{}.agents", provider()) => {
+            Some(method) if method == queue_method => {
                 let Some(id) = message.id else { continue };
                 let result =
                     serde_json::from_value::<ServiceCall>(message.params.unwrap_or_default())
                         .map_err(|error| error.to_string())
                         .and_then(|call| {
-                            if call.generation != app.context.generation {
+                            if call.generation != app.state.context.generation {
                                 return Err("Workspace changed".into());
                             }
                             if app.queue_cooldown_remaining().is_some() {
                                 return Err(
-                                    "GitHub requests are paused until its rate-limit retry time"
-                                        .into(),
+                                    "Requests are paused until the rate-limit retry time".into()
                                 );
                             }
-                            if call.service.issue_provider() != Some(provider()) {
-                                return Err("Queue request belongs to a different provider".into());
-                            }
-                            match call.service {
-                                Service::GithubQueue { cursor }
-                                | Service::GitlabQueue { cursor } => {
-                                    app.queue_page(&mut connection, cursor).and_then(|page| {
-                                        serde_json::to_string(&page)
-                                            .map_err(|error| error.to_string())
-                                    })
+                            match app.provider.queue_request(call.service)? {
+                                QueueRequest::List { cursor } => {
+                                    let page = app.queue_page(&mut connection, cursor)?;
+                                    app.provider.queue_response(page)
                                 }
-                                Service::PrepareGithubDraft { request, .. } => app
-                                    .prepare_draft(&mut connection, request)
-                                    .and_then(|identity| {
-                                        serde_json::to_string(&identity)
-                                            .map_err(|error| error.to_string())
-                                    }),
-                                Service::PrepareGithubIssue { request, recovery }
-                                | Service::PrepareGitlabIssue { request, recovery } => app
-                                    .prepare_queued_issue(&mut connection, request, recovery)
-                                    .and_then(|request| {
-                                        serde_json::to_string(&request)
-                                            .map_err(|error| error.to_string())
-                                    }),
-                                _ => Err("Unsupported GitHub queue request".into()),
+                                QueueRequest::Draft(request) => {
+                                    encode(app.prepare_draft(&mut connection, request)?)
+                                }
+                                QueueRequest::Prepare { request, recovery } => encode(
+                                    app.prepare_queued_issue(&mut connection, request, recovery)?,
+                                ),
                             }
                         });
                 let reply = match result {
                     Ok(value) => ServiceReply::success(value),
                     Err(error) => {
-                        if app.queue_cooldown_remaining().is_none() {
-                            app.report(Err(error.clone()));
-                        }
-                        ServiceReply::error("github_queue", error)
+                        app.report(Err(error.clone()));
+                        ServiceReply::error(queue_error, error)
                     }
                 };
                 connection
@@ -610,32 +534,34 @@ pub fn run(selected_provider: Provider) -> Result<(), String> {
             Some("tick" | "agents.parallelism") => {
                 if message.method.as_deref() == Some("agents.parallelism") {
                     let params = message.params.as_ref().unwrap_or(&Value::Null);
-                    if params["generation"].as_u64() != Some(app.context.generation) {
+                    if params["generation"].as_u64() != Some(app.state.context.generation) {
                         continue;
                     }
                     let Ok(limit) = serde_json::from_value(params["limit"].clone()) else {
                         continue;
                     };
-                    if app.max_parallel_tasks == limit {
+                    if app.state.max_parallel_tasks == limit {
                         continue;
                     }
-                    app.max_parallel_tasks = limit;
-                    app.automation_checked = None;
+                    app.state.max_parallel_tasks = limit;
+                    app.state.automation_checked = None;
                 }
                 let visible = message
                     .params
                     .as_ref()
                     .and_then(|v| v["visible"].as_bool())
                     .unwrap_or(false);
-                if !app.cooldown.is_some_and(|t| t > Instant::now())
+                if !app.state.cooldown.is_some_and(|t| t > Instant::now())
                     && let Err(error) = app.issue_workflow_tick(&mut connection)
-                    && !app.repos.is_empty()
+                    && !app.state.repos.is_empty()
                     && !error.starts_with("Install and enable Agents")
                 {
                     eprintln!("WARN Agents issue workflow check failed: {error}");
                     app.report(Err(error));
                 }
-                if !app.repos.is_empty() && !app.cooldown.is_some_and(|t| t > Instant::now()) {
+                if !app.state.repos.is_empty()
+                    && !app.state.cooldown.is_some_and(|t| t > Instant::now())
+                {
                     let result = app.automation_tick(&mut connection);
                     if let Err(error) = &result {
                         eprintln!("WARN Agents queue check failed: {error}");
@@ -645,6 +571,7 @@ pub fn run(selected_provider: Provider) -> Result<(), String> {
                     app.report(result);
                     if visible
                         && app
+                            .state
                             .refreshed
                             .is_some_and(|t| t.elapsed() >= issue_workflow::ISSUE_POLL_INTERVAL)
                     {
@@ -656,7 +583,7 @@ pub fn run(selected_provider: Provider) -> Result<(), String> {
             Some("shutdown") => break,
             Some("assistants.changed") => {
                 let params = message.params.unwrap_or_default();
-                if params["generation"].as_u64() == Some(app.context.generation)
+                if params["generation"].as_u64() == Some(app.state.context.generation)
                     && let Ok(entries) = serde_json::from_value(params["assistants"].clone())
                 {
                     app.update_assistants(entries);
