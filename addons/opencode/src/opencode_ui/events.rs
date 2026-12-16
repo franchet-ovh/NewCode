@@ -10,8 +10,7 @@ impl OpenCodeUi {
                     self.version = version;
                     self.online = true;
                     self.status = "Loading OpenCode…".into();
-                    self.request(Operation::Providers, "GET", "/provider".into(), None);
-                    self.request(Operation::Agents, "GET", "/agent".into(), None);
+                    self.refresh_catalog();
                     self.list_sessions(true);
                 }
                 Event::Reply(id, result) => self.reply(id, result),
@@ -21,10 +20,16 @@ impl OpenCodeUi {
                     if let Some(session) = self.session.clone() {
                         self.refresh_permissions(&session, true);
                     }
-                    self.refresh();
+                    if self.uses_v2() {
+                        self.refresh_catalog();
+                        self.refresh_v2_snapshot();
+                    } else {
+                        self.refresh();
+                    }
                 }
                 Event::Disconnected(error) => {
                     self.stream_online = false;
+                    self.live_parts.clear();
                     self.status = format!("Reconnecting: {error}");
                 }
                 Event::Closed(error) => {
@@ -35,6 +40,19 @@ impl OpenCodeUi {
             }
         }
     }
+    fn refresh_catalog(&mut self) {
+        for (operation, path) in [
+            (Operation::Providers, "/provider"),
+            (Operation::Agents, "/agent"),
+        ] {
+            if !self.requests.values().any(|request| {
+                std::mem::discriminant(&request.operation) == std::mem::discriminant(&operation)
+            }) {
+                self.request(operation, "GET", path.into(), None);
+            }
+        }
+    }
+
     pub(super) fn merge_message(&mut self, info: Value, parts: Vec<Value>) {
         let id = string(&info, "id").to_owned();
         if id.is_empty() {
@@ -71,6 +89,10 @@ impl OpenCodeUi {
     pub(super) fn event(&mut self, event: Value) {
         log::trace!("OpenCode stream event received");
         let kind = string(&event, "type");
+        if self.uses_v2() {
+            self.v2_event(&event, kind);
+            return;
+        }
         let props = event
             .get("properties")
             .or_else(|| event.get("data"))
@@ -179,6 +201,157 @@ impl OpenCodeUi {
                 .retain(|p| string(p, "id") != string(props, "requestID")),
             _ => {}
         }
+    }
+    pub(super) fn merge_v2_history(&mut self, row: Value) {
+        let info = &row["info"];
+        let id = string(info, "id");
+        let mut parts = row["parts"].as_array().cloned().unwrap_or_default();
+        let completed = !info["time"]["completed"].is_null();
+        if let Some(message) = self.messages.iter_mut().find(|message| message.id == id) {
+            if !completed {
+                for part in std::mem::take(&mut message.parts) {
+                    let part_id = string(&part, "id");
+                    if self.live_parts.contains(&(id.into(), part_id.into())) {
+                        merge_part(&mut parts, part);
+                    }
+                }
+            }
+            message.parts.clear();
+        }
+        if completed {
+            self.live_parts.retain(|(message, _)| message != id);
+        }
+        self.merge_message(info.clone(), parts);
+    }
+
+    fn v2_event(&mut self, event: &Value, kind: &str) {
+        if matches!(
+            kind,
+            "model.updated"
+                | "provider.updated"
+                | "agent.updated"
+                | "credential.updated"
+                | "credential.switched"
+                | "integration.updated"
+                | "models-dev.refreshed"
+                | "config.updated"
+        ) {
+            if event["location"]["directory"]
+                .as_str()
+                .is_none_or(|directory| std::path::Path::new(directory) == self.workspace)
+            {
+                self.refresh_catalog();
+            }
+            return;
+        }
+        let data = &event["data"];
+        if self.permission_event(kind, data) {
+            return;
+        }
+        let session = data["sessionID"]
+            .as_str()
+            .or_else(|| data["form"]["sessionID"].as_str());
+        if kind == "session.deleted" {
+            self.sessions.retain(|row| row["id"].as_str() != session);
+        }
+        if session.is_none() || session != self.session.as_deref() {
+            return;
+        }
+        if let Some(id) = event["id"].as_str() {
+            if self.seen_events.len() >= 20_000 {
+                self.seen_events.clear();
+            }
+            if !self.seen_events.insert(id.to_owned()) {
+                return;
+            }
+        }
+        match kind {
+            "form.created" | "form.replied" | "form.cancelled" => {
+                self.request(
+                    Operation::Questions,
+                    "GET",
+                    format!("/api/session/{}/form", session.unwrap()),
+                    None,
+                );
+            }
+            "session.execution.started" => self.busy = true,
+            "session.inbox.delivered"
+            | "session.renamed"
+            | "session.usage.updated"
+            | "session.deleted" => self.refresh_v2_snapshot(),
+            "session.execution.succeeded"
+            | "session.execution.interrupted"
+            | "session.execution.failed" => {
+                self.queued_prompt = None;
+                self.busy = false;
+                self.turn_cancelled = kind != "session.execution.succeeded";
+                if kind == "session.execution.failed" {
+                    let error = data["error"]["message"]
+                        .as_str()
+                        .unwrap_or("OpenCode session failed");
+                    self.status = error.into();
+                    self.error = Some(error.into());
+                } else {
+                    self.status = "Ready".into();
+                }
+                self.refresh_v2_snapshot();
+            }
+            "session.step.ended" | "session.step.failed" => self.refresh_v2_snapshot(),
+            kind if kind.starts_with("session.text.")
+                || kind.starts_with("session.reasoning.")
+                || kind.starts_with("session.step.")
+                || kind.starts_with("session.tool.") =>
+            {
+                self.v2_stream_part(event, kind);
+            }
+            _ => {}
+        }
+    }
+
+    fn v2_stream_part(&mut self, event: &Value, kind: &str) {
+        use serde_json::json;
+        let mut data = event["data"].clone();
+        let message = string(&data, "assistantMessageID").to_owned();
+        if message.is_empty()
+            || self
+                .messages
+                .iter()
+                .any(|item| item.id == message && !item.info["time"]["completed"].is_null())
+        {
+            return;
+        }
+        data["timestamp"] = event["created"].clone();
+        if let Some(ordinal) = data["ordinal"].as_u64() {
+            let category = if kind.starts_with("session.reasoning.") {
+                "reasoning"
+            } else {
+                "text"
+            };
+            let part = format!("{category}:{ordinal}");
+            let key = (message.clone(), part.clone());
+            let already_visible = self
+                .messages
+                .iter()
+                .find(|m| m.id == message)
+                .is_some_and(|m| m.parts.iter().any(|item| item["id"] == part.as_str()));
+            if kind.ends_with(".started") && !already_visible {
+                self.live_parts.insert(key.clone());
+            }
+            if kind.ends_with(".delta") && !self.live_parts.contains(&key) {
+                return;
+            }
+            data[if category == "text" {
+                "textID"
+            } else {
+                "reasoningID"
+            }] = json!(part);
+        } else if kind.starts_with("session.tool.") {
+            data["callID"] = data["id"].clone();
+            if let Some(id) = data["id"].as_str() {
+                self.live_parts.insert((message, id.into()));
+            }
+        }
+        self.next_event(&kind.replacen("session.", "session.next.", 1), &data);
     }
 }
 fn merge_part(parts: &mut Vec<Value>, part: Value) {

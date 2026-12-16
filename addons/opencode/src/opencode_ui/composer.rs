@@ -129,7 +129,9 @@ impl OpenCodeUi {
                 Operation::Abort,
                 "POST",
                 format!("/session/{id}/abort"),
-                None,
+                self.queued_prompt
+                    .as_ref()
+                    .map(|prompt| serde_json::json!({"prompt":prompt})),
             );
         }
     }

@@ -80,7 +80,7 @@ impl OpenCodeUi {
                 self.permissions.revision += 1;
                 self.permissions.insert(
                     data,
-                    kind == "permission.v2.asked",
+                    self.uses_v2() || kind == "permission.v2.asked",
                     self.permissions.revision,
                 );
             }
@@ -97,7 +97,12 @@ impl OpenCodeUi {
     }
 
     pub(super) fn refresh_permissions(&mut self, session: &str, force: bool) {
-        for v2 in [false, true] {
+        let protocols: &[bool] = if self.uses_v2() {
+            &[true]
+        } else {
+            &[false, true]
+        };
+        for &v2 in protocols {
             if force || !self.requests.values().any(|p| {
                 matches!(&p.operation, Operation::Permissions { session: owner, v2: version, .. }
                     if owner == session && *version == v2)
@@ -186,7 +191,11 @@ impl OpenCodeUi {
             Operation::PermissionAnswer(key.clone()),
             "POST",
             path,
-            Some(json!({"reply":reply})),
+            Some(if self.uses_v2() {
+                json!({"decision":reply})
+            } else {
+                json!({"reply":reply})
+            }),
         ) {
             self.permissions.entries.get_mut(&key).unwrap().state = ReplyState::Sending;
             self.error = None;

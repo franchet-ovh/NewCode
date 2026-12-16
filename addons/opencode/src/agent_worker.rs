@@ -1,5 +1,5 @@
 //! OpenCode adapter for the shared, noninteractive agent-worker protocol.
-use crate::opencode_server::{Event, Server};
+use crate::opencode_server::{Event, Protocol, Server};
 use focus_addon_sdk::{
     AgentResult, AgentSessionDeletion, AgentTokenUsage, AgentUsageSnapshot, AgentWorkerEvent,
     AgentWorkerInput,
@@ -7,6 +7,7 @@ use focus_addon_sdk::{
 use focus_addon_support::agent::{diagnostic, emit, plan_schema, prompt, schema, validate};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
+mod v2;
 
 fn request(
     server: &mut Server,
@@ -63,6 +64,7 @@ fn belongs_to(event: &Value, id: &str) -> bool {
     properties["sessionID"]
         .as_str()
         .or_else(|| properties["sessionId"].as_str())
+        .or_else(|| properties["form"]["sessionID"].as_str())
         == Some(id)
 }
 
@@ -76,7 +78,9 @@ fn error_message(value: &Value) -> Option<&str> {
 
 fn session_error(error: &Value, fallback: &str) -> String {
     let message = error_message(error).unwrap_or(fallback);
-    if error.pointer("/data/statusCode").and_then(Value::as_u64) == Some(429) {
+    if error.pointer("/data/statusCode").and_then(Value::as_u64) == Some(429)
+        || error["status"] == 429
+    {
         format!("HTTP 429: {message}")
     } else {
         message.into()
@@ -106,7 +110,9 @@ fn check_input(event: &Value) -> Result<(), String> {
             };
             Err(format!("needs_input: {detail}"))
         }
-        "session.error" => Err(session_error(&properties["error"], "OpenCode session failed; inspect the retained session")),
+        "form.created" => Err(format!("needs_input: {}", properties["form"]["title"].as_str().unwrap_or("OpenCode requires user input"))),
+        "session.error" | "session.execution.failed" => Err(session_error(&properties["error"], "OpenCode session failed; inspect the retained session")),
+        "session.execution.interrupted" => Err("OpenCode session interrupted".into()),
         _ => Ok(()),
     }
 }
@@ -132,7 +138,9 @@ fn prompt_body(input: &AgentWorkerInput) -> Result<Value, String> {
     Ok(body)
 }
 pub(crate) fn message_usage(info: &Value) -> Option<AgentTokenUsage> {
-    if info["role"] != "assistant" || info["time"]["completed"].is_null() {
+    if info.get("role").unwrap_or(&info["type"]) != "assistant"
+        || info["time"]["completed"].is_null()
+    {
         return None;
     }
     let tokens = &info["tokens"];
@@ -274,14 +282,20 @@ fn start_server(cwd: &std::path::Path, settings: &Value) -> Result<Server, Strin
     }
 }
 
-pub fn delete_sessions(input: AgentSessionDeletion) -> Result<(), String> {
-    if input.sessions.iter().any(|id| {
-        !id.starts_with("ses_")
-            || !id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    }) {
+fn validate_session_id(id: &str) -> Result<(), String> {
+    if !id.starts_with("ses_")
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
         return Err("Invalid OpenCode session ID".into());
+    }
+    Ok(())
+}
+
+pub fn delete_sessions(input: AgentSessionDeletion) -> Result<(), String> {
+    for id in &input.sessions {
+        validate_session_id(id)?;
     }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let mut server = start_server(&cwd, &input.settings)?;
@@ -319,6 +333,9 @@ fn run_session(
     cancel: &std::sync::atomic::AtomicBool,
     mut emit: impl FnMut(AgentWorkerEvent) -> Result<(), String>,
 ) -> Result<(), String> {
+    if server.protocol() == Protocol::V2 {
+        return v2::run_session(server, cwd, input, cancel, emit);
+    }
     check_cancel(cancel)?;
     let body = prompt_body(input)?;
     let session = if let Some(id) = &input.resume {
@@ -424,17 +441,8 @@ fn run_turn(
         let fresh = prompt_messages(&messages, &previous)?;
         for message in fresh.as_array().into_iter().flatten() {
             let info = &message["info"];
-            if let (Some(id), Some(tokens)) = (info["id"].as_str(), message_usage(info))
-                && usage.get(id) != Some(&tokens)
-            {
-                usage.insert(id.to_owned(), tokens);
-                emit(AgentWorkerEvent {
-                    usage: Some(AgentUsageSnapshot {
-                        id: Some(id.into()),
-                        tokens,
-                    }),
-                    ..Default::default()
-                })?;
+            if let (Some(id), Some(tokens)) = (info["id"].as_str(), message_usage(info)) {
+                emit_usage(&mut usage, id, tokens, emit)?;
             }
         }
         if let Some(result) = result(&fresh)? {
@@ -460,6 +468,25 @@ fn run_turn(
         std::thread::sleep(Duration::from_millis(500));
     }
 }
+fn emit_usage(
+    usage: &mut std::collections::BTreeMap<String, AgentTokenUsage>,
+    id: &str,
+    tokens: AgentTokenUsage,
+    emit: &mut impl FnMut(AgentWorkerEvent) -> Result<(), String>,
+) -> Result<(), String> {
+    if usage.get(id) != Some(&tokens) {
+        usage.insert(id.to_owned(), tokens);
+        emit(AgentWorkerEvent {
+            usage: Some(AgentUsageSnapshot {
+                id: Some(id.into()),
+                tokens,
+            }),
+            ..Default::default()
+        })?;
+    }
+    Ok(())
+}
+
 pub(crate) struct SharedJob {
     events: std::sync::mpsc::Receiver<focus_addon_sdk::AgentSessionUpdate>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,

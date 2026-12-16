@@ -4,13 +4,11 @@ use super::*;
 fn startup_recognizes_v1_and_reports_v2_without_waiting_for_a_timeout() {
     assert_eq!(
         startup_endpoint("opencode server listening on http://127.0.0.1:12345"),
-        Some(Ok("http://127.0.0.1:12345".into()))
+        Some((Protocol::V1, "http://127.0.0.1:12345"))
     );
-    assert!(
-        startup_endpoint("server listening on http://127.0.0.1:12345")
-            .unwrap()
-            .unwrap_err()
-            .contains("OpenCode 2")
+    assert_eq!(
+        startup_endpoint("server listening on http://127.0.0.1:12345"),
+        Some((Protocol::V2, "http://127.0.0.1:12345"))
     );
     assert_eq!(startup_endpoint("unrelated startup output"), None);
 }

@@ -1,5 +1,5 @@
 //! Process startup, bounded HTTP requests, and process cleanup.
-use super::{Event, Events, Request, stream};
+use super::{Event, Events, Protocol, Request, stream, v2};
 use reqwest::blocking::Client;
 use serde_json::Value;
 use std::{
@@ -22,7 +22,7 @@ pub(super) fn run(
     events: Events,
     cancel: Arc<AtomicBool>,
     owned: Arc<Mutex<Option<Child>>>,
-    endpoint: Arc<Mutex<Option<String>>>,
+    endpoint: Arc<Mutex<Option<Connection>>>,
 ) {
     log::debug!("OpenCode worker starting");
     let result = serve(
@@ -53,9 +53,17 @@ fn serve(
     events: &Events,
     cancel: &Arc<AtomicBool>,
     owned: &Arc<Mutex<Option<Child>>>,
-    endpoint: &Mutex<Option<String>>,
+    endpoint: &Mutex<Option<Connection>>,
 ) -> Result<(), String> {
     let (url_tx, url_rx) = mpsc::channel();
+    let v2_password = std::env::var("OPENCODE_PASSWORD")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            std::env::var("OPENCODE_SERVER_PASSWORD")
+                .ok()
+                .filter(|value| !value.is_empty())
+        });
     {
         let mut guard = owned.lock().unwrap();
         if cancel.load(Ordering::Relaxed) {
@@ -76,26 +84,44 @@ fn serve(
         let stdout = child.stdout.take().ok_or("OpenCode stdout unavailable")?;
         let stderr = child.stderr.take().ok_or("OpenCode stderr unavailable")?;
         *guard = Some(child);
+        let configured_password = v2_password.clone();
         std::thread::spawn(move || {
+            let mut pending = None;
+            let mut generated_password = None;
+            let mut sent = false;
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Some(result) = startup_endpoint(&line) {
-                    let _ = url_tx.send(result);
+                if sent {
+                    continue;
+                }
+                if let Some((protocol, url)) = startup_endpoint(&line) {
+                    pending = Some((protocol, url.to_owned()));
+                } else if let Some(password) = line.strip_prefix("server password ") {
+                    generated_password = Some(password.trim().to_owned());
+                }
+                if let Some((protocol, url)) = &pending {
+                    let password = configured_password.as_ref().or(generated_password.as_ref());
+                    if *protocol == Protocol::V1 || password.is_some() {
+                        let _ = url_tx.send((*protocol, url.clone(), password.cloned()));
+                        sent = true;
+                    }
                 }
             }
         });
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                crate::logging::process_line("focus_editor::opencode_server", &line);
+                if !line.contains("server password ") {
+                    crate::logging::process_line("focus_editor::opencode_server", &line);
+                }
             }
         });
     }
     let deadline = Instant::now() + Duration::from_secs(15);
-    let url = loop {
+    let (protocol, url, password) = loop {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        if let Ok(result) = url_rx.recv_timeout(Duration::from_millis(50)) {
-            break result?;
+        if let Ok(endpoint) = url_rx.recv_timeout(Duration::from_millis(50)) {
+            break endpoint;
         }
         if let Some(status) = owned
             .lock()
@@ -114,52 +140,89 @@ fn serve(
             );
         }
     };
-    let parsed = reqwest::Url::parse(&url).map_err(|e| e.to_string())?;
+    let mut parsed =
+        reqwest::Url::parse(&url).map_err(|_| "OpenCode returned an invalid server address")?;
     if parsed.scheme() != "http"
         || !matches!(parsed.host_str(), Some("127.0.0.1") | Some("0.0.0.0"))
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
     {
         return Err("OpenCode returned an unexpected server address".into());
     }
-    let client = client()?;
-    let health = execute(&client, &url, cwd, "GET", "/global/health", None)?;
-    *endpoint.lock().unwrap() = Some(url.clone());
-    serve_requests(
-        (client, &url, cwd),
-        commands,
-        events,
-        cancel,
-        health,
-        None,
-        || {
-            if let Some(status) = owned
-                .lock()
-                .unwrap()
-                .as_mut()
-                .and_then(|child| child.try_wait().ok().flatten())
-            {
-                return Err(format!("OpenCode server exited ({status})"));
-            }
-            Ok(())
-        },
-    )
+    if parsed.host_str() == Some("0.0.0.0") {
+        parsed
+            .set_host(Some("127.0.0.1"))
+            .map_err(|_| "Invalid OpenCode host")?;
+    }
+    let mut connection = Connection {
+        client: client()?,
+        url: parsed.as_str().trim_end_matches('/').into(),
+        protocol,
+        password,
+        version: String::new(),
+    };
+    let health = match protocol {
+        Protocol::V1 => connection.raw(
+            "GET",
+            "/global/health",
+            Some(("directory", cwd)),
+            None,
+            Duration::from_secs(10),
+        ),
+        Protocol::V2 => connection.raw(
+            "GET",
+            "/api/info",
+            None,
+            None,
+            deadline.saturating_duration_since(Instant::now()),
+        ),
+    }
+    .map_err(|error| format!("OpenCode server readiness check failed: {error}"))?;
+    connection.version = health["version"].as_str().unwrap_or("unknown").into();
+    let major = connection
+        .version
+        .trim_start_matches('v')
+        .split('.')
+        .next()
+        .and_then(|major| major.parse::<u32>().ok());
+    if (protocol == Protocol::V2 && major != Some(2))
+        || (protocol == Protocol::V1 && major.is_some_and(|major| major >= 2))
+    {
+        return Err(format!(
+            "OpenCode {} returned an unsupported server API",
+            connection.version
+        ));
+    }
+    *endpoint.lock().unwrap() = Some(connection.clone());
+    serve_requests((&connection, cwd), commands, events, cancel, None, || {
+        if let Some(status) = owned
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|child| child.try_wait().ok().flatten())
+        {
+            return Err(format!("OpenCode server exited ({status})"));
+        }
+        Ok(())
+    })
 }
 
 pub(super) fn connect(
-    url: &str,
+    connection: &Connection,
     cwd: &std::path::Path,
     commands: Receiver<Request>,
     events: &Events,
     cancel: &Arc<AtomicBool>,
     server_cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let client = client()?;
-    let health = execute(&client, url, cwd, "GET", "/global/health", None)?;
     serve_requests(
-        (client, url, cwd),
+        (connection, cwd),
         commands,
         events,
         cancel,
-        health,
         Some(Duration::from_secs(5)),
         || {
             if server_cancel.load(Ordering::Relaxed) {
@@ -180,27 +243,22 @@ fn client() -> Result<Client, String> {
 }
 
 fn serve_requests(
-    (client, url, cwd): (Client, &str, &std::path::Path),
+    (connection, cwd): (&Connection, &std::path::Path),
     commands: Receiver<Request>,
     events: &Events,
     cancel: &Arc<AtomicBool>,
-    health: Value,
     stream_timeout: Option<Duration>,
     check_server: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     log::debug!("OpenCode HTTP connection established");
-    events.send(Event::Ready(
-        health["version"].as_str().unwrap_or("unknown").into(),
-    ));
-    let stream_client = client.clone();
+    events.send(Event::Ready(connection.version.clone()));
+    let stream_connection = connection.clone();
     let stream_events = events.clone();
     let stream_cancel = cancel.clone();
-    let stream_url = url.to_owned();
     let stream_cwd = cwd.to_path_buf();
     std::thread::spawn(move || {
         stream::listen(
-            stream_client,
-            stream_url,
+            stream_connection,
             stream_cwd,
             stream_events,
             stream_cancel,
@@ -211,14 +269,16 @@ fn serve_requests(
         check_server()?;
         match commands.recv_timeout(Duration::from_millis(50)) {
             Ok(request) => {
-                let result = execute(
-                    &client,
-                    url,
-                    cwd,
-                    &request.method,
-                    &request.path,
-                    request.body.as_ref(),
-                );
+                let result = match connection.protocol {
+                    Protocol::V1 => connection.raw(
+                        &request.method,
+                        &request.path,
+                        Some(("directory", cwd)),
+                        request.body.as_ref(),
+                        Duration::from_secs(10),
+                    ),
+                    Protocol::V2 => v2::execute(connection, cwd, &request),
+                };
                 events.send(Event::Reply(request.id, result));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -249,22 +309,77 @@ fn server_command(cwd: &std::path::Path, program: &str) -> Command {
     command
 }
 
-fn startup_endpoint(line: &str) -> Option<Result<String, String>> {
-    if let Some(url) = line.strip_prefix("opencode server listening on ") {
-        return Some(Ok(url.trim().to_owned()));
+fn startup_endpoint(line: &str) -> Option<(Protocol, &str)> {
+    line.strip_prefix("opencode server listening on ")
+        .map(|url| (Protocol::V1, url.trim()))
+        .or_else(|| {
+            line.strip_prefix("server listening on ")
+                .filter(|url| url.starts_with("http://"))
+                .map(|url| (Protocol::V2, url.trim()))
+        })
+}
+
+#[derive(Clone)]
+pub(super) struct Connection {
+    pub(super) protocol: Protocol,
+    client: Client,
+    url: String,
+    password: Option<String>,
+    version: String,
+}
+
+impl Connection {
+    #[cfg(test)]
+    pub(super) fn test(protocol: Protocol) -> Self {
+        Self {
+            protocol,
+            client: client().unwrap(),
+            url: String::new(),
+            password: None,
+            version: String::new(),
+        }
     }
-    // OpenCode 2 announces its server without the "opencode" prefix.
-    line.starts_with("server listening on http://").then(|| {
-        Err("OpenCode 2 uses a different server API. Select an OpenCode 1.x executable in Addons → OpenCode → Workspace settings, then restart the addon.".into())
-    })
+
+    pub(super) fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        directory: Option<(&str, &std::path::Path)>,
+    ) -> Result<reqwest::blocking::RequestBuilder, String> {
+        let mut url =
+            reqwest::Url::parse(&format!("{}{path}", self.url)).map_err(|e| e.to_string())?;
+        if let Some((key, cwd)) = directory {
+            url.query_pairs_mut()
+                .append_pair(key, &cwd.to_string_lossy());
+        }
+        let builder = self.client.request(method, url);
+        Ok(match self.protocol {
+            Protocol::V1 => authorize(builder),
+            Protocol::V2 => builder.basic_auth("opencode", self.password.as_deref()),
+        })
+    }
+
+    pub(super) fn raw(
+        &self,
+        method: &str,
+        path: &str,
+        directory: Option<(&str, &std::path::Path)>,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+        let deleting_session = method == reqwest::Method::DELETE
+            && (path.starts_with("/session/") || path.starts_with("/api/session/"))
+            && path.trim_start_matches("/api").matches('/').count() == 2;
+        let request = self.request(method, path, directory)?.timeout(timeout);
+        read_response(request, body, deleting_session)
+    }
 }
 
 #[cfg(test)]
 mod command_tests;
 
-pub(super) fn authorize(
-    builder: reqwest::blocking::RequestBuilder,
-) -> reqwest::blocking::RequestBuilder {
+fn authorize(builder: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
     if let Ok(password) = std::env::var("OPENCODE_SERVER_PASSWORD") {
         builder.basic_auth(
             std::env::var("OPENCODE_SERVER_USERNAME").unwrap_or_else(|_| "opencode".into()),
@@ -274,16 +389,7 @@ pub(super) fn authorize(
         builder
     }
 }
-pub(super) fn endpoint(
-    base: &str,
-    path: &str,
-    cwd: &std::path::Path,
-) -> Result<reqwest::Url, String> {
-    let mut url = reqwest::Url::parse(&format!("{base}{path}")).map_err(|e| e.to_string())?;
-    url.query_pairs_mut()
-        .append_pair("directory", &cwd.to_string_lossy());
-    Ok(url)
-}
+#[cfg(test)]
 pub(super) fn execute(
     client: &Client,
     base: &str,
@@ -292,10 +398,27 @@ pub(super) fn execute(
     path: &str,
     body: Option<&Value>,
 ) -> Result<Value, String> {
-    let url = endpoint(base, path, cwd)?;
-    let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
-    let deleting_session = method == reqwest::Method::DELETE && path.starts_with("/session/");
-    let mut request = authorize(client.request(method, url)).timeout(Duration::from_secs(10));
+    Connection {
+        protocol: Protocol::V1,
+        client: client.clone(),
+        url: base.into(),
+        password: None,
+        version: String::new(),
+    }
+    .raw(
+        method,
+        path,
+        Some(("directory", cwd)),
+        body,
+        Duration::from_secs(10),
+    )
+}
+
+fn read_response(
+    mut request: reqwest::blocking::RequestBuilder,
+    body: Option<&Value>,
+    deleting_session: bool,
+) -> Result<Value, String> {
     if let Some(body) = body {
         request = request.json(body);
     }
@@ -313,7 +436,9 @@ pub(super) fn execute(
         let body = serde_json::from_str::<Value>(&text).ok();
         if deleting_session
             && status == reqwest::StatusCode::NOT_FOUND
-            && body.as_ref().and_then(|value| value["name"].as_str()) == Some("NotFoundError")
+            && body.as_ref().is_some_and(|value| {
+                value["name"] == "NotFoundError" || value["_tag"] == "SessionNotFoundError"
+            })
         {
             return Ok(Value::Null);
         }

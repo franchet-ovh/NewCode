@@ -259,3 +259,72 @@ fn transport_queue_failure_does_not_leave_go_running() {
 }
 
 mod permissions;
+
+#[test]
+fn v2_stream_deduplicates_deltas_and_reconnect_history_replaces_live_parts() {
+    let (mut ui, _rx, _) = connected();
+    let (server, _commands, events) = Server::capture_as(Protocol::V2);
+    ui.server = Some(server);
+    let send = |id, kind, session, delta| {
+        events.send(crate::opencode_server::Event::Data(json!({
+            "id":id, "type":kind, "created":1,
+            "data":{"sessionID":session,"assistantMessageID":"message","ordinal":0,"delta":delta}
+        }))).unwrap();
+    };
+    send("start", "session.text.started", "session1", "");
+    send("delta", "session.text.delta", "session1", "hello");
+    send("delta", "session.text.delta", "session1", "hello");
+    send("other", "session.text.delta", "other", " wrong");
+    ui.process_events();
+    assert_eq!(ui.messages[0].parts[0]["text"], "hello");
+
+    let info = json!({"id":"message","role":"assistant","time":{"created":1}});
+    ui.merge_v2_history(json!({"info":info,"parts":[{"id":"text:0","type":"text","text":"he"}]}));
+    assert_eq!(ui.messages[0].parts[0]["text"], "hello");
+
+    events
+        .send(crate::opencode_server::Event::Disconnected("test".into()))
+        .unwrap();
+    events
+        .send(crate::opencode_server::Event::Reconnected)
+        .unwrap();
+    send("missed", "session.text.delta", "session1", " again");
+    ui.process_events();
+    ui.merge_v2_history(
+        json!({"info":info,"parts":[{"id":"text:0","type":"text","text":"hello again"}]}),
+    );
+    assert_eq!(ui.messages[0].parts.len(), 1);
+    assert_eq!(ui.messages[0].parts[0]["text"], "hello again");
+}
+
+#[test]
+fn v2_uses_native_form_and_permission_routes() {
+    let (mut ui, _, _) = connected();
+    let (server, requests, _) = Server::capture_as(Protocol::V2);
+    ui.server = Some(server);
+    ui.refresh();
+    let paths: Vec<_> = requests.try_iter().map(|request| request.path).collect();
+    assert!(
+        paths
+            .iter()
+            .any(|path| path == "/api/session/session1/form")
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|path| path == "/api/session/session1/permission")
+    );
+    assert!(
+        !paths
+            .iter()
+            .any(|path| ["/question", "/permission"].contains(&path.as_str()))
+    );
+    ui.event(json!({"id":"event","type":"permission.asked","data":{"id":"ask","sessionID":"session1","action":"edit"}}));
+    assert!(ui.has_permissions());
+    ui.answer_permission(("session1".into(), "ask".into()), "once");
+    let reply = requests
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(reply.path, "/api/session/session1/permission/ask/reply");
+    assert_eq!(reply.body.unwrap(), json!({"decision":"once"}));
+}

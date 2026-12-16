@@ -662,7 +662,7 @@ Expand **Usage / status** for the session ID, model, account limits, session tok
 
 ## OpenCode addon
 
-The native panel uses a private local `opencode serve` process and your existing OpenCode configuration and provider authentication. Configure providers using OpenCode's CLI first; Focus Editor does not change those credentials or permission rules. Missing executables, unavailable models, connection failures, and unsupported responses appear in the panel. The transport has been smoke-tested with OpenCode **1.19.5**.
+The OpenCode panel and Agents workflow use a private local `opencode serve` process and your existing OpenCode configuration and provider authentication. The addon detects the selected executable's server API at startup. Startup, catalog loading, and session operations have been smoke-tested with OpenCode **1.19.5** and **2.5.1**. Configure providers using OpenCode's CLI first. Missing executables, unavailable models, connection failures, and unsupported responses appear in the panel.
 
 To choose a different executable, open **Addons → OpenCode → Workspace settings**, set **OpenCode binary**, and click **Save settings**. Restart the addon to apply the change; saving leaves current work running. The setting is available even when the addon is disabled and is saved separately for each workspace. Leave it blank to find `opencode` on PATH. You can enter an absolute path, a command name, or a path relative to the workspace folder. For a workspace running in a Dev Container, enter the path inside that container. Paths are literal: spaces are supported, but `~`, environment variables, and shell arguments are not expanded.
 

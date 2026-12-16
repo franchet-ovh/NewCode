@@ -1,5 +1,5 @@
 //! Native OpenCode panel; backend events and rendering remain separate.
-use crate::opencode_server::Server;
+use crate::opencode_server::{Protocol, Server};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -11,6 +11,7 @@ mod catalog;
 mod composer;
 mod conversation;
 mod events;
+mod forms;
 mod header;
 mod issue;
 mod next_events;
@@ -82,6 +83,10 @@ pub(crate) struct OpenCodeUi {
     permissions: permissions::Permissions,
     questions: Vec<Value>,
     answers: HashMap<String, Answers>,
+    form_answers: HashMap<String, forms::Answers>,
+    live_parts: std::collections::HashSet<(String, String)>,
+    queued_prompt: Option<String>,
+    refresh_after_snapshot: bool,
     busy: bool,
     turn_cancelled: bool,
     online: bool,
@@ -120,6 +125,10 @@ impl Default for OpenCodeUi {
             permissions: Default::default(),
             questions: Vec::new(),
             answers: HashMap::new(),
+            form_answers: HashMap::new(),
+            live_parts: Default::default(),
+            queued_prompt: None,
+            refresh_after_snapshot: false,
             busy: false,
             turn_cancelled: false,
             online: false,
@@ -139,6 +148,12 @@ impl Default for OpenCodeUi {
     }
 }
 impl OpenCodeUi {
+    fn uses_v2(&self) -> bool {
+        self.server
+            .as_ref()
+            .is_some_and(|server| server.protocol() == Protocol::V2)
+    }
+
     pub(crate) fn snapshot(&self) -> Value {
         serde_json::json!({"session":self.session,"draft":self.input,"model":self.model,"variant":self.variant,"agent":self.agent})
     }
@@ -212,6 +227,10 @@ impl OpenCodeUi {
         self.permissions = Default::default();
         self.questions.clear();
         self.answers.clear();
+        self.form_answers.clear();
+        self.live_parts.clear();
+        self.queued_prompt = None;
+        self.refresh_after_snapshot = false;
         self.status = "OpenCode is offline".into();
     }
     pub(crate) fn state(&self) -> &'static str {
@@ -251,6 +270,10 @@ impl OpenCodeUi {
     }
     pub(crate) fn tick(&mut self, ctx: &egui::Context) {
         self.process_events();
+        if self.refresh_after_snapshot && !self.loading_v2_snapshot() {
+            self.refresh_after_snapshot = false;
+            self.refresh();
+        }
         self.progress_issue();
         if self.online {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));

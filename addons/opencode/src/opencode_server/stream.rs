@@ -1,6 +1,5 @@
 //! SSE framing and bounded reconnects; reconnects trigger authoritative UI snapshots.
-use super::{Event, Events, worker};
-use reqwest::blocking::Client;
+use super::{Event, Events, Protocol, worker::Connection};
 use std::{
     io::{BufRead, BufReader, Read},
     path::PathBuf,
@@ -12,8 +11,7 @@ use std::{
 };
 
 pub(super) fn listen(
-    client: Client,
-    base: String,
+    connection: Connection,
     cwd: PathBuf,
     events: Events,
     cancel: Arc<AtomicBool>,
@@ -22,8 +20,11 @@ pub(super) fn listen(
     let mut delay = 1;
     while !cancel.load(Ordering::Relaxed) {
         let result = (|| -> Result<(), String> {
-            let url = worker::endpoint(&base, "/event", &cwd)?;
-            let mut request = worker::authorize(client.get(url));
+            let (path, directory) = match connection.protocol {
+                Protocol::V1 => ("/event", Some(("directory", cwd.as_path()))),
+                Protocol::V2 => ("/api/event", None),
+            };
+            let mut request = connection.request(reqwest::Method::GET, path, directory)?;
             if let Some(timeout) = timeout {
                 request = request.timeout(timeout);
             }
