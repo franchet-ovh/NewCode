@@ -258,7 +258,7 @@ fn routes_responses_requests_and_shutdown_independently() {
     codex.requests.insert(10, "turn/start".into());
     codex.handle_event(json!({"id":10,"error":{"message":"Rejected"}}), None);
     assert!(!codex.busy);
-    assert_eq!(codex.messages.last().unwrap().text, "turn/start: Rejected");
+    assert_eq!(codex.messages.last().unwrap().text, "Rejected");
     let status = codex.status.clone();
     codex.handle_event(json!({"_log":"debug output"}), None);
     assert_eq!(codex.status, status);
@@ -305,4 +305,100 @@ fn resuming_a_session_applies_explicit_launch_security_overrides() {
         assert_eq!(request["params"]["sandbox"], sandbox);
         assert_eq!(request["params"]["approvalPolicy"], approvals);
     }
+}
+
+#[test]
+fn provider_failure_is_inline_once_and_restored_from_history() {
+    let notification = |method: &str, params: Value| json!({"method":method,"params":params});
+    let mut codex = CodexUi {
+        thread_id: Some("current".into()),
+        turn_id: Some("turn".into()),
+        busy: true,
+        ..Default::default()
+    };
+    let error =
+        json!({"message":"Provider unavailable, api_key=credential-value","details":"hidden"});
+    for (thread, turn, retry) in [
+        ("other", "turn", false),
+        ("current", "old-turn", false),
+        ("current", "turn", true),
+    ] {
+        codex.handle_event(
+            notification(
+                "error",
+                json!({
+                    "threadId":thread,"turnId":turn,"willRetry":retry,"error":error
+                }),
+            ),
+            None,
+        );
+        assert!(codex.busy);
+        assert!(codex.messages.is_empty());
+    }
+    let failure = notification(
+        "error",
+        json!({
+            "threadId":"current","turnId":"turn","willRetry":false,"error":error
+        }),
+    );
+    codex.handle_event(failure.clone(), None);
+    assert!(!codex.busy);
+    assert_eq!(
+        codex.messages[0].text,
+        "Provider unavailable, api_key=[redacted]"
+    );
+    let turn = json!({"id":"turn","status":"failed","error":error});
+    let completion = notification("turn/completed", json!({"threadId":"current","turn":turn}));
+    codex.handle_event(completion.clone(), None);
+    codex.handle_event(completion, None);
+    codex.handle_event(failure, None);
+    assert_eq!(
+        codex
+            .messages
+            .iter()
+            .filter(|message| message.kind == "Error")
+            .count(),
+        1
+    );
+    assert!(codex.turn_id.is_none());
+
+    codex.turn_id = Some("next-turn".into());
+    codex.busy = true;
+    codex.handle_event(
+        notification(
+            "turn/completed",
+            json!({
+                "threadId":"current","turn":{"id":"next-turn","status":"failed"}
+            }),
+        ),
+        None,
+    );
+    assert_eq!(codex.messages.last().unwrap().text, "Codex response failed");
+    codex.handle_event(
+        notification(
+            "error",
+            json!({
+                "threadId":"current","turnId":"next-turn","willRetry":false,"error":error
+            }),
+        ),
+        None,
+    );
+    assert_eq!(
+        codex.messages.last().unwrap().text,
+        "Provider unavailable, api_key=[redacted]"
+    );
+
+    codex.requests.insert(99, "thread/resume".into());
+    codex.handle_event(
+        json!({"id":99,"result":{"thread":{
+            "id":"current","turns":[turn,{"id":"empty","status":"failed"}]
+        }}}),
+        None,
+    );
+    assert_eq!(codex.messages.len(), 2);
+    assert_eq!(
+        codex.messages[0].text,
+        "Provider unavailable, api_key=[redacted]"
+    );
+    assert_eq!(codex.messages[1].text, "Codex response failed");
 }

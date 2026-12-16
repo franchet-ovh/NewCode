@@ -120,8 +120,47 @@ impl CodexUi {
                 self.busy = true;
                 self.status = "Codex is running…".into();
             }
+            "error" => {
+                let Some(turn_id) = params["turnId"].as_str() else {
+                    return;
+                };
+                if params["threadId"].as_str().is_none() || params["willRetry"] != false {
+                    return;
+                }
+                if Some(turn_id) == self.turn_id.as_deref() {
+                    self.clear_plan();
+                    self.finish_reasoning();
+                    self.busy = false;
+                    self.status = "Response failed".into();
+                } else if self.turn_error(turn_id).is_none() {
+                    return;
+                }
+                // A completion can arrive first with only a failed status. Fill in
+                // its existing error without changing the state of the active turn.
+                self.record_turn_error(Some(turn_id), &params["error"]);
+            }
             "turn/completed" => {
-                self.complete_plan_turn(&params);
+                let event_turn = params["turn"]["id"].as_str();
+                let reported_failure =
+                    params["turn"]["status"] == "failed" || !params["turn"]["error"].is_null();
+                if event_turn.is_some_and(|id| {
+                    self.turn_id.as_deref().map_or_else(
+                        || reported_failure || self.turn_error(id).is_some(),
+                        |active| active != id,
+                    )
+                }) {
+                    return;
+                }
+                let failed = reported_failure
+                    || self
+                        .turn_id
+                        .as_deref()
+                        .is_some_and(|id| self.turn_error(id).is_some());
+                if failed {
+                    self.clear_plan();
+                } else {
+                    self.complete_plan_turn(&params);
+                }
                 self.finish_reasoning();
                 self.busy = false;
                 let turn_id = self.turn_id.take();
@@ -136,7 +175,7 @@ impl CodexUi {
                     .and_then(Value::as_str)
                     .unwrap_or("completed");
                 let marker = match status {
-                    "failed" => "Response failed",
+                    _ if failed => "Response failed",
                     "interrupted" => "Response interrupted",
                     _ if self
                         .messages
@@ -154,11 +193,11 @@ impl CodexUi {
                     |usage| format!("{marker} · {}", usage.display()),
                 );
                 self.messages.push(Message::new("Status", status));
-                if let Some(error) = params
-                    .pointer("/turn/error/message")
-                    .and_then(Value::as_str)
-                {
-                    self.messages.push(Message::new("Error", error.into()));
+                if failed {
+                    self.record_turn_error(
+                        event_turn.or(turn_id.as_deref()),
+                        &params["turn"]["error"],
+                    );
                 }
             }
             "item/started" | "item/completed" => {

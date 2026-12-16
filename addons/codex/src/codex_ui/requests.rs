@@ -26,7 +26,11 @@ impl CodexUi {
                 self.input.clear();
                 self.clear_plan();
             }
-            Err(error) => self.status = error,
+            Err(error) => {
+                self.status = "Request failed".into();
+                let detail = crate::logging::redaction::sanitize(&error).join("\n");
+                self.messages.push(Message::new("Error", detail));
+            }
         }
     }
 
@@ -34,6 +38,7 @@ impl CodexUi {
         let thread_id = self.thread_id.clone().ok_or("No active session")?;
         let params = self.turn_params(&thread_id, text);
         let id = self.send("turn/start", params)?;
+        self.turn_id = None;
         self.messages.push(Message::new("You", text.into()));
         self.busy = true;
         self.status = "Codex is running…".into();

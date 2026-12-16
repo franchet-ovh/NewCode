@@ -442,12 +442,7 @@ fn read_response(
         {
             return Ok(Value::Null);
         }
-        let detail = body.and_then(|v| {
-            v.get("message")
-                .or_else(|| v.pointer("/data/message"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
+        let detail = body.as_ref().and_then(crate::agent_worker::error_message);
         return Err(format!(
             "OpenCode HTTP {status}{}",
             detail.map(|d| format!(": {d}")).unwrap_or_default()

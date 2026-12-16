@@ -42,6 +42,40 @@ impl Message {
     }
 }
 
+const TURN_FAILURE: &str = "Codex response failed";
+
+pub(super) fn diagnostic(error: &Value, fallback: &str) -> String {
+    let detail = error["message"]
+        .as_str()
+        .filter(|message| !message.trim().is_empty())
+        .unwrap_or(fallback);
+    crate::logging::redaction::sanitize(detail).join("\n")
+}
+
+impl CodexUi {
+    pub(super) fn turn_error(&self, turn_id: &str) -> Option<usize> {
+        let id = format!("turn-error:{turn_id}");
+        self.messages
+            .iter()
+            .position(|message| message.kind == "Error" && message.id == id)
+    }
+
+    pub(super) fn record_turn_error(&mut self, turn_id: Option<&str>, error: &Value) {
+        let detail = diagnostic(error, TURN_FAILURE);
+        if let Some(index) = turn_id.and_then(|id| self.turn_error(id)) {
+            if self.messages[index].text == TURN_FAILURE {
+                self.messages[index].text = detail;
+            }
+            return;
+        }
+        let mut message = Message::new("Error", detail);
+        if let Some(id) = turn_id {
+            message.id = format!("turn-error:{id}");
+        }
+        self.messages.push(message);
+    }
+}
+
 pub(super) fn history_message(item: &Value) -> Option<Message> {
     let kind = item.get("type")?.as_str()?;
     let (label, text) = match kind {

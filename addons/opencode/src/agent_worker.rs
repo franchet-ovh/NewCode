@@ -68,12 +68,16 @@ fn belongs_to(event: &Value, id: &str) -> bool {
         == Some(id)
 }
 
-fn error_message(value: &Value) -> Option<&str> {
-    value["data"]["message"]
-        .as_str()
-        .or_else(|| value["message"].as_str())
-        .or_else(|| value.as_str())
-        .or_else(|| value["name"].as_str())
+pub(crate) fn error_message(value: &Value) -> Option<&str> {
+    [
+        value["data"]["message"].as_str(),
+        value["message"].as_str(),
+        value.as_str(),
+        value["name"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|message| !message.trim().is_empty())
 }
 
 fn session_error(error: &Value, fallback: &str) -> String {

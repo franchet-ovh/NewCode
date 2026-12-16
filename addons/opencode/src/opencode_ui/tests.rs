@@ -38,7 +38,11 @@ fn prompt_go_and_failure_preserve_draft_and_provider_choices() {
     ui.reply(request.id, Err("failed".into()));
     assert_eq!(ui.agent, "plan");
     assert_eq!(ui.input, "unsent draft");
-    assert!(ui.go_ready());
+    assert_eq!(
+        ui.failures.conversation_errors(&ui.messages),
+        [(1, "failed")]
+    );
+    assert!(!ui.go_ready());
 }
 #[test]
 fn stream_merges_identity_and_rejects_other_sessions_and_stale_replies() {
@@ -161,6 +165,7 @@ fn opencode_ui_fits_narrow_and_standard_panels() {
             id: "message".into(),
             info: json!({"role":"assistant"}),
             parts: vec![json!({"id":"text","type":"text","text":"a_very_long_line_".repeat(80)})],
+            ..Default::default()
         });
         for _ in 0..3 {
             let _ = crate::test_frame(
@@ -255,7 +260,10 @@ fn transport_queue_failure_does_not_leave_go_running() {
     assert!(!ui.busy);
     assert_eq!(ui.agent, "plan");
     assert_eq!(ui.input, "draft");
-    assert!(ui.error.is_some());
+    assert_eq!(
+        ui.failures.conversation_errors(&ui.messages),
+        [(1, "OpenCode connection closed")]
+    );
 }
 
 mod permissions;
@@ -327,4 +335,67 @@ fn v2_uses_native_form_and_permission_routes() {
         .unwrap();
     assert_eq!(reply.path, "/api/session/session1/permission/ask/reply");
     assert_eq!(reply.body.unwrap(), json!({"decision":"once"}));
+}
+
+#[test]
+fn provider_failure_survives_idle_and_is_deduplicated_by_history() {
+    for protocol in [Protocol::V1, Protocol::V2] {
+        let (mut ui, _, _) = connected();
+        let (server, rx, _events) = Server::capture_as(protocol);
+        ui.server = Some(server);
+        ui.send_prompt("Plan this".into(), false, None);
+        let send = rx.recv().unwrap();
+        let data = json!({"sessionID":"session1","error":{
+            "data":{"message":"Provider unavailable, api_key=credential-value"},
+            "details":"hidden"
+        }});
+        let event = if ui.uses_v2() {
+            json!({"type":"session.execution.failed","data":data})
+        } else {
+            json!({"type":"session.error","properties":data})
+        };
+        ui.event(event.clone());
+        ui.event(event.clone());
+        ui.reply(send.id, Ok(json!({"data":{"id":"queued"}})));
+        ui.event(json!({"type":"session.idle","properties":{"sessionID":"session1"}}));
+        ui.requests.insert(
+            98,
+            Pending {
+                epoch: ui.epoch,
+                operation: Operation::Status,
+            },
+        );
+        ui.reply(98, Ok(json!({"session1":{"type":"busy"}})));
+        assert!(!ui.busy);
+        assert!(!ui.go_ready());
+        assert_eq!(
+            ui.failures.conversation_errors(&ui.messages),
+            [(0, "Provider unavailable, api_key=[redacted]")]
+        );
+
+        let rows = json!([
+            {"info":{"id":"prompt","role":"user","time":{"created":1}}},
+            {"info":{"id":"answer","role":"assistant","time":{"created":2},"error":{}}}
+        ]);
+        ui.requests.insert(
+            99,
+            Pending {
+                epoch: ui.epoch,
+                operation: Operation::History(false),
+            },
+        );
+        let snapshot = if ui.uses_v2() {
+            json!({"data":rows})
+        } else {
+            rows
+        };
+        ui.reply(99, Ok(snapshot));
+        assert_eq!(
+            ui.failures.conversation_errors(&ui.messages),
+            [(2, "Provider unavailable, api_key=[redacted]")]
+        );
+        ui.select_session(Some("another".into()));
+        ui.event(event);
+        assert!(ui.failures.conversation_errors(&ui.messages).is_empty());
+    }
 }

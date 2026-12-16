@@ -77,7 +77,7 @@ impl CodexUi {
                             _ => {
                                 content::message(ui, &message.kind, |ui| {
                                     content::heading(ui, &message.kind);
-                                    if message.kind == "You" {
+                                    if matches!(message.kind.as_str(), "You" | "Error") {
                                         content::literal(ui, &message.text);
                                     } else {
                                         content::markdown(ui, &mut self.markdown, &message.text);

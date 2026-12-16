@@ -10,21 +10,21 @@ fn event(codex: &mut CodexUi, method: &str, params: Value) {
     codex.handle_event(json!({"method":method,"params":params}), None);
 }
 
-fn start_plan(codex: &mut CodexUi, status: &str) {
+fn start_plan(codex: &mut CodexUi, turn: &str, status: &str) {
     event(
         codex,
         "turn/started",
-        json!({"threadId":"current","turn":{"id":"turn1"}}),
+        json!({"threadId":"current","turn":{"id":turn}}),
     );
     event(
         codex,
         "item/completed",
-        json!({"threadId":"current","turnId":"turn1","item":{"type":"plan","id":"plan1","text":"The finished plan"}}),
+        json!({"threadId":"current","turnId":turn,"item":{"type":"plan","id":"plan1","text":"The finished plan"}}),
     );
     event(
         codex,
         "turn/completed",
-        json!({"threadId":"current","turn":{"id":"turn1","status":status}}),
+        json!({"threadId":"current","turn":{"id":turn,"status":status}}),
     );
 }
 
@@ -41,7 +41,7 @@ fn ready_panel() -> (CodexUi, Receiver<Value>) {
     ];
     codex.mode = Some(codex.modes[0].clone());
     codex.input = "My unsent draft".into();
-    start_plan(&mut codex, "completed");
+    start_plan(&mut codex, "turn1", "completed");
     (codex, requests)
 }
 
@@ -152,7 +152,7 @@ fn incomplete_failed_and_old_plans_are_not_ready() {
         "A completion from another turn must not reuse the old plan"
     );
     for status in ["failed", "interrupted"] {
-        start_plan(&mut codex, status);
+        start_plan(&mut codex, status, status);
         assert!(codex.go_plan_id().is_none());
     }
     event(
@@ -171,7 +171,7 @@ fn incomplete_failed_and_old_plans_are_not_ready() {
         json!({"threadId":"current","turn":{"id":"turn2","status":"completed"}}),
     );
     assert!(codex.go_plan_id().is_none());
-    start_plan(&mut codex, "completed");
+    start_plan(&mut codex, "latest", "completed");
     assert_eq!(codex.go_plan_id(), Some("plan1"));
     event(
         &mut codex,
@@ -215,7 +215,7 @@ fn readiness_is_restored_only_for_the_latest_completed_plan_and_cleared_on_switc
         codex.handle_event(json!({"id":99,"result":{"model":"chosen-model","thread":{"id":"current","turns":[{"id":"old","status":"completed","items":[{"id":"old-plan","type":"plan","text":"Old"}]},{"id":"latest","status":status,"items":items}]}}}), None);
         assert_eq!(codex.go_plan_id(), expected);
     }
-    start_plan(&mut codex, "completed");
+    start_plan(&mut codex, "new-turn", "completed");
     let id = codex.go().unwrap();
     requests.recv_timeout(Duration::from_secs(2)).unwrap();
     codex.open_thread(None, Some("different"));

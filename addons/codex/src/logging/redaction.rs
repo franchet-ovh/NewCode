@@ -17,6 +17,8 @@ pub(crate) fn redact(line: &str, secrets: &[String]) -> String {
     });
     static URL_AUTH: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@]+@").unwrap());
+    static PROVIDER_KEY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bsk-[a-zA-Z0-9_-]{12,}").unwrap());
     let mut text = line.to_owned();
     for secret in secrets {
         text = text.replace(secret, "[redacted]");
@@ -32,7 +34,8 @@ pub(crate) fn redact(line: &str, secrets: &[String]) -> String {
         .replace_all(&text, "${1}[redacted]")
         .into_owned();
     text = CREDENTIAL.replace_all(&text, "${1}[redacted]").into_owned();
-    URL_AUTH.replace_all(&text, "${1}[redacted]@").into_owned()
+    text = URL_AUTH.replace_all(&text, "${1}[redacted]@").into_owned();
+    PROVIDER_KEY.replace_all(&text, "[redacted]").into_owned()
 }
 pub(crate) fn environment_secrets() -> Vec<String> {
     std::env::vars_os()
