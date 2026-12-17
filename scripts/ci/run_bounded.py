@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a CI phase with a deadline, process cleanup, and macOS hang diagnostics."""
+"""Run a CI phase with a deadline, process cleanup, and process diagnostics."""
 import argparse
 from dataclasses import dataclass
 import os
@@ -43,14 +43,6 @@ def diagnose(processes, directory):
         f'{p.pid} {p.parent} {p.group} {p.state} {p.command}' for p in processes) + '\n'
     print(listing, flush=True)
     (directory / 'processes.txt').write_text(listing)
-    if sys.platform == 'darwin':
-        # Sample test executables before Cargo; cap diagnostics at three samples.
-        ordered = sorted((p for p in processes if not p.state.startswith('Z')),
-                         key=lambda item: '/deps/' not in item.command)
-        for info in ordered[:3]:
-            subprocess.run(
-                ['sample', str(info.pid), '2', '-file', str(directory / f'sample-{info.pid}.txt')],
-                timeout=10, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
 
 
 def signal_processes(process, processes, signum):
@@ -59,7 +51,7 @@ def signal_processes(process, processes, signum):
     except ProcessLookupError:
         pass
     except OSError as error:
-        # Darwin can reject signals to an exiting/zombie-only group with EPERM.
+        # An exiting/zombie-only process group can reject signals with EPERM.
         # Try individual owned descendants even when group signalling fails.
         print(f'::warning::Could not signal process group {process.pid}: {error}', flush=True)
     # PTY shells and detached launch fixtures can create their own sessions.

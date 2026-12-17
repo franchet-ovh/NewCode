@@ -9,19 +9,7 @@ import sys
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'release'))
-from github_api import gh, api, GitHubError
-
-
-def pages(repo, endpoint):
-    output = gh('api', '--paginate', f'repos/{repo}/{endpoint}')
-    decoder, offset, result = json.JSONDecoder(), 0, []
-    while offset < len(output):
-        if output[offset].isspace():
-            offset += 1
-            continue
-        value, offset = decoder.raw_decode(output, offset)
-        result.append(value)
-    return result
+from github_api import gh, api, pages, GitHubError
 
 
 def route(event_name, event, repo):

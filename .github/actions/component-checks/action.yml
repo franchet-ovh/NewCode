@@ -1,0 +1,95 @@
+name: Component release checks
+description: Linux tests and Darwin cross-builds using the upstream builder
+inputs:
+  target:
+    description: Rust target triple
+    required: true
+  component:
+    description: editor, shared crate, or addon ID
+    default: editor
+  builder:
+    description: Running inside the pinned upstream cross-builder
+    default: 'false'
+  run-tests:
+    description: Execute Linux tests or compile Darwin tests
+    default: 'true'
+  build-release:
+    description: Build optimized binaries for publication
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Select project
+      id: project
+      shell: bash
+      env:
+        COMPONENT: ${{ inputs.component }}
+      run: |
+        project=.
+        cache_target=target
+        if [ "$COMPONENT" != editor ]; then
+          if [ -f "crates/$COMPONENT/Cargo.toml" ]; then project="crates/$COMPONENT"; else project="addons/$COMPONENT"; fi
+          cache_target=../../target
+        fi
+        echo "path=$project" >> "$GITHUB_OUTPUT"
+        echo "cache-target=$cache_target" >> "$GITHUB_OUTPUT"
+    - name: Configure toolchains and dependencies
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        COMPONENT: ${{ inputs.component }}
+        BUILDER: ${{ inputs.builder }}
+      run: bash scripts/ci/setup.sh "$TARGET" "$COMPONENT" "$BUILDER"
+    - name: Restore pinned Zig
+      if: inputs.component == 'editor'
+      id: zig-cache
+      uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+      with:
+        path: ${{ runner.temp }}/focus-zig
+        key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-zig.py', 'scripts/safe_archive.py') }}
+    - name: Install Zig and cargo-zigbuild
+      if: inputs.component == 'editor'
+      shell: bash
+      run: |
+        unset PKG_CONFIG_ALL_STATIC
+        python3 scripts/install-zig.py "$RUNNER_TEMP/focus-zig"
+        echo "$RUNNER_TEMP/focus-zig" >> "$GITHUB_PATH"
+    - name: Save pinned Zig before checks
+      if: inputs.component == 'editor' && steps.zig-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
+      with:
+        path: ${{ runner.temp }}/focus-zig
+        key: ${{ steps.zig-cache.outputs.cache-primary-key }}
+    - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      with:
+        # Host Ubuntu smoke jobs must not supply glibc-linked build scripts to
+        # Bookworm containers, even when their Rust compiler versions match.
+        shared-key: builder-${{ inputs.builder }}-${{ hashFiles('scripts/ci/image.py', 'scripts/ci/setup.sh', 'scripts/install-zig.py') }}-${{ inputs.target }}-${{ inputs.component }}-${{ inputs.build-release == 'true' && 'release' || 'debug' }}
+        workspaces: ${{ steps.project.outputs.path }} -> ${{ steps.project.outputs.cache-target }}
+        cache-on-failure: 'true'
+    - name: Check and build selected target
+      shell: bash
+      env:
+        COMPONENT: ${{ inputs.component }}
+        TARGET: ${{ inputs.target }}
+        RUN_TESTS: ${{ inputs.run-tests }}
+        BUILD_RELEASE: ${{ inputs.build-release }}
+      run: |
+        python3 scripts/ci/check.py --component "$COMPONENT" --target "$TARGET" \
+          --run-tests "$RUN_TESTS" --build-release "$BUILD_RELEASE"
+    - name: Install macOS signing tool
+      if: inputs.build-release == 'true' && endsWith(inputs.target, '-apple-darwin')
+      shell: bash
+      run: |
+        python3 scripts/ci/install-rcodesign.py "$RUNNER_TEMP/rcodesign"
+        echo "$RUNNER_TEMP/rcodesign" >> "$GITHUB_PATH"
+    - name: Upload diagnostics and build timings
+      if: always()
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+      with:
+        name: ci-diagnostics-${{ inputs.target }}-${{ inputs.component }}
+        path: |
+          target/ci-diagnostics/${{ inputs.target }}/${{ inputs.component }}/
+          target/cargo-timings/
+        if-no-files-found: ignore
+        retention-days: 7

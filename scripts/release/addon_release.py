@@ -6,7 +6,7 @@ import re
 import subprocess
 import tarfile
 import tomllib
-from prepare_version import release_version, replace_version
+from prepare_version import cargo_version_files, release_version, replace_version
 
 TARGETS = {"x86_64-unknown-linux-musl": ("linux-musl-amd64", ".tar.gz"),
            "aarch64-unknown-linux-musl": ("linux-musl-arm64", ".tar.gz"),
@@ -36,8 +36,8 @@ def build_matrix(manifest):
         'aarch64-unknown-linux-gnu': 'ubuntu-24.04-arm',
         'x86_64-unknown-linux-musl': 'ubuntu-24.04',
         'aarch64-unknown-linux-musl': 'ubuntu-24.04-arm',
-        'x86_64-apple-darwin': 'macos-15-intel',
-        'aarch64-apple-darwin': 'macos-15',
+        'x86_64-apple-darwin': 'ubuntu-24.04',
+        'aarch64-apple-darwin': 'ubuntu-24.04-arm',
     }
     return {'include': [dict(runner=runners[target], target=target) for target in release_targets(manifest)]}
 
@@ -125,7 +125,7 @@ def embedded_only(requirement):
     return False
 
 
-def package_addons(binary_directory, destination, tag, target, root=Path("."), selected=None):
+def package_addons(binary_directory, destination, tag, target, root=Path("."), selected=None, inspector=None):
     destination.mkdir(parents=True, exist_ok=True)
     packages = []
     for _, definition in manifests(root):
@@ -150,7 +150,8 @@ def package_addons(binary_directory, destination, tag, target, root=Path("."), s
             executable = source / manifest["executable"]
             if len(Path(manifest["executable"]).parts) != 1:
                 raise ValueError("An embedded-only addon must place its executable in the package root")
-            info = json.loads(subprocess.check_output([str(executable), "--info"], timeout=10))
+            command = [str(inspector), str(executable)] if inspector else [str(executable), "--info"]
+            info = json.loads(subprocess.check_output(command, timeout=10))
             if info.get("schema") != 1 or info.get("manifest") != manifest:
                 raise ValueError("Embedded addon metadata does not match the staged manifest")
             names.remove("addon.toml")
@@ -196,32 +197,13 @@ def version_files(manifest_text, project_text, lock_text, version, lower='', upp
     stable(version)
     manifest = tomllib.loads(manifest_text)
     requirement = editor_compatibility(manifest, lower, upper)
-    name = tomllib.loads(project_text)['package']['name']
-    sections = re.split(r'(?m)(?=^\[)', project_text)
-    count = 0
-    for i, section in enumerate(sections):
-        if section.startswith('[package]\n'):
-            sections[i] = replace_version(section, version)
-            count += 1
-    if count != 1:
-        raise ValueError('Expected one Cargo package section')
-    blocks = lock_text.split('[[package]]')
-    matches = 0
-    for i in range(1, len(blocks)):
-        package = tomllib.loads(blocks[i])
-        if package['name'] == name and 'source' not in package:
-            blocks[i] = replace_version(blocks[i], version)
-            matches += 1
-    if matches != 1:
-        raise ValueError('Expected one local package in addon lockfile')
+    result = cargo_version_files(project_text, lock_text, version)
     manifest_text = replace_version(manifest_text, version)
     if lower or upper:
         manifest_text, count = re.subn(r'(?m)^editor_version_req\s*=.*$',
                                       'editor_version_req = ' + json.dumps(requirement), manifest_text)
         if count != 1:
             raise ValueError('Expected one editor_version_req in addon manifest')
-    result = {'addon.toml': manifest_text, 'Cargo.toml': ''.join(sections),
-              'Cargo.lock': '[[package]]'.join(blocks)}
-    for value in result.values():
-        tomllib.loads(value)
+    tomllib.loads(manifest_text)
+    result['addon.toml'] = manifest_text
     return result

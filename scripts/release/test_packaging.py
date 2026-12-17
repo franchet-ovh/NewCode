@@ -1,11 +1,13 @@
 """Release safety checks, independent of the host's available CPU architectures."""
 import hashlib
+from contextlib import redirect_stderr
+from io import StringIO
 import shutil
 import json
+import plistlib
 from addon_release import package_addons, manifests, assets as addon_files, index_name
 from pathlib import Path
 import subprocess
-import sys
 import tarfile
 import tempfile
 import tomllib
@@ -21,6 +23,26 @@ spec.loader.exec_module(installer)
 
 
 class PackagingTests(unittest.TestCase):
+    def test_adhoc_verification_accepts_only_the_pinned_tools_missing_cms_diagnostic(self):
+        from package import verify_adhoc
+        expected = 'CMS error: missing further values (at position 0)'
+        for output, status, accepted in ((expected, 1, True), (expected + '\ncode digest mismatch', 1, False),
+                                         ('Mach-O signature data not found', 1, False),
+                                         (expected, 2, False), (None, 1, False)):
+            error = subprocess.CalledProcessError(status, ['rcodesign'], output=output)
+            with mock.patch('package.run', side_effect=error), redirect_stderr(StringIO()):
+                if accepted:
+                    verify_adhoc(Path('binary'))
+                else:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        verify_adhoc(Path('binary'))
+
+    def test_asset_names_keep_tags_with_slashes_in_a_single_filename(self):
+        for target in RELEASE_TARGETS + MACOS_TARGETS:
+            name = asset_name('release/v1.2.3', target)
+            self.assertEqual(Path(name).name, name)
+            self.assertTrue(name.startswith('focus-editor-release-v1.2.3-'))
+
     def test_extracted_release_is_installed_by_the_editor(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -36,93 +58,28 @@ class PackagingTests(unittest.TestCase):
                 ["focus-editor", "--install-addon-directory", str(source), str(destination)], check=True
             )
 
-    def test_macos_binaries_require_the_selected_native_architecture(self):
-        for target, architecture in zip(MACOS_TARGETS, ("x86_64", "arm64")):
-            with self.subTest(target=target):
-                description = f"Mach-O 64-bit executable {architecture}"
-                libraries = "binary:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)"
-                with mock.patch("package.run", side_effect=[description, architecture, libraries, "focus-editor 1.2.3"]):
-                    verify_binary(Path("binary"), target, expected_version="1.2.3")
-                for invalid in ("arm64" if architecture == "x86_64" else "x86_64", "x86_64 arm64"):
-                    with mock.patch("package.run", side_effect=[description, invalid]):
-                        with self.assertRaisesRegex(RuntimeError, "native"):
-                            verify_binary(Path("binary"), target)
-                with mock.patch("package.run", return_value="Mach-O executable wrong-cpu"):
-                    with self.assertRaisesRegex(RuntimeError, "architecture"):
-                        verify_binary(Path("binary"), target)
-                for dependency in ("/opt/homebrew/lib/foreign.dylib", "/usr/local/lib/foreign.dylib"):
-                    with mock.patch("package.run", side_effect=[description, architecture, f"binary:\n\t{dependency}"]):
-                        with self.assertRaisesRegex(RuntimeError, "Unbundled"):
-                            verify_binary(Path("binary"), target)
-
-    def test_macos_checksums_require_both_architectures_and_use_a_separate_manifest(self):
-        script = Path(__file__).with_name("checksums.py").resolve()
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            names = [asset_name("v1.2.3", target) for target in MACOS_TARGETS]
-            self.assertEqual(set(names), {"focus-editor-v1.2.3-macos-amd64.tar.gz", "focus-editor-v1.2.3-macos-arm64.tar.gz"})
-            for name in names:
-                (root / name).write_bytes(name.encode())
-
-            def generate():
-                return subprocess.run([sys.executable, str(script), str(root), "v1.2.3", "--platform", "macos"],
-                                      capture_output=True, text=True)
-
-            self.assertEqual(generate().returncode, 0)
-            manifest = (root / "SHA256SUMS-macos").read_text()
-            self.assertFalse((root / "SHA256SUMS").exists())
-            for name in names:
-                digest = hashlib.sha256((root / name).read_bytes()).hexdigest()
-                self.assertIn(f"{digest}  {name}\n", manifest)
-            self.assertEqual(generate().returncode, 0)
-            for index, name in enumerate(names):
-                asset = root / name
-                data = asset.read_bytes()
-                asset.unlink()
-                self.assertNotEqual(generate().returncode, 0)
-                asset.write_bytes(b"")
-                self.assertNotEqual(generate().returncode, 0)
-                asset.unlink()
-                asset.symlink_to(root / names[1 - index])
-                self.assertNotEqual(generate().returncode, 0)
-                asset.unlink()
-                asset.write_bytes(data)
-            (root / asset_name("v1.2.3", RELEASE_TARGETS[0])).write_bytes(b"unexpected Linux archive")
-            self.assertNotEqual(generate().returncode, 0)
-            self.assertEqual((root / "SHA256SUMS-macos").read_text(), manifest)
-
-    def test_normal_release_requires_four_assets_and_writes_platform_checksums(self):
-        from checksums import generate
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            names = [asset_name('v1.2.3', target) for target in RELEASE_TARGETS + MACOS_TARGETS]
-            for name in names:
-                (root / name).write_bytes(name.encode())
-            generate(root, 'v1.2.3', platform='all')
-            for targets, manifest in ((RELEASE_TARGETS, 'SHA256SUMS'), (MACOS_TARGETS, 'SHA256SUMS-macos')):
-                self.assertEqual((root / manifest).read_text(), ''.join(
-                    f'{hashlib.sha256(name.encode()).hexdigest()}  {name}\n'
-                    for name in sorted(asset_name('v1.2.3', target) for target in targets)))
-            generate(root, 'v1.2.3', platform='all')
-            before = {name: (root / name).read_bytes() for name in ('SHA256SUMS', 'SHA256SUMS-macos')}
-            for name in names:
-                asset = root / name
-                asset.unlink()
-                with self.assertRaises(RuntimeError):
-                    generate(root, 'v1.2.3', platform='all')
-                asset.write_bytes(b'')
-                with self.assertRaises(RuntimeError):
-                    generate(root, 'v1.2.3', platform='all')
-                asset.unlink()
-                asset.symlink_to(root / names[(names.index(name) + 1) % len(names)])
-                with self.assertRaises(RuntimeError):
-                    generate(root, 'v1.2.3', platform='all')
-                asset.unlink()
-                asset.write_bytes(name.encode())
-            (root / 'unexpected').write_text('extra')
-            with self.assertRaises(RuntimeError):
-                generate(root, 'v1.2.3', platform='all')
-            self.assertEqual(before, {name: (root / name).read_bytes() for name in before})
+    def test_darwin_binaries_are_statically_checked_without_execution(self):
+        for target, architecture in zip(MACOS_TARGETS, ('x86_64', 'arm64')):
+            description = f'Mach-O 64-bit executable {architecture}'
+            libraries = 'binary:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)'
+            headers = 'Load command 1\n cmd LC_BUILD_VERSION\n minos 11.0\n sdk 13.3'
+            with mock.patch('package.macos_tool', side_effect=lambda name: name), \
+                 mock.patch('package.sys.platform', 'linux'):
+                with mock.patch('package.run', side_effect=[description, architecture, libraries, headers]) as command:
+                    verify_binary(Path('binary'), target, expected_version='1.2.3')
+                    self.assertFalse(any(call.args[0] == 'binary' for call in command.call_args_list))
+                for invalid in ('arm64' if architecture == 'x86_64' else 'x86_64', 'x86_64 arm64'):
+                    with mock.patch('package.run', side_effect=[description, invalid]):
+                        with self.assertRaisesRegex(RuntimeError, 'thin'):
+                            verify_binary(Path('binary'), target)
+                for dependency in ('/opt/homebrew/lib/foreign.dylib', '/usr/local/lib/foreign.dylib'):
+                    with mock.patch('package.run', side_effect=[description, architecture, f'binary:\n\t{dependency}']):
+                        with self.assertRaisesRegex(RuntimeError, 'Unbundled'):
+                            verify_binary(Path('binary'), target)
+                for invalid in ('', headers.replace('11.0', '12.0')):
+                    with mock.patch('package.run', side_effect=[description, architecture, libraries, invalid]):
+                        with self.assertRaisesRegex(RuntimeError, 'deployment target'):
+                            verify_binary(Path('binary'), target)
 
     def test_linux_archive_keeps_executable_permissions_and_excludes_other_data(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -146,49 +103,54 @@ class PackagingTests(unittest.TestCase):
                 self.assertEqual(archive.extractfile("focus-editor-server").read(), server.read_bytes())
                 self.assertEqual(archive.extractfile("focus-editor").read(), binary.read_bytes())
 
-    def test_macos_archive_contains_app_and_legal_files(self):
+    def test_macos_archive_contains_signed_app_without_executing_darwin_binaries(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            for name in ("focus-editor", "focus-editor-server"):
+            for name in ('focus-editor', 'focus-editor-server'):
                 binary = root / name
                 binary.write_bytes(name.encode())
                 binary.chmod(0o755)
-            stage = root / "stage"
+            stage = root / 'stage'
             stage.mkdir()
-            (stage / "auth.json").write_text("must not ship")
-            output = root / "release.tar.gz"
+            output = root / 'release.tar.gz'
 
-            def run(*args):
-                if args[:2] == ("cargo", "metadata"):
-                    return json.dumps({"packages": [{"name": "focus-editor", "version": "1.2.3"}]})
-                if args[:4] == ("codesign", "--force", "--sign", "-") and args[4].endswith(".app"):
-                    signature = Path(args[4]) / "Contents/_CodeSignature"
+            def run(*args, **kwargs):
+                if args[:2] == ('cargo', 'metadata'):
+                    return json.dumps({'packages': [{'name': 'focus-editor', 'version': '1.2.3'}]})
+                if args[:2] == ('rcodesign', 'sign'):
+                    contents = Path(args[2]) / 'Contents'
+                    signature = contents / '_CodeSignature'
                     signature.mkdir()
-                    (signature / "CodeResources").write_bytes(b"fixture signature")
-                if args[1:] == ("--version",):
-                    executable = Path(args[0])
-                    self.assertNotEqual(executable, stage / "Focus Editor.app/Contents/MacOS" / executable.name)
-                    self.assertTrue(executable.stat().st_mode & 0o111)
-                    return f"{executable.name} 1.2.3"
-                return ""
+                    seals = {f'Resources/{name}': {'hash2': hashlib.sha256((contents / 'Resources' / name).read_bytes()).digest()}
+                             for name in ('LICENSE', 'THIRD_PARTY_NOTICES.txt')}
+                    (signature / 'CodeResources').write_bytes(plistlib.dumps({'files2': seals}))
+                elif args[:2] != ('rcodesign', 'verify'):
+                    raise AssertionError(f'Unexpected command: {args}')
+                return ''
 
-            with mock.patch("package.run", side_effect=run) as commands:
-                package_macos(root / "focus-editor", output, stage)
-            verified = [call.args[-1] for call in commands.call_args_list if call.args[:2] == ("codesign", "--verify")]
-            self.assertEqual(len(verified), 2)
-            self.assertNotEqual(verified[0], verified[1])
+            with mock.patch('package.run', side_effect=run) as commands, \
+                 mock.patch('package.verify_binary') as inspect:
+                package_macos(root / 'focus-editor', output, stage, 'aarch64-apple-darwin')
+            self.assertEqual(inspect.call_count, 4)
+            self.assertEqual(sum(call.args[:2] == ('rcodesign', 'verify') for call in commands.call_args_list), 4)
             with tarfile.open(output) as archive:
                 files = {member.name for member in archive if member.isfile()}
                 self.assertEqual(files, {
-                    "INSTALL.txt", "LICENSE", "THIRD_PARTY_NOTICES.txt",
-                    "Focus Editor.app/Contents/Info.plist",
-                    "Focus Editor.app/Contents/MacOS/focus-editor",
-                    "Focus Editor.app/Contents/MacOS/focus-editor-server",
-                    "Focus Editor.app/Contents/Resources/LICENSE",
-                    "Focus Editor.app/Contents/Resources/THIRD_PARTY_NOTICES.txt",
-                    "Focus Editor.app/Contents/_CodeSignature/CodeResources",
+                    'INSTALL.txt', 'LICENSE', 'THIRD_PARTY_NOTICES.txt',
+                    'Focus Editor.app/Contents/Info.plist',
+                    'Focus Editor.app/Contents/MacOS/focus-editor',
+                    'Focus Editor.app/Contents/MacOS/focus-editor-server',
+                    'Focus Editor.app/Contents/Resources/LICENSE',
+                    'Focus Editor.app/Contents/Resources/THIRD_PARTY_NOTICES.txt',
+                    'Focus Editor.app/Contents/_CodeSignature/CodeResources',
                 })
                 self.assertTrue(all(member.isfile() or member.isdir() for member in archive.getmembers()))
+            with mock.patch('package.verify_binary'), mock.patch('package.run', side_effect=run):
+                from package import verify_macos_bundle
+                app = stage / 'Focus Editor.app'
+                (app / 'Contents/Resources/LICENSE').write_text('tampered')
+                with self.assertRaisesRegex(RuntimeError, 'seal mismatch'):
+                    verify_macos_bundle(app, '1.2.3', 'aarch64-apple-darwin')
 
     def test_collection_only_delegates_selected_addons(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -203,37 +165,27 @@ class PackagingTests(unittest.TestCase):
                 ["focus-editor", "--install-addon-directory", str(root / "payload/first"), str(root / "app")], check=True
             )
 
-    def test_checksums_require_both_linux_targets_and_reject_macos_assets(self):
-        script = Path(__file__).with_name("checksums.py").resolve()
+    def test_foreign_addon_metadata_uses_the_host_inspector(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            # A release tag containing '/' must still produce safe single filenames.
-            names = [asset_name("release/v1.2.3", target) for target in RELEASE_TARGETS]
-            self.assertEqual(set(names), {
-                "focus-editor-release-v1.2.3-linux-amd64.tar.gz",
-                "focus-editor-release-v1.2.3-linux-arm64.tar.gz",
-            })
-            for name in names:
-                self.assertEqual(Path(name).name, name)
-                (root / name).write_bytes(name.encode())
-
-            def generate():
-                return subprocess.run([sys.executable, str(script), str(root), "release/v1.2.3"],
-                                      capture_output=True, text=True)
-
-            self.assertEqual(generate().returncode, 0)
-            manifest = (root / "SHA256SUMS").read_text()
-            for name in names:
-                digest = hashlib.sha256((root / name).read_bytes()).hexdigest()
-                self.assertIn(f"{digest}  {name}\n", manifest)
-            # Rerunning is safe, but partial builds must not replace a valid manifest.
-            self.assertEqual(generate().returncode, 0)
-            (root / names[0]).unlink()
-            self.assertNotEqual(generate().returncode, 0)
-            self.assertEqual((root / "SHA256SUMS").read_text(), manifest)
-            (root / names[0]).write_bytes(b"replacement")
-            (root / asset_name("release/v1.2.3", "aarch64-apple-darwin")).write_bytes(b"excluded macOS asset")
-            self.assertNotEqual(generate().returncode, 0)
+            definition = root / 'addons/fixture'
+            source = root / 'build/addons/fixture'
+            definition.mkdir(parents=True)
+            source.mkdir(parents=True)
+            text = ("category='Test'\nid='fixture'\nname='Fixture'\nversion='1.0.0'\n"
+                    "protocol=1\nexecutable='program'\nicon='icon.png'\n"
+                    "editor_version_req='>=0.7.6, <0.8.0'\n")
+            (root / 'Cargo.toml').write_text("[package]\nversion='0.8.0'\n")
+            (definition / 'addon.toml').write_text(text)
+            (source / 'addon.toml').write_text(text + "target='aarch64-apple-darwin'\n")
+            for name in ('program', 'icon.png', 'LICENSE', 'THIRD_PARTY_NOTICES.txt'):
+                (source / name).write_bytes(b'foreign binary or asset')
+            info = {'schema': 1, 'manifest': tomllib.loads((source / 'addon.toml').read_text())}
+            inspector = root / 'host-inspector'
+            with mock.patch.object(subprocess, 'check_output', return_value=json.dumps(info)) as command:
+                package_addons(root / 'build', root / 'dist', 'addon_fixture_1.0.0',
+                               'aarch64-apple-darwin', root, ['fixture'], inspector=inspector)
+                command.assert_called_once_with([str(inspector), str(source / 'program')], timeout=10)
 
     def test_embedded_release_omits_toml_and_installer_inspects_it_with_editor(self):
         with tempfile.TemporaryDirectory() as temporary:

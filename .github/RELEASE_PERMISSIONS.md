@@ -9,7 +9,7 @@ Test jobs have read-only permissions. The cancellation job alone receives
 reaches main. Fork PRs do not run that job. Publication uses `GITHUB_TOKEN` with
 `contents: write` for immutable tags, draft releases, and verified assets.
 
-Architecture publish jobs in `platform-publish.yml` use the `release-version` environment. Each waits only for its own architecture checks and shared tooling; CI summary does not gate publication. Its deployment rules
+Architecture publish jobs in `platform-publish.yml` use the `release-version` environment. Each waits only for its own target checks and shared tooling; Darwin checks compile tests without running them on Linux; CI summary does not gate publication. Its deployment rules
 must allow the exact **Branch** `main`; a tag rule such as `*` does not allow
 branch runs. Environment approvals, if configured, happen after the corresponding architecture tests/builds.
 Editor publication requires no App credential.

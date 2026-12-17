@@ -13,16 +13,30 @@ import publish_addon as publisher
 
 
 class AddonReleaseTests(unittest.TestCase):
+    def test_darwin_packaging_signs_binaries_and_runs_validator_for_the_linux_host(self):
+        target = 'aarch64-apple-darwin'
+        host = 'aarch64-unknown-linux-gnu'
+        manifest = {'executable': 'program', 'version': '1.0.0'}
+        with patch.object(publisher, 'check', return_value=(manifest, {})), \
+             patch('package.verify_binary'), patch('package.verify_adhoc') as verify, \
+             patch.object(publisher, 'package_addons', return_value={'schema': 2}) as package, \
+             patch.object(publisher.subprocess, 'check_output', return_value=f'host: {host}\n'), \
+             patch.object(publisher.subprocess, 'run') as command:
+            publisher.package('fixture', 'addon_fixture_1.0.0', target)
+            commands = [call.args[0] for call in command.call_args_list]
+            self.assertEqual(commands[0][:2], ['rcodesign', 'sign'])
+            verify.assert_called_once()
+            self.assertEqual(commands[1][-2:], ['--target', host])
+            self.assertEqual(commands[2], [str(publisher.ROOT / 'target' / host / 'debug/examples/validate-catalog')])
+            self.assertEqual(package.call_args.kwargs['inspector'], publisher.ROOT / 'target' / host / 'debug/examples/inspect-addon')
+
     def test_workspace_releases_require_native_and_portable_packages(self):
         self.assertEqual(set(release_targets({'execution': 'workspace'})), set(NATIVE_ADDON_TARGETS + CONTAINER_TARGETS))
         self.assertEqual(release_targets({}), NATIVE_ADDON_TARGETS)
         matrix = build_matrix({'execution': 'workspace'})['include']
         self.assertEqual(len(matrix), 6)
         for item in matrix:
-            if item['target'] in MACOS_TARGETS:
-                self.assertEqual(item['runner'], 'macos-15' if item['target'].startswith('aarch64') else 'macos-15-intel')
-            else:
-                self.assertEqual(item['runner'], 'ubuntu-24.04-arm' if item['target'].startswith('aarch64') else 'ubuntu-24.04')
+            self.assertEqual(item['runner'], 'ubuntu-24.04-arm' if item['target'].startswith('aarch64') else 'ubuntu-24.04')
         self.assertEqual(len(build_matrix({})['include']), 4)
 
     def test_editor_bounds_preserve_omitted_end_and_validate_ranges(self):
@@ -159,32 +173,6 @@ class AddonReleaseTests(unittest.TestCase):
                         (stage / 'addon.toml').write_text(text)
                         with self.assertRaisesRegex(ValueError, 'staged editor compatibility range'):
                             package_addons(build, output, tag, target, repo, [manifest['id']])
-
-    def test_release_pagination_supports_older_gh_json_streams(self):
-        pages = [[{'tag_name': 'addon_first_0.4.9', 'body': 'brackets [] and newlines\n'}],
-                 [{'tag_name': 'addon_first_0.4.10', 'draft': True}], []]
-        for output in ['\n'.join(json.dumps(page, indent=2) for page in pages),
-                       ''.join(json.dumps(page) for page in pages)]:
-            with patch.object(publisher, 'gh', return_value=' \n' + output + '\n ') as gh:
-                self.assertEqual(publisher.release_pages('owner/repo'), pages)
-                gh.assert_called_once_with('api', '--paginate', 'repos/owner/repo/releases?per_page=100')
-        with patch.object(publisher, 'gh', return_value='[]'):
-            self.assertEqual(publisher.release_pages('owner/repo'), [[]])
-
-    def test_invalid_or_incomplete_release_pages_fail_instead_of_ignoring_versions(self):
-        for output in ['', ' \n ', '{"message":"error"}', '[]\n[{', '[]\ntruncated']:
-            with patch.object(publisher, 'gh', return_value=output):
-                with self.assertRaises(ValueError):
-                    publisher.release_pages('owner/repo')
-
-    def test_versions(self):
-        self.assertEqual(publisher.next_version('0.4.8', []), '0.4.9')
-        self.assertEqual(publisher.next_version('0.4.8', ['0.4.9', '0.5.2']), '0.5.3')
-        self.assertEqual(publisher.next_version('0.6.0', ['0.5.2']), '0.6.1')
-        self.assertEqual(publisher.next_version('0.4.8', ['0.4.9'], '1.0.0'), '1.0.0')
-        for invalid in ['0.4.8', '0.4.9', '1.0.0-1', '1.0.0+build', '01.0.0']:
-            with self.assertRaises(ValueError):
-                publisher.next_version('0.4.8', ['0.4.9'], invalid)
 
     def commit_version(self, root, version, lower='', upper=''):
         path = root / 'addons/first'

@@ -9,8 +9,7 @@ import sys
 
 from addon_index import encode, validate_packages
 from addon_release import manifests, stable
-from github_api import gh
-from publish_addon import release_pages
+from github_api import gh, release_pages
 
 
 def import_history(repo, root=Path('.'), query=gh):

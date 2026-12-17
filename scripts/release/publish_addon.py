@@ -1,41 +1,15 @@
-#!/usr/bin/env python3
-"""Validate committed versions, reserve, package and publish an addon."""
-import argparse
+"""Shared addon release validation, reservation, and packaging."""
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
-import tomllib
-from addon_release import release_targets, build_matrix, ALL_ADDON_TARGETS, manifests, package_addons, RELEASE_TARGETS, index_name, digest, archive_name, stable, next_version
-from addon_index import load, record, check_metadata, validate_source, ensure_plan
+from addon_release import release_targets, manifests, package_addons, index_name, digest, archive_name
+from addon_index import load, record, check_metadata, ensure_plan
 from github_api import gh, api
 
 ROOT = Path(__file__).resolve().parents[2]
-
-
-def release_pages(repo, query=None):
-    """Decode the consecutive JSON arrays emitted by gh api --paginate.
-
-    Parse the stream ourselves so older GitHub CLI versions work without
-    --slurp, which was added after pagination support.
-    """
-    output = (query or gh)('api', '--paginate', f'repos/{repo}/releases?per_page=100')
-    decoder = json.JSONDecoder()
-    pages = []
-    offset = 0
-    while offset < len(output):
-        if output[offset].isspace():
-            offset += 1
-            continue
-        page, offset = decoder.raw_decode(output, offset)
-        if not isinstance(page, list):
-            raise ValueError('Expected a GitHub release page to be a JSON array')
-        pages.append(page)
-    if not pages:
-        raise ValueError('GitHub returned no release pages')
-    return pages
 
 
 def definition(addon):
@@ -87,7 +61,7 @@ def fingerprint(addon, sha):
         if selected == previous:
             break
     inputs = [str(available[k].parent.relative_to(ROOT)) for k in sorted(selected)]
-    inputs += ['scripts/addons.py', 'scripts/release', 'LICENSE', 'THIRD_PARTY_NOTICES.txt', '.github/actions/linux-checks', '.github/actions/macos-checks', '.github/workflows/test.yml', '.github/workflows/component-checks.yml', '.github/workflows/platform-publish.yml']
+    inputs += ['scripts/addons.py', 'scripts/install-zig.py', 'scripts/safe_archive.py', 'scripts/release', 'LICENSE', 'THIRD_PARTY_NOTICES.txt', '.github/actions/component-checks', 'scripts/ci', '.github/workflows/test.yml', '.github/workflows/component-checks.yml', '.github/workflows/platform-publish.yml']
     tree = subprocess.check_output(['git', 'ls-tree', '-r', sha, '--', *inputs], cwd=ROOT)
     # README edits do not change addon executables or release assets.
     tree = b'\n'.join(line for line in tree.splitlines() if not line.endswith(b'.md'))
@@ -144,48 +118,25 @@ def finalize(addon, tag, directory):
     (directory / 'SHA256SUMS').write_text(''.join(f'{digest(directory / name)}  {name}\n' for name in sorted(expected)))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['reserve', 'check', 'package', 'publish'])
-    parser.add_argument('--addon', required=True)
-    parser.add_argument('--tag')
-    parser.add_argument('--source-sha')
-    parser.add_argument('--target', choices=ALL_ADDON_TARGETS)
-    args = parser.parse_args()
-    if args.command == 'reserve':
-        if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha or ''):
-            raise ValueError('Expected a full source commit SHA')
-        if subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip() != args.source_sha:
-            raise ValueError('Source SHA must match the checked-out commit')
-        subprocess.run(['git', 'merge-base', '--is-ancestor', args.source_sha, 'origin/main'], cwd=ROOT, check=True)
-        validate_source(ROOT)
-        tag, done, sha = reserve(args.addon, args.source_sha)
-        with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-            output.write(f'tag={tag}\ndone={str(done).lower()}\nsha={sha}\n')
-            output.write('matrix=' + json.dumps(build_matrix(definition(args.addon)[1])) + '\n')
-        return
-    if not args.tag:
-        parser.error('--tag is required')
-    manifest, _ = check(args.addon, args.tag)
-    if args.command == 'package':
-        if not args.target:
-            parser.error('package requires --target')
-        from package import verify_binary
-        directory = ROOT / 'target' / args.target / 'release'
-        verify_binary(directory / 'addons' / args.addon / manifest['executable'], args.target,
-                      Path(manifest['executable']).name, manifest['version'])
-        catalog = package_addons(directory, ROOT / 'dist', args.tag, args.target, ROOT, [args.addon])
-        subprocess.run(['cargo', 'run', '--quiet', '--locked', '--manifest-path',
-                        str(ROOT / 'crates/addon-sdk/Cargo.toml'), '--example', 'validate-catalog',
-                        '--target-dir', str(ROOT / 'target'), '--target', args.target],
-                       input=json.dumps(catalog), text=True, check=True)
-    elif args.command == 'publish':
-        directory = ROOT / 'dist'
-        finalize(args.addon, args.tag, directory)
-        gh('release', 'upload', args.tag, '--repo', os.environ['GH_REPO'],
-           *(str(p) for p in sorted(directory.iterdir())), '--clobber')
-        gh('release', 'edit', args.tag, '--repo', os.environ['GH_REPO'], '--draft=false', '--latest=false')
-
-
-if __name__ == '__main__':
-    main()
+def package(addon, tag, target):
+    """Verify and package one tested addon target."""
+    from package import verify_adhoc, verify_binary
+    manifest, _ = check(addon, tag)
+    directory = ROOT / 'target' / target / 'release'
+    executable = directory / 'addons' / addon / manifest['executable']
+    if target.endswith('-apple-darwin'):
+        subprocess.run(['rcodesign', 'sign', str(executable)], check=True)
+        verify_adhoc(executable)
+    verify_binary(executable, target,
+                  Path(manifest['executable']).name, manifest['version'])
+    # Cargo runs publisher tools on Linux even when the release is Mach-O.
+    host = next(line.split(': ', 1)[1] for line in subprocess.check_output(
+        ['rustc', '-vV'], text=True).splitlines() if line.startswith('host: '))
+    sdk = str(ROOT / 'crates/addon-sdk/Cargo.toml')
+    subprocess.run(['cargo', 'build', '--locked', '--manifest-path', sdk, '--examples',
+                    '--target-dir', str(ROOT / 'target'), '--target', host], check=True, cwd=ROOT)
+    tools = ROOT / 'target' / host / 'debug/examples'
+    catalog = package_addons(directory, ROOT / 'dist', tag, target, ROOT, [addon],
+                             inspector=tools / 'inspect-addon')
+    subprocess.run([str(tools / 'validate-catalog')],
+                   input=json.dumps(catalog), text=True, check=True, cwd=ROOT)

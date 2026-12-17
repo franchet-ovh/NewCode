@@ -10,9 +10,8 @@ from urllib.parse import quote
 
 from addon_index import ROOT, remote, validate
 from addon_release import manifests, stable
-from github_api import GitHubError, api, gh
+from github_api import GitHubError, api, gh, release_pages
 from prepare_version import release_version
-from publish_addon import release_pages
 from release_addon import DEFAULT_REPO
 
 
