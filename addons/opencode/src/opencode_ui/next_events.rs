@@ -6,12 +6,7 @@ impl OpenCodeUi {
         if kind == "session.next.step.failed" {
             self.turn_cancelled = true;
             self.busy = false;
-            self.error = Some(
-                props["error"]["message"]
-                    .as_str()
-                    .unwrap_or("OpenCode step failed")
-                    .into(),
-            );
+            self.error = Some(super::failures::diagnostic(&props["error"]));
             self.refresh();
             return;
         }
@@ -33,12 +28,12 @@ impl OpenCodeUi {
             return;
         }
         if !self.messages.iter().any(|m| m.id == id) {
-            self.messages.push(Message{id:id.into(),info:json!({"id":id,"role":"assistant","sessionID":self.session,"agent":self.agent,"time":{"created":props["timestamp"]}}),parts:vec![]});
+            self.messages.push(Message{id:id.into(),info:json!({"id":id,"role":"assistant","sessionID":self.session,"agent":self.agent,"time":{"created":props["timestamp"]}}),..Default::default()});
         }
         let message = self.messages.iter_mut().find(|m| m.id == id).unwrap();
         match kind {
             "session.next.step.started" => {
-                self.busy = true;
+                self.busy = !self.failures.current_failed();
                 message.info["agent"] = props["agent"].clone();
             }
             "session.next.step.ended" => {

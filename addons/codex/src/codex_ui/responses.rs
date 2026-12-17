@@ -3,7 +3,7 @@
 use super::{
     CodexUi,
     catalog::startup_mode,
-    messages::{Message, history_message},
+    messages::{Message, diagnostic, history_message},
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -11,10 +11,8 @@ use std::path::Path;
 impl CodexUi {
     pub(super) fn handle_response(&mut self, id: &Value, event: &Value, cwd: Option<&Path>) {
         let result = event.get("result").cloned().unwrap_or(Value::Null);
-        let error = event
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let error = (!event["error"].is_null())
+            .then(|| diagnostic(&event["error"], "Codex request failed"));
         if self.initializing_id == id.as_u64() {
             self.initializing_id = None;
             if let Some(error) = error {
@@ -46,8 +44,7 @@ impl CodexUi {
                 if method == "account/rateLimits/read" {
                     self.usage_error = error;
                 } else {
-                    self.messages
-                        .push(Message::new("Error", format!("{method}: {error}")));
+                    self.messages.push(Message::new("Error", error));
                     self.status = "Request failed".into();
                 }
                 if method == "turn/start" {
@@ -56,6 +53,9 @@ impl CodexUi {
                 return;
             }
             match method.as_str() {
+                "turn/start" if self.busy && self.turn_id.is_none() => {
+                    self.turn_id = result["turn"]["id"].as_str().map(str::to_owned);
+                }
                 "thread/list" => {
                     if let Some(sessions) = result.get("data").and_then(Value::as_array) {
                         for session in sessions {
@@ -108,6 +108,7 @@ impl CodexUi {
                     }
                     self.busy = false;
                     self.turn_id = None;
+                    self.requests.retain(|_, method| method != "turn/start");
                     self.messages.clear();
                     self.token_usage = Value::Null;
                     self.turn_usage = Default::default();
@@ -119,6 +120,9 @@ impl CodexUi {
                                         self.messages.push(message);
                                     }
                                 }
+                            }
+                            if turn["status"] == "failed" || !turn["error"].is_null() {
+                                self.record_turn_error(turn["id"].as_str(), &turn["error"]);
                             }
                             if turn.get("status").and_then(Value::as_str) == Some("inProgress") {
                                 self.busy = true;

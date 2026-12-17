@@ -25,9 +25,11 @@ impl OpenCodeUi {
                 {
                     self.older_messages();
                 }
-                if self.messages.is_empty() {
+                let failures = self.failures.conversation_errors(&self.messages);
+                if self.messages.is_empty() && failures.is_empty() {
                     crate::assistant_ui::empty(ui);
                 }
+                show_failures(ui, &failures, 0);
                 for (index, message) in self.messages.iter().enumerate() {
                     ui.push_id((&self.session, &message.id), |ui| {
                         let role = if string(&message.info, "role") == "user" {
@@ -114,13 +116,6 @@ impl OpenCodeUi {
                             if let Some(usage) = crate::agent_worker::message_usage(&message.info) {
                                 ui.weak(usage.display());
                             }
-                            if let Some(error) = message
-                                .info
-                                .pointer("/error/data/message")
-                                .and_then(serde_json::Value::as_str)
-                            {
-                                ui.colored_label(theme::colors(ui).error, error);
-                            }
                             if index + 1 == self.messages.len() && go_ready {
                                 go = ui
                                     .add_enabled_ui(can_send, |ui| {
@@ -138,6 +133,7 @@ impl OpenCodeUi {
                         });
                     });
                     ui.add_space(10.0);
+                    show_failures(ui, &failures, index + 1);
                 }
                 if self.busy {
                     ui.horizontal(|ui| {
@@ -150,4 +146,18 @@ impl OpenCodeUi {
             self.submit(true);
         }
     }
+}
+
+fn show_failures(ui: &mut egui::Ui, failures: &[(usize, &str)], position: usize) {
+    for (_, detail) in failures.iter().filter(|(index, _)| *index == position) {
+        show_failure(ui, detail);
+    }
+}
+
+fn show_failure(ui: &mut egui::Ui, detail: &str) {
+    content::message(ui, "Error", |ui| {
+        content::heading(ui, "Error");
+        content::literal(ui, detail);
+    });
+    ui.add_space(10.0);
 }

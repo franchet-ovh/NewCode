@@ -68,6 +68,9 @@ impl OpenCodeUi {
             });
             self.messages.last_mut().unwrap()
         };
+        if !info["error"].is_null() && info["error"] != message.info["error"] {
+            message.error = Some(super::failures::diagnostic(&info["error"]));
+        }
         message.info = info;
         for part in parts {
             merge_part(&mut message.parts, part);
@@ -116,6 +119,7 @@ impl OpenCodeUi {
         }
         let session = props["sessionID"]
             .as_str()
+            .or_else(|| props["sessionId"].as_str())
             .or_else(|| props.pointer("/part/sessionID").and_then(Value::as_str))
             .or_else(|| props.pointer("/info/sessionID").and_then(Value::as_str));
         if session != self.session.as_deref() || session.is_none() {
@@ -175,21 +179,17 @@ impl OpenCodeUi {
                         .retain(|p| string(p, "id") != string(props, "partID"));
                 }
             }
-            "session.status" => self.busy = string(&props["status"], "type") != "idle",
+            "session.status" => {
+                self.busy =
+                    !self.failures.current_failed() && string(&props["status"], "type") != "idle";
+            }
             "session.idle" => {
                 self.status = "Ready".into();
                 self.busy = false;
                 self.refresh();
             }
             "session.error" => {
-                self.turn_cancelled = true;
-                self.busy = false;
-                self.status = props
-                    .pointer("/error/data/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("OpenCode session failed")
-                    .into();
-                self.error = Some(self.status.clone());
+                self.fail_turn(&props["error"], true);
                 self.refresh();
             }
             "question.asked" => upsert(&mut self.questions, props.clone()),
@@ -250,6 +250,7 @@ impl OpenCodeUi {
         }
         let session = data["sessionID"]
             .as_str()
+            .or_else(|| data["sessionId"].as_str())
             .or_else(|| data["form"]["sessionID"].as_str());
         if kind == "session.deleted" {
             self.sessions.retain(|row| row["id"].as_str() != session);
@@ -274,7 +275,7 @@ impl OpenCodeUi {
                     None,
                 );
             }
-            "session.execution.started" => self.busy = true,
+            "session.execution.started" => self.busy = !self.failures.current_failed(),
             "session.inbox.delivered"
             | "session.renamed"
             | "session.usage.updated"
@@ -284,13 +285,10 @@ impl OpenCodeUi {
             | "session.execution.failed" => {
                 self.queued_prompt = None;
                 self.busy = false;
-                self.turn_cancelled = kind != "session.execution.succeeded";
+                self.turn_cancelled =
+                    self.failures.current_failed() || kind != "session.execution.succeeded";
                 if kind == "session.execution.failed" {
-                    let error = data["error"]["message"]
-                        .as_str()
-                        .unwrap_or("OpenCode session failed");
-                    self.status = error.into();
-                    self.error = Some(error.into());
+                    self.fail_turn(&data["error"], true);
                 } else {
                     self.status = "Ready".into();
                 }

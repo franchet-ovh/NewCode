@@ -65,6 +65,7 @@ impl OpenCodeUi {
         self.next_stream = false;
         self.session = id;
         self.messages.clear();
+        self.failures = Default::default();
         self.session_info = Value::Null;
         self.history_before = None;
         self.busy = false;
@@ -189,6 +190,7 @@ impl OpenCodeUi {
         }
         self.error = None;
         self.turn_cancelled = false;
+        self.failures.start(&self.messages);
         self.busy = true;
         self.status = "OpenCode is running…".into();
         let admitted = self.request(
@@ -202,7 +204,7 @@ impl OpenCodeUi {
             Some(body),
         );
         if !admitted {
-            self.busy = false;
+            self.fail_turn(&Value::String(self.status.clone()), false);
             if let Some(agent) = previous_agent {
                 self.agent = agent;
             }
@@ -226,7 +228,7 @@ impl OpenCodeUi {
         self.messages.last().is_some_and(|m| {
             string(&m.info, "role") == "assistant"
                 && string(&m.info, "agent") == "plan"
-                && m.info["error"].is_null()
+                && m.error.is_none()
                 && m.info.pointer("/time/completed").is_some()
                 && m.parts
                     .iter()

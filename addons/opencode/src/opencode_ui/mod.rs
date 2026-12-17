@@ -11,6 +11,7 @@ mod catalog;
 mod composer;
 mod conversation;
 mod events;
+mod failures;
 mod forms;
 mod header;
 mod issue;
@@ -55,6 +56,7 @@ struct Pending {
 struct Message {
     id: String,
     info: Value,
+    error: Option<String>,
     parts: Vec<Value>,
 }
 #[derive(Default)]
@@ -80,6 +82,7 @@ pub(crate) struct OpenCodeUi {
     variant: String,
     agent: String,
     messages: Vec<Message>,
+    failures: failures::Failures,
     permissions: permissions::Permissions,
     questions: Vec<Value>,
     answers: HashMap<String, Answers>,
@@ -122,6 +125,7 @@ impl Default for OpenCodeUi {
             variant: String::new(),
             agent: String::new(),
             messages: Vec::new(),
+            failures: Default::default(),
             permissions: Default::default(),
             questions: Vec::new(),
             answers: HashMap::new(),

@@ -45,14 +45,15 @@ impl OpenCodeUi {
                     return;
                 }
                 log::warn!("OpenCode request failed; details available in the panel");
-                self.error = Some(error.clone());
                 if let Operation::Send { previous_agent, .. } = &operation {
-                    self.busy = false;
+                    self.fail_turn(&Value::String(error), false);
                     if let Some(agent) = previous_agent {
                         self.agent = agent.clone();
                     }
                     self.refresh();
+                    return;
                 }
+                self.error = Some(error.clone());
                 if matches!(operation, Operation::QuestionAnswer { .. }) && self.uses_v2() {
                     self.refresh_v2_snapshot();
                 }
@@ -145,8 +146,9 @@ impl OpenCodeUi {
             }
             Operation::Status => {
                 if let Some(id) = &self.session {
-                    self.busy = self.queued_prompt.is_some()
-                        || value[id]["type"].as_str().is_some_and(|s| s != "idle");
+                    self.busy = !self.failures.current_failed()
+                        && (self.queued_prompt.is_some()
+                            || value[id]["type"].as_str().is_some_and(|s| s != "idle"));
                 }
             }
             Operation::Questions => {
@@ -182,7 +184,7 @@ impl OpenCodeUi {
                 }
             }
             Operation::Send { text, draft, .. } => {
-                if self.uses_v2() {
+                if self.uses_v2() && !self.failures.current_failed() {
                     self.queued_prompt = value["data"]["id"].as_str().map(str::to_owned);
                     self.refresh();
                 }
