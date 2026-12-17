@@ -18,6 +18,7 @@ pub(super) struct Broker {
     parked: BTreeMap<u64, (String, Process)>,
     pending: BTreeMap<u64, Pending>,
     pub(super) published: String,
+    local_environment: Option<((u64, u64), String)>,
     issue_pending: BTreeMap<u64, Pending>,
     issue_parallelism: BTreeMap<String, (u64, u64, usize)>,
     pub open: Option<PathBuf>,
@@ -132,11 +133,24 @@ impl Addons {
             }
             self.agent_broker.session_next = self.agent_broker.session_next.wrapping_add(1);
             let id = (1 << 63) | self.agent_broker.session_next;
-            process.send(Message::request(
-                id,
-                &format!("{provider}.agents"),
-                &task.call,
-            ))?;
+            if provider == "local-issues" {
+                process.send(Message::request(
+                    id,
+                    "agents.call",
+                    AgentCall {
+                        owner: "agents".into(),
+                        workspace: self.context.workspace.clone(),
+                        service: task.call.service.clone(),
+                        environment: self.agent_environment()?,
+                    },
+                ))?;
+            } else {
+                process.send(Message::request(
+                    id,
+                    &format!("{provider}.agents"),
+                    &task.call,
+                ))?;
+            }
             Ok(Some((id, source.incarnation)))
         })();
         match result {
@@ -616,6 +630,15 @@ impl Addons {
         });
     }
 
+    fn agent_manager_setting(&self, key: &str) -> String {
+        self.entries
+            .iter()
+            .find(|a| a.manifest.id == "agents")
+            .and_then(|a| a.seed[key].as_str())
+            .unwrap_or_default()
+            .into()
+    }
+
     fn agent_environment(&self) -> Result<AgentEnvironment, String> {
         Ok(AgentEnvironment {
             root: crate::app_paths::agents().map_err(|e| e.to_string())?,
@@ -627,6 +650,8 @@ impl Addons {
                 .and_then(|a| a.seed["harness"].as_str())
                 .unwrap_or_default()
                 .into(),
+            issue_manager: self.agent_manager_setting("issue_manager"),
+            review_manager: self.agent_manager_setting("review_manager"),
             harnesses: self
                 .entries
                 .iter()
@@ -653,7 +678,9 @@ impl Addons {
             sources: self
                 .entries
                 .iter()
-                .filter(|a| a.enabled)
+                .filter(|a| {
+                    a.enabled && a.error.is_none() && !self.installation_pending(&a.manifest.id)
+                })
                 .map(|a| a.manifest.clone())
                 .collect(),
         })
@@ -927,6 +954,27 @@ impl Addons {
         }
         if let Ok(environment) = self.agent_environment() {
             let published = serde_json::to_string(&environment).unwrap_or_default();
+            if let Some(entry) = self.entries.iter().find(|entry| {
+                entry.manifest.id == "local-issues" && entry.enabled && entry.process.is_some()
+            }) {
+                let scope = (self.context.generation, entry.incarnation);
+                if self
+                    .agent_broker
+                    .local_environment
+                    .as_ref()
+                    .is_none_or(|(old_scope, old_env)| *old_scope != scope || old_env != &published)
+                    && entry
+                        .process
+                        .as_ref()
+                        .unwrap()
+                        .send(Message::notification("agents.environment", &environment))
+                        .is_ok()
+                {
+                    self.agent_broker.local_environment = Some((scope, published.clone()));
+                }
+            } else {
+                self.agent_broker.local_environment = None;
+            }
             if published != self.agent_broker.published
                 && let Some(process) = self
                     .entries

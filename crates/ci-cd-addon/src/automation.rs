@@ -54,16 +54,22 @@ enum ExistingPull {
     Open(Box<Item>),
 }
 
-fn label_selection(
-    issue: &Item,
+fn issue_labels(issue: &Item) -> impl Iterator<Item = &str> + Clone {
+    issue
+        .labels
+        .iter()
+        .flatten()
+        .map(|label| label.name.as_str())
+}
+
+pub(crate) fn label_selection<'a>(
+    labels: impl Iterator<Item = &'a str> + Clone,
     caps: &AssistantCapabilities,
 ) -> Result<AssistantSelection, String> {
     let read = |prefix: &str| -> Result<String, String> {
-        let values: Vec<_> = issue
-            .labels
-            .iter()
-            .flatten()
-            .filter_map(|l| l.name.strip_prefix(prefix))
+        let values: Vec<_> = labels
+            .clone()
+            .filter_map(|label| label.strip_prefix(prefix))
             .collect();
         if values.len() != 1 || values[0].is_empty() {
             return Err(format!("Expected exactly one {prefix} label"));
@@ -95,7 +101,7 @@ fn implementation_mode(caps: &AssistantCapabilities) -> Result<String, String> {
 pub(crate) const SKILL: &str = include_str!("../skills/solve-issue/SKILL.md");
 impl App {
     pub(crate) fn auto_merge_enabled(&self, issue: &Item) -> bool {
-        has_label(issue, "ai:automerge")
+        has_label(issue, crate::workflow_labels::AUTOMERGE)
             || self
                 .provider
                 .capabilities()
@@ -105,7 +111,7 @@ impl App {
 
     pub(crate) fn repair_eligible(&self, issue: &Item, request: &AgentRequest) -> bool {
         issue.is_open()
-            && has_label(issue, "ai:validated")
+            && has_label(issue, crate::workflow_labels::VALIDATED)
             && match request.metadata["repair_reason"].as_str() {
                 Some("checks") => self.provider.capabilities().check_repair_label.map_or_else(
                     || self.auto_merge_enabled(issue),
@@ -295,7 +301,8 @@ impl App {
         let issue = self.issue(host, &repo, number)?;
         if !issue.is_open()
             || (request.metadata["queued"] == true
-                && (!self.automation_enabled() || !has_label(&issue, "ai:validated")))
+                && (!self.automation_enabled()
+                    || !has_label(&issue, crate::workflow_labels::VALIDATED)))
         {
             return Err("Issue is no longer eligible for draft preparation".into());
         }
@@ -387,6 +394,236 @@ impl App {
         Ok(json!({"starter_sha":starter,"pr_number":pr.number,"pr_node_id":pr.id,"pr_url":pr.url}))
     }
 
+    pub(crate) fn prepare_local_review(
+        &mut self,
+        host: &mut impl Host,
+        mut request: AgentRequest,
+    ) -> Result<AgentRequest, String> {
+        let workspace = self
+            .state
+            .context
+            .workspace
+            .as_deref()
+            .ok_or("Open a workspace first")?
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        crate::local_issues::eligible(&workspace, &request)?;
+        if request.metadata["phase"] != "implementation"
+            || request.metadata["review_manager"] != self.provider.identity().id
+        {
+            return Err("The job does not target this PR/MR manager".into());
+        }
+        let repo = self.repo()?;
+        let url = crate::api::read(
+            host,
+            self.state.context.generation,
+            &["remote", "get-url", "--push", &repo.remote],
+        )?;
+        if self
+            .provider
+            .parse_remote(&repo.remote, url.trim())
+            .is_none_or(|target| target.scope() != repo.scope())
+        {
+            return Err("The selected remote pushes to another repository".into());
+        }
+        if self.state.metadata.preferred_base.is_empty() {
+            return Err("Configure a base branch in the selected PR/MR manager".into());
+        }
+        request.metadata["base"] = json!(self.state.metadata.preferred_base);
+        request.metadata["push_url"] = json!(url.trim());
+        request.remote = repo.remote.clone();
+        Ok(request)
+    }
+
+    pub(crate) fn publish_local_review(
+        &mut self,
+        host: &mut impl Host,
+        record: &AgentRecord,
+    ) -> Result<(), String> {
+        use crate::local_issues::eligible;
+
+        let issue = eligible(&record.workspace, &record.request)?;
+        let result = record
+            .result
+            .as_ref()
+            .filter(|result| result.status == "ready")
+            .ok_or("Missing ready result")?;
+        let base = record.request.metadata["base"]
+            .as_str()
+            .ok_or("Missing review base")?;
+        let url = record.request.metadata["push_url"]
+            .as_str()
+            .ok_or("Missing review destination")?;
+        let remote = &record.request.remote;
+        let branch = &record.request.branch;
+        let repo = self
+            .provider
+            .parse_remote(remote, url)
+            .ok_or("The recorded remote does not match the selected PR/MR manager")?;
+        let marker = format!("<!-- Focus local issue {} / {} -->", record.id, issue.id);
+        self.agent_update(
+            host,
+            record,
+            "publishing",
+            "Checking the local issue review destination",
+            None,
+        )?;
+
+        let current = self.agent_git(
+            host,
+            record,
+            GitOperation::Read {
+                args: vec![
+                    "remote".into(),
+                    "get-url".into(),
+                    "--push".into(),
+                    remote.clone(),
+                ],
+            },
+        )?;
+        if current.trim() != url {
+            return Err("The recorded review remote changed".into());
+        }
+        let reviews = self.branch_pulls(host, &repo, branch)?;
+        if reviews.more || reviews.items.len() > 1 {
+            return Err("Multiple review requests match the local issue branch".into());
+        }
+
+        let matches = |review: &Item, head: &str| {
+            review.in_repository(&repo)
+                && review.is_open()
+                && review.source.branch.as_deref() == Some(branch.as_str())
+                && review.target.branch.as_deref() == Some(base)
+                && review.source.sha.as_deref() == Some(head)
+                && review
+                    .body
+                    .as_deref()
+                    .is_some_and(|body| body.contains(&marker))
+        };
+        let title = if result.title.trim().is_empty() {
+            &issue.title
+        } else {
+            result.title.trim()
+        };
+        let title = title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace('#', "＃");
+        let publish_operation = |expected| GitOperation::PublishLocalReview {
+            remote: remote.clone(),
+            branch: branch.clone(),
+            base: base.into(),
+            url: url.into(),
+            expected,
+        };
+        let prepared = record.request.metadata["prepared_review_head"].as_str();
+        let head = if let Some(existing) = reviews.items.first() {
+            let head = self.agent_git(
+                host,
+                record,
+                GitOperation::Read {
+                    args: vec!["rev-parse".into(), "HEAD".into()],
+                },
+            )?;
+            if prepared != Some(head.trim()) || !matches(existing, head.trim()) {
+                return Err(
+                    "Existing review request does not match the recorded local issue head".into(),
+                );
+            }
+            head.trim().into()
+        } else {
+            let head = if let Some(head) = prepared {
+                head.to_owned()
+            } else {
+                eligible(&record.workspace, &record.request)?;
+                self.agent_git(
+                    host,
+                    record,
+                    GitOperation::Commit {
+                        message: format!("Implement local workspace issue {}", issue.id),
+                    },
+                )?;
+                let head = self
+                    .agent_git(host, record, publish_operation(None))?
+                    .trim()
+                    .to_owned();
+                self.checkpoint(
+                    host,
+                    record,
+                    "publishing",
+                    "Verified local issue review head",
+                    AgentCheckpoint::LeasedPush { head: head.clone() },
+                )?;
+                head
+            };
+            eligible(&record.workspace, &record.request)?;
+            self.agent_git(host, record, publish_operation(Some(head.clone())))?;
+            head
+        };
+
+        eligible(&record.workspace, &record.request)?;
+        let review = if let Some(existing) = reviews.items.into_iter().next() {
+            existing
+        } else {
+            // Generated content is quoted as code so forge issue references are inert.
+            let plain = |text: &str| {
+                text.lines()
+                    .map(|line| format!("    {line}"))
+                    .collect::<Vec<_>>()
+                    .join(
+                        "
+",
+                    )
+            };
+            let body = format!(
+                "Local workspace issue {}
+
+{}
+
+Validation
+
+{}
+
+{marker}",
+                issue.id,
+                plain(&result.body),
+                plain(&result.tests.join(
+                    "
+"
+                ))
+            );
+            self.call(host, |provider, cx| {
+                provider.create_review(
+                    cx,
+                    &repo,
+                    NewReview {
+                        content: ReviewContent {
+                            title: &title,
+                            body: &body,
+                        },
+                        source: branch,
+                        target: base,
+                        draft: false,
+                    },
+                )
+            })?
+        };
+        if !matches(&review, &head) {
+            return Err("Review identity or head changed during publication".into());
+        }
+        let review_url = review
+            .url
+            .ok_or("Missing review URL. Check remote state before retrying.")?;
+        self.agent_update(
+            host,
+            record,
+            "published",
+            "Local issue review request ready for review",
+            Some(review_url),
+        )
+    }
+
     fn publish_agent(
         &mut self,
         host: &mut impl Host,
@@ -433,9 +670,9 @@ impl App {
             return Err("The issue is no longer open".into());
         }
         let required_label = if record.request.metadata["phase"] == "implementation" {
-            "ai:validated"
+            crate::workflow_labels::VALIDATED
         } else {
-            "ai:ready"
+            crate::workflow_labels::READY
         };
         if record.request.metadata["queued"].as_bool() == Some(true)
             && !has_label(&issue, required_label)
@@ -443,6 +680,15 @@ impl App {
             return Err(format!(
                 "The {required_label} label was removed; publication cancelled"
             ));
+        }
+        if record.request.metadata["review_manager"] == "none" {
+            return self.agent_update(
+                host,
+                record,
+                "published",
+                "Verified changes retained in the agent worktree",
+                None,
+            );
         }
         let current = self.agent_git(
             host,
@@ -784,6 +1030,30 @@ impl App {
         let jobs = self.tracked_jobs(host)?;
         let mut publication_finished = false;
         let owner = self.provider.identity().id;
+        let workspace = self
+            .state
+            .context
+            .workspace
+            .as_deref()
+            .and_then(|path| path.canonicalize().ok());
+        for record in jobs.iter().filter(|record| {
+            record.owner == crate::local_issues::ID
+                && record.request.metadata["phase"] == "implementation"
+                && record.request.metadata["review_manager"] == owner
+                && record.request.metadata["rebase_repair_pending"] != true
+                && workspace.as_ref() == Some(&record.workspace)
+                && matches!(record.status.as_str(), "completed" | "publishing")
+        }) {
+            if let Err(error) = self.publish_local_review(host, record) {
+                self.agent_update(
+                    host,
+                    record,
+                    "blocked",
+                    &format!("Publication stopped: {error}"),
+                    record.pr_url.clone(),
+                )?;
+            }
+        }
         for record in jobs.iter().filter(|r| {
             r.owner == owner
                 && (matches!(r.status.as_str(), "completed" | "publishing")
@@ -851,6 +1121,7 @@ impl App {
             .saturating_sub(self.state.automation_workers);
         for record in jobs.iter().filter(|r| {
             r.owner == owner
+                && r.request.metadata["review_manager"] != "none"
                 && matches!(r.status.as_str(), "published" | "merging")
                 && matches!(
                     r.request.metadata["phase"].as_str(),
@@ -896,8 +1167,8 @@ impl App {
         // Keep individual replies comfortably below the addon message size limit.
         const PAGES_PER_LABEL: u16 = 50;
         let label = match cursor / PAGES_PER_LABEL {
-            0 => "ai:validated",
-            1 => "ai:ready",
+            0 => crate::workflow_labels::VALIDATED,
+            1 => crate::workflow_labels::READY,
             _ => return Err("Invalid issue queue cursor".into()),
         };
         let page = cursor % PAGES_PER_LABEL + 1;
@@ -929,7 +1200,7 @@ impl App {
             provider.list(cx, &repo, Listing::Queued(label), page.into())
         })?;
         let next = if !issues.more {
-            (label == "ai:validated").then_some(PAGES_PER_LABEL)
+            (label == crate::workflow_labels::VALIDATED).then_some(PAGES_PER_LABEL)
         } else if page < PAGES_PER_LABEL {
             Some(cursor + 1)
         } else {
@@ -948,13 +1219,13 @@ impl App {
             if jobs
                 .iter()
                 .any(|job| job.owner == self.provider.identity().id && job.request.key == key)
-                || (label == "ai:ready" && plan.is_some())
+                || (label == crate::workflow_labels::READY && plan.is_some())
             {
                 continue;
             }
             let branch = format!("ai/issue-{number}");
-            let selection = if label == "ai:validated" {
-                match label_selection(issue, &caps) {
+            let selection = if label == crate::workflow_labels::VALIDATED {
+                match label_selection(issue_labels(issue), &caps) {
                     Ok(selection) => Some(selection),
                     Err(error) => {
                         eprintln!("WARN Skipping issue {key}: {error}");
@@ -966,7 +1237,7 @@ impl App {
             };
             let existing = self.branch_pulls(host, &repo, &branch)?;
             let conventional = &existing;
-            let adoption = if label == "ai:validated" {
+            let adoption = if label == crate::workflow_labels::VALIDATED {
                 match self.issue_pull(host, &repo, number, conventional)? {
                     ExistingPull::Open(pr) if pr.conflicts => Some(pr),
                     ExistingPull::None if plan.is_some_and(|job| job.status == "planned") => None,
@@ -990,7 +1261,7 @@ impl App {
                 issue.url.as_deref().unwrap_or_default(),
                 issue.body.as_deref().unwrap_or_default()
             );
-            let (key, branch, selection, skill, phase) = if label == "ai:ready" {
+            let (key, branch, selection, skill, phase) = if label == crate::workflow_labels::READY {
                 let mut selection = caps.preferred();
                 selection.reasoning = caps
                     .models
@@ -1065,11 +1336,11 @@ impl App {
             .ok_or("Invalid queued issue")?;
         let issue = self.issue(host, &repo, number)?;
         let label = if request.metadata["repair"] == true {
-            "ai:validated"
+            crate::workflow_labels::VALIDATED
         } else if planning || request.metadata["queued"] != true {
-            "ai:ready"
+            crate::workflow_labels::READY
         } else {
-            "ai:validated"
+            crate::workflow_labels::VALIDATED
         };
         if recovery != Some(Recovery::Merge)
             && (!issue.is_open()
@@ -1104,7 +1375,9 @@ impl App {
             else {
                 return Ok(None);
             };
-            if label_selection(&issue, caps).ok().as_ref() != Some(&request.session.selection) {
+            if label_selection(issue_labels(&issue), caps).ok().as_ref()
+                != Some(&request.session.selection)
+            {
                 return Ok(None);
             }
         }

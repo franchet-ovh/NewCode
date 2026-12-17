@@ -328,8 +328,51 @@ pub struct AgentEnvironment {
     pub sources: Vec<crate::Manifest>,
     pub selected: String,
     #[serde(default)]
+    pub issue_manager: String,
+    #[serde(default)]
+    pub review_manager: String,
+    #[serde(default)]
     pub max_parallel_tasks: Option<std::num::NonZeroUsize>,
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewProvider {
+    Github,
+    Gitlab,
+}
+
+impl ReviewProvider {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Gitlab => "gitlab",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "github" => Some(Self::Github),
+            "gitlab" => Some(Self::Gitlab),
+            _ => None,
+        }
+    }
+}
+
+impl AgentEnvironment {
+    pub fn issue_source_enabled(&self, owner: &str) -> bool {
+        (self.issue_manager == owner || (self.issue_manager.is_empty() && owner != "local-issues"))
+            && self.sources.iter().any(|source| source.id == owner)
+    }
+
+    pub fn review_destination<'a>(&'a self, owner: &'a str) -> &'a str {
+        match self.review_manager.as_str() {
+            "" if owner == "local-issues" => "none",
+            "" => owner,
+            other => other,
+        }
+    }
+}
+
 /// Authenticated service envelope created only by the editor.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentCall {

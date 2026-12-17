@@ -1,0 +1,18 @@
+[package]
+name = "focus-addon-local-issues"
+version = "0.8.6"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+build = "../../scripts/addon-info.rs"
+
+[dependencies]
+egui = { version = "=0.36.2", features = ["serde"] }
+focus-addon-sdk = { path = "../../crates/addon-sdk" }
+focus-addon-support = { path = "../../crates/addon-support" }
+focus-ci-cd-addon = { path = "../../crates/ci-cd-addon" }
+serde_json = "1"
+
+[build-dependencies]
+serde_json = "1"
+toml = "0.8"

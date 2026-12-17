@@ -543,6 +543,18 @@ pub enum Service {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recovery: Option<AgentFailure>,
     },
+    LocalIssueQueue,
+    PrepareLocalIssue {
+        request: AgentRequest,
+        recovery: Option<AgentFailure>,
+    },
+    PrepareLocalReview {
+        provider: ReviewProvider,
+        request: AgentRequest,
+    },
+    SaveLocalIssueResult {
+        record: Box<AgentRecord>,
+    },
     AgentHarness,
     /// Restricted to the Agents addon; tokens never leave the host.
     AgentFetch {
@@ -635,6 +647,14 @@ pub enum GitOperation {
         branch: String,
         base: String,
     },
+    /// Rebase a local review, then publish its recorded head on a separate call.
+    PublishLocalReview {
+        remote: String,
+        branch: String,
+        base: String,
+        url: String,
+        expected: Option<String>,
+    },
     PushDraftStarter {
         remote: String,
         branch: String,
@@ -669,7 +689,10 @@ impl GitOperation {
     pub fn changes_worktree(&self) -> bool {
         matches!(
             self,
-            Self::Checkout { .. } | Self::DeleteLocal { .. } | Self::PublishRebased { .. }
+            Self::Checkout { .. }
+                | Self::DeleteLocal { .. }
+                | Self::PublishRebased { .. }
+                | Self::PublishLocalReview { .. }
         )
     }
     pub fn mutation(&self) -> bool {
@@ -860,7 +883,7 @@ mod tests;
 #[cfg(test)]
 mod presentation_tests;
 
-pub const ISSUE_PROVIDERS: [&str; 2] = ["github", "gitlab"];
+pub const ISSUE_PROVIDERS: [&str; 3] = ["github", "gitlab", "local-issues"];
 
 pub fn gitlab_origin_setting() -> String {
     std::env::var("FOCUS_GITLAB_ORIGIN").unwrap_or_else(|_| "https://gitlab.com".into())
@@ -876,6 +899,10 @@ impl Service {
             Self::GitlabQueue { .. }
             | Self::SyncGitlabWorkflow
             | Self::PrepareGitlabIssue { .. } => Some("gitlab"),
+            Self::PrepareLocalReview { provider, .. } => Some(provider.id()),
+            Self::LocalIssueQueue
+            | Self::PrepareLocalIssue { .. }
+            | Self::SaveLocalIssueResult { .. } => Some("local-issues"),
             _ => None,
         }
     }
@@ -886,6 +913,10 @@ impl Service {
             ("gitlab", Self::SyncGithubWorkflow) => Self::SyncGitlabWorkflow,
             ("gitlab", Self::PrepareGithubIssue { request, recovery }) => {
                 Self::PrepareGitlabIssue { request, recovery }
+            }
+            ("local-issues", Self::GithubQueue { .. }) => Self::LocalIssueQueue,
+            ("local-issues", Self::PrepareGithubIssue { request, recovery }) => {
+                Self::PrepareLocalIssue { request, recovery }
             }
             (_, service) => service,
         }

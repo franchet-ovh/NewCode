@@ -99,6 +99,10 @@ pub(super) fn execute(
         | Service::CancelAgentFetch { .. }
         | Service::GithubQueue { .. }
         | Service::GitlabQueue { .. }
+        | Service::LocalIssueQueue
+        | Service::PrepareLocalIssue { .. }
+        | Service::PrepareLocalReview { .. }
+        | Service::SaveLocalIssueResult { .. }
         | Service::SyncGitlabWorkflow
         | Service::PrepareGitlabIssue { .. }
         | Service::SyncGithubWorkflow

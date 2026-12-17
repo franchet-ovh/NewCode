@@ -321,6 +321,18 @@ With Agents enabled, GitLab uses the same `ai:ready`, `ai:validated`, and
 GitLab's approval and pipeline rules govern merge requests, including merge trains
 when the project enables them.
 
+**Local Issues** stores its issue list in `.focus-editor/issues.json` in the
+current workspace. Enable Local Issues and select it as **Issue manager** in
+**Addons → Agents**. Create an issue with `ai:ready` to queue a read-only
+plan. Open the saved plan in Local Issues and add `ai:validated` to queue
+implementation with the selected model and thinking labels.
+
+Set **PR/MR manager** to **GitHub** or **GitLab** to publish to the repository
+selected in that addon. The local issue records the review URL. **Automatic**
+uses the source forge for GitHub and GitLab issues. For Local Issues,
+**Automatic** and **None** retain the changes in the job worktree, which
+you can open from Agents. Changing these settings affects new jobs.
+
 The GitHub icon opens **Issues** and **Pull requests** for the active workspace's GitHub.com remotes, preferring `origin`. Select a repository, filter loaded items, load more results, or open Markdown details. The panel provides:
 
 - **Create issue branch & checkout** (`gcmr`): links an `issue-N` branch to its issue, with editable base/name and explicit existing-branch reuse.

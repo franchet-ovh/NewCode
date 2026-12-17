@@ -301,7 +301,7 @@ impl Manager {
         self.startup_issues = self
             .records
             .values()
-            .filter(|record| focus_addon_sdk::ISSUE_PROVIDERS.contains(&record.owner.as_str()))
+            .filter(|record| matches!(record.owner.as_str(), "github" | "gitlab"))
             .map(|record| (issue_group(record), record.id.clone()))
             .collect();
         let (sender, events) = mpsc::channel();
@@ -510,6 +510,8 @@ impl Manager {
                 if fresh.request.assistant != request.assistant
                     || fresh.request.remote != request.remote
                     || fresh.request.branch != request.branch
+                    || fresh.request.metadata["review_manager"]
+                        != request.metadata["review_manager"]
                 {
                     return Err("Retry cannot change the job's assistant, remote or branch".into());
                 }
@@ -616,6 +618,11 @@ impl Manager {
                 "Focus Agent draft {id}/{}",
                 request.metadata["workflow_attempt"]
             ));
+        }
+        if owner == "local-issues"
+            && let Some(metadata) = request.metadata.as_object_mut()
+        {
+            metadata.remove("prepared_review_head");
         }
         let rebase_repair = request.metadata["rebase_repair_pending"] == true;
         let record = AgentRecord {
@@ -849,7 +856,7 @@ impl Manager {
         }
         match checkpoint {
             Some(AgentCheckpoint::LeasedPush { head })
-                if owner == "github"
+                if matches!(owner, "github" | "local-issues")
                     && self.publishing.contains_key(id)
                     && record.status == status
                     && matches!(status.as_str(), "publishing" | "merging") =>
@@ -868,7 +875,12 @@ impl Manager {
                 }
                 record.tree_fingerprint = Some(worktree_fingerprint(&record.worktree)?);
                 if status == "publishing" {
-                    record.request.metadata["published_head"] = serde_json::json!(head);
+                    let key = if owner == "local-issues" {
+                        "prepared_review_head"
+                    } else {
+                        "published_head"
+                    };
+                    record.request.metadata[key] = serde_json::json!(head);
                 }
             }
 
@@ -1034,6 +1046,20 @@ impl Manager {
                             .or_else(|| record.request.metadata["starter_sha"].as_str())
                             == Some(expected)
                 } => {}
+            GitOperation::PublishLocalReview {
+                remote,
+                branch,
+                base,
+                url,
+                expected,
+            } if owner == "local-issues"
+                && record.status == "publishing"
+                && remote == &record.request.remote
+                && branch == &record.request.branch
+                && record.request.metadata["base"].as_str() == Some(base.as_str())
+                && record.request.metadata["push_url"].as_str() == Some(url.as_str())
+                && record.request.metadata["prepared_review_head"].as_str()
+                    == expected.as_deref() => {}
             GitOperation::PublishRebased {
                 remote,
                 branch,
@@ -1522,10 +1548,18 @@ fn run(
             update(record);
         }
         if let Some(base) = record.request.metadata["base"].as_str() {
-            fetch(host, manifest, record, base, cancel)?;
+            let owner = if record.owner == "local-issues" {
+                record.request.metadata["review_manager"]
+                    .as_str()
+                    .ok_or("Missing PR/MR manager")?
+            } else {
+                &manifest.id
+            };
+            fetch(host, owner, record, base, cancel)?;
         }
-
-        fetch(host, manifest, record, &branch, cancel)?;
+        if record.owner != "local-issues" {
+            fetch(host, &manifest.id, record, &branch, cancel)?;
+        }
         if let Some(starter) = record.request.metadata["starter_sha"].as_str()
             && record.request.metadata["repair"] != true
             && git(
@@ -1542,7 +1576,18 @@ fn run(
             return Err("The draft branch changed before implementation; worktree retained".into());
         }
         if !record.worktree.exists() {
-            let reference = format!("{}/{}", record.request.remote, branch);
+            let reference = if record.owner == "local-issues" {
+                if let Some(start) = record.request.metadata["local_start"].as_str() {
+                    start.to_owned()
+                } else {
+                    let base = record.request.metadata["base"]
+                        .as_str()
+                        .ok_or("Missing local issue base")?;
+                    format!("refs/remotes/{}/{base}", record.request.remote)
+                }
+            } else {
+                format!("{}/{}", record.request.remote, branch)
+            };
             let branch_exists = git(
                 &record.workspace,
                 &["show-ref", "--verify", &format!("refs/heads/{branch}")],
@@ -1581,7 +1626,11 @@ fn run(
                 }
                 args.extend([path, &branch]);
             } else {
-                args.extend(["--track", "-b", &branch, path, &reference]);
+                if record.owner == "local-issues" {
+                    args.extend(["--no-track", "-b", &branch, path, &reference]);
+                } else {
+                    args.extend(["--track", "-b", &branch, path, &reference]);
+                }
             }
             if let Some(runtime) = &runtime {
                 let mut command = runtime.command("git");
@@ -1843,7 +1892,7 @@ mod tests;
 
 fn fetch(
     host: Option<&Host>,
-    manifest: &Manifest,
+    owner: &str,
     job: &AgentRecord,
     branch: &str,
     cancel: &AtomicBool,
@@ -1853,7 +1902,7 @@ fn fetch(
     }
     if let Some(host) = host {
         let reply = host.request(Service::AgentFetch {
-            owner: manifest.id.clone(),
+            owner: owner.into(),
             workspace: job.workspace.clone(),
             remote: job.request.remote.clone(),
             branch: branch.into(),

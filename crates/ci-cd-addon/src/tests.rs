@@ -2557,3 +2557,84 @@ fn usage_comment_retries_before_publication_and_updates_the_existing_marker() {
     );
     assert!(host.replies.is_empty());
 }
+
+#[test]
+fn mixed_review_retries_reconcile_the_matching_branch_and_review() {
+    use crate::local_issues::{
+        self,
+        tests::{draft, environment, ready_record},
+    };
+    use focus_addon_sdk::{GitOperation, Service};
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path();
+    let mut env = environment();
+    env.review_manager = "github".into();
+    let mut issue = draft("Mixed workflow");
+    issue
+        .labels
+        .extend(["ai:validated", "ai:model:model", "ai:level:medium"].map(str::to_owned));
+    local_issues::save(workspace, issue, &env).unwrap();
+    let mut request = local_issues::queue(workspace, &env).unwrap().pop().unwrap();
+    request.branch = "focus/local-branch-1".into();
+    request.remote = "origin".into();
+    request.metadata["base"] = json!("main");
+    request.metadata["push_url"] = json!("https://forge.example/owner/project.git");
+    let mut record = ready_record(workspace, request, None);
+    let mut app = app();
+    let url = "https://forge.example/owner/project/pull/42";
+    let head = "1111111111111111111111111111111111111111";
+    let review = json!({
+        "number":42, "id":"review", "state":"open", "url":url,
+        "body":"<!-- Focus local issue local-job / 1 -->",
+        "source":{"sha":head,"branch":record.request.branch,"repository":"owner/project"},
+        "target":{"branch":"main","repository":"owner/project"}
+    });
+    let remote = text("https://forge.example/owner/project.git");
+    let mut created = Fake::from(vec![
+        text(""),
+        remote.clone(),
+        ok(json!([])),
+        text(""),
+        text(head),
+        text(""),
+        text(head),
+        ok(review.clone()),
+        text(""),
+    ]);
+    app.publish_local_review(&mut created, &record).unwrap();
+    assert!(created.requests.iter().any(|request| matches!(
+        request,
+        Service::AgentGit {
+            operation: GitOperation::PublishLocalReview { .. },
+            ..
+        }
+    )));
+    assert!(created.requests.iter().any(|request| matches!(request,
+        Service::AgentGit { operation: GitOperation::Commit { message }, .. } if !message.contains("Closes"))));
+    record.request.metadata["prepared_review_head"] = json!(head);
+    let mut retry = Fake::from(vec![
+        text(""),
+        remote,
+        ok(json!([review])),
+        text(head),
+        text(""),
+    ]);
+    app.publish_local_review(&mut retry, &record).unwrap();
+    assert_eq!(retry.requests.len(), 5);
+    assert!(retry.requests.iter().all(|request| !matches!(
+        request,
+        Service::AgentGit {
+            operation: GitOperation::Commit { .. } | GitOperation::PublishLocalReview { .. },
+            ..
+        }
+    )));
+    record.pr_url = Some(url.into());
+    local_issues::save_result(workspace, &record, &env).unwrap();
+    assert_eq!(
+        local_issues::list(workspace).unwrap()[0]
+            .review_url
+            .as_deref(),
+        Some(url)
+    );
+}
