@@ -23,6 +23,11 @@ when the job ends. It updates only `addons.json` on main, using file-SHA conflic
 checks and retries to preserve concurrent records. Index-only pushes run checks
 without scheduling another release. Build jobs receive no App credential.
 
+The private key can also be stored as a repository secret. Each publish caller
+explicitly passes that secret to the reusable workflow; a key configured in the
+`release-version` environment takes precedence. Editor-only releases do not
+require the key.
+
 Two rulesets protect `refs/heads/main`:
 
 - `main` retains deletion and force-push protection, Code Quality checks, and

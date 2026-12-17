@@ -235,6 +235,8 @@ jobs:
     permissions:
       contents: write
     uses: ./.github/workflows/platform-publish.yml
+    secrets:
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
     with:
       source-sha: ${{ needs.route.outputs.head }}
       releases: ${{ needs.changes.outputs.releases }}
@@ -254,6 +256,8 @@ jobs:
     permissions:
       contents: write
     uses: ./.github/workflows/platform-publish.yml
+    secrets:
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
     with:
       source-sha: ${{ needs.route.outputs.head }}
       releases: ${{ needs.changes.outputs.releases }}
@@ -272,6 +276,8 @@ jobs:
     permissions:
       contents: write
     uses: ./.github/workflows/platform-publish.yml
+    secrets:
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
     with:
       source-sha: ${{ needs.route.outputs.head }}
       releases: ${{ needs.changes.outputs.releases }}
@@ -290,6 +296,8 @@ jobs:
     permissions:
       contents: write
     uses: ./.github/workflows/platform-publish.yml
+    secrets:
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
     with:
       source-sha: ${{ needs.route.outputs.head }}
       releases: ${{ needs.changes.outputs.releases }}
