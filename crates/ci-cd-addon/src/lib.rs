@@ -507,6 +507,18 @@ pub fn run(provider: impl Provider + 'static) -> Result<(), String> {
                                     "Requests are paused until the rate-limit retry time".into()
                                 );
                             }
+                            if let focus_addon_sdk::Service::PrepareLocalReview {
+                                provider,
+                                request,
+                            } = call.service
+                            {
+                                if provider.id() != app.provider.identity().id {
+                                    return Err("PR/MR manager changed".into());
+                                }
+                                return encode(Some(
+                                    app.prepare_local_review(&mut connection, request)?,
+                                ));
+                            }
                             match app.provider.queue_request(call.service)? {
                                 QueueRequest::List { cursor } => {
                                     let page = app.queue_page(&mut connection, cursor)?;
@@ -596,4 +608,18 @@ pub fn run(provider: impl Provider + 'static) -> Result<(), String> {
         connection.publish(&view)?;
     }
     Ok(())
+}
+
+pub mod local_issues;
+
+pub mod workflow_labels {
+    pub const READY: &str = "ai:ready";
+    pub const VALIDATED: &str = "ai:validated";
+    pub const RUNNING: &str = "ai:running";
+    pub const ASKING: &str = "ai:asking";
+    pub const AUTOMERGE: &str = "ai:automerge";
+    pub const AUTO_MERGE: &str = "ai:auto-merge";
+    pub const FIX_TESTS: &str = "ai:fix_tests";
+    pub const ISSUE: &[&str] = &[READY, VALIDATED, RUNNING, ASKING];
+    pub const GITHUB_REVIEW: &[&str] = &[AUTOMERGE, AUTO_MERGE, FIX_TESTS];
 }

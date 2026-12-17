@@ -111,12 +111,12 @@ impl App {
             .as_u64()
             .ok_or("Missing issue number")?;
         let issue = self.issue(host, &repo, number)?;
-        if !issue.is_open() || !has_label(&issue, "ai:ready") {
+        if !issue.is_open() || !has_label(&issue, crate::workflow_labels::READY) {
             return Err(
                 "Issue closed or ai:ready label was removed before plan publication".into(),
             );
         }
-        self.ensure_label(host, &repo, "ai:validated")?;
+        self.ensure_label(host, &repo, crate::workflow_labels::VALIDATED)?;
         let marker = format!("<!-- focus-agent-plan:{} -->", record.id);
         let body = format!(
             "{marker}\n{}\n\nModel: `{}` · Thinking: `{}`\n\nAdd `ai:validated` after reviewing this plan to start implementation.",
@@ -303,7 +303,7 @@ impl App {
         let issue = self.issue(host, &repo, number)?;
         if record.request.metadata["phase"] == "manual"
             && record.request.metadata["repair"] != true
-            && !has_label(&issue, "ai:validated")
+            && !has_label(&issue, crate::workflow_labels::VALIDATED)
         {
             return Ok(false);
         }
@@ -326,7 +326,9 @@ impl App {
         let merged = pr.merged;
         if !merged
             && !automerge
-            && (!pr.is_open() || !issue.is_open() || !has_label(&issue, "ai:validated"))
+            && (!pr.is_open()
+                || !issue.is_open()
+                || !has_label(&issue, crate::workflow_labels::VALIDATED))
         {
             if record.status == "merging" {
                 self.agent_update(
@@ -343,7 +345,7 @@ impl App {
             if !pr.is_open() {
                 return Err("Review request closed without merging; worktree retained".into());
             }
-            if !issue.is_open() || !has_label(&issue, "ai:validated") {
+            if !issue.is_open() || !has_label(&issue, crate::workflow_labels::VALIDATED) {
                 return Err("Issue closed or ai:validated label removed; worktree retained".into());
             }
         }
@@ -588,7 +590,7 @@ impl App {
         // The provider submits a merge guarded by the observed head.
         let issue = self.issue(host, &repo, number)?;
         if !issue.is_open()
-            || !has_label(&issue, "ai:validated")
+            || !has_label(&issue, crate::workflow_labels::VALIDATED)
             || !self.auto_merge_enabled(&issue)
         {
             let message = "Issue eligibility changed before automatic merge";

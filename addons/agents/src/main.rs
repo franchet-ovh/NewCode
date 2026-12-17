@@ -17,6 +17,11 @@ struct App {
     jobs: jobs::Manager,
     queue: queue::Queue,
     gitlab_queue: queue::Queue,
+    local_queue: queue::Queue,
+    local_results: BTreeMap<String, std::sync::mpsc::Receiver<ServiceReply>>,
+    local_delivered: BTreeMap<String, u64>,
+    review_sync: Option<std::time::Instant>,
+    local_recovery: Option<std::time::Instant>,
     recovery: recovery::Recovery,
     context: focus_addon_sdk::Context,
     host: Option<Host>,
@@ -135,11 +140,15 @@ impl App {
             })
         };
         if self.jobs.environment.selected != environment.selected
+            || self.jobs.environment.issue_manager != environment.issue_manager
+            || self.jobs.environment.review_manager != environment.review_manager
             || sources(&self.jobs.environment) != sources(&environment)
             || harness_ready(&self.jobs.environment) != harness_ready(&environment)
         {
             self.queue.refresh(true);
             self.gitlab_queue.refresh(true);
+            self.local_queue.refresh(true);
+            self.local_recovery = None;
             self.recovery.clear();
         }
         self.jobs.environment = environment;
@@ -149,13 +158,38 @@ impl App {
         &mut self,
         owner: String,
         workspace: PathBuf,
-        request: focus_addon_sdk::AgentRequest,
+        mut request: focus_addon_sdk::AgentRequest,
         ctx: &egui::Context,
     ) -> Result<AgentRecord, String> {
         if !request.retry && request.assistant != self.jobs.environment.selected {
             return Err(
                 "The configured Agents harness changed; reload AI options and retry".into(),
             );
+        }
+        if !request.retry && matches!(owner.as_str(), "github" | "gitlab") {
+            if !self.jobs.environment.issue_source_enabled(&owner) {
+                return Err("Select this Issue manager in Addons → Agents first".into());
+            }
+            let destination = self.jobs.environment.review_destination(&owner);
+            if destination != "none"
+                && !self
+                    .jobs
+                    .environment
+                    .sources
+                    .iter()
+                    .any(|source| source.id == destination)
+            {
+                return Err(format!("PR/MR manager {destination} is unavailable"));
+            }
+            if destination != owner && destination != "none" {
+                return Err(
+                    "This issue's repository does not support the selected PR/MR manager".into(),
+                );
+            }
+            request.metadata["review_manager"] = serde_json::json!(destination);
+            if destination == "none" {
+                request.metadata["open_draft"] = serde_json::json!(false);
+            }
         }
         let provider = self
             .jobs
@@ -257,6 +291,150 @@ impl App {
         Ok(())
     }
 
+    fn publication_owner(
+        &self,
+        caller: &str,
+        workspace: Option<&std::path::Path>,
+        id: &str,
+    ) -> Result<String, String> {
+        let record = self.jobs.records.get(id).ok_or("Unknown agent job")?;
+        if caller == record.owner {
+            return Ok(caller.into());
+        }
+        if record.owner == "local-issues"
+            && record.request.metadata["phase"] == "implementation"
+            && matches!(caller, "github" | "gitlab")
+            && record.request.metadata["review_manager"] == caller
+            && workspace.and_then(|path| path.canonicalize().ok()).as_ref()
+                == Some(&record.workspace)
+            && self
+                .jobs
+                .environment
+                .sources
+                .iter()
+                .any(|source| source.id == caller)
+            && self
+                .jobs
+                .environment
+                .sources
+                .iter()
+                .any(|source| source.id == "local-issues")
+        {
+            return Ok(record.owner.clone());
+        }
+        Err("Unknown agent job".into())
+    }
+
+    fn deliver_local_results(&mut self, workspace: &std::path::Path, host: &Host) {
+        let Ok(workspace) = workspace.canonicalize() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let sync = self.review_sync.is_none_or(|due| now >= due);
+        if sync {
+            self.review_sync = Some(now + std::time::Duration::from_secs(5));
+        }
+        let records = self
+            .jobs
+            .records
+            .values()
+            .filter(|record| {
+                record.owner == "local-issues"
+                    && record.workspace == workspace
+                    && matches!(
+                        record.status.as_str(),
+                        "completed" | "publishing" | "published"
+                    )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut destinations = std::collections::BTreeSet::new();
+        for record in records {
+            let planning = record.request.metadata["phase"] == "plan";
+            let destination = record.request.metadata["review_manager"]
+                .as_str()
+                .unwrap_or("none");
+            let attempt = recovery::attempt(&record);
+            if self.local_delivered.get(&record.id) == Some(&attempt) {
+                continue;
+            }
+            if !planning && destination != "none" && record.pr_url.is_none() {
+                if sync
+                    && self
+                        .jobs
+                        .environment
+                        .sources
+                        .iter()
+                        .any(|source| source.id == destination)
+                {
+                    destinations.insert(destination.to_owned());
+                } else if sync {
+                    self.error = Some(format!(
+                        "Recorded PR/MR manager {destination} is unavailable"
+                    ));
+                }
+                continue;
+            }
+            if let Some(receiver) = self.local_results.get(&record.id) {
+                let Some(result) = queue::receive(receiver, |_| Ok(())) else {
+                    continue;
+                };
+                self.local_results.remove(&record.id);
+                if let Err(error) = result {
+                    if record.status == "published" {
+                        self.error = Some(format!("Could not link the local issue: {error}"));
+                    } else if let Err(update_error) = self.jobs.update(
+                        "local-issues",
+                        &record.id,
+                        "blocked".into(),
+                        format!("Publication stopped: {error}"),
+                        None,
+                        None,
+                    ) {
+                        self.error = Some(update_error);
+                    }
+                    continue;
+                }
+                let update = if record.status == "published" {
+                    Ok(())
+                } else {
+                    let (status, message) = if planning {
+                        ("planned", "Plan saved to the local issue")
+                    } else {
+                        (
+                            "published",
+                            "Verified changes retained in the agent worktree",
+                        )
+                    };
+                    self.jobs.update(
+                        "local-issues",
+                        &record.id,
+                        status.into(),
+                        message.into(),
+                        None,
+                        None,
+                    )
+                };
+                match update {
+                    Ok(()) => {
+                        self.local_delivered.insert(record.id, attempt);
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+            } else if sync {
+                self.local_results.insert(
+                    record.id.clone(),
+                    host.request(Service::SaveLocalIssueResult {
+                        record: Box::new(record),
+                    }),
+                );
+            }
+        }
+        for destination in destinations {
+            host.request(Service::SyncGithubWorkflow.with_issue_provider(&destination));
+        }
+    }
+
     fn resume_automatically(&mut self, ctx: &egui::Context) -> bool {
         use focus_addon_sdk::AgentFailure;
         let Some((record, failure)) = self.recovery.ready(self.jobs.has_worker_capacity()) else {
@@ -280,6 +458,7 @@ impl App {
             }
             other => {
                 if other.is_ok()
+                    && record.owner != "local-issues"
                     && let Some(host) = &self.host
                 {
                     host.request(Service::SyncGithubWorkflow.with_issue_provider(&record.owner));
@@ -297,8 +476,12 @@ impl Panel for App {
     }
     fn context(&mut self, context: focus_addon_sdk::Context, _ctx: &egui::Context) {
         self.context = context;
+        self.local_results.clear();
+        self.review_sync = None;
+        self.local_recovery = None;
         self.queue.refresh(true);
         self.gitlab_queue.refresh(true);
+        self.local_queue.refresh(true);
         self.recovery.clear();
     }
     fn notification(&mut self, method: &str, params: serde_json::Value, _ctx: &egui::Context) {
@@ -306,10 +489,10 @@ impl Panel for App {
             && params["generation"].as_u64() == Some(self.context.generation)
         {
             let invalidate = params["invalidate"].as_bool().unwrap_or(true);
-            let queue = if params["provider"] == "gitlab" {
-                &mut self.gitlab_queue
-            } else {
-                &mut self.queue
+            let queue = match params["provider"].as_str() {
+                Some("gitlab") => &mut self.gitlab_queue,
+                Some("local-issues") => &mut self.local_queue,
+                _ => &mut self.queue,
             };
             queue.refresh(invalidate);
             if invalidate {
@@ -357,6 +540,11 @@ impl Panel for App {
                     serde_json::to_string(&summary).map_err(|e| e.to_string())
                 }
                 Service::StartAgent { request } => {
+                    if call.owner == "local-issues" {
+                        return Err(
+                            "Local issue jobs must be prepared through the issue queue".into()
+                        );
+                    }
                     let workspace = if request.retry {
                         let id = focus_addon_support::agent::job_id(&call.owner, &request.key);
                         self.jobs.records.get(&id).map(|job| job.workspace.clone())
@@ -374,12 +562,40 @@ impl Panel for App {
                     pr_url,
                     checkpoint,
                 } => {
+                    let owner =
+                        self.publication_owner(&call.owner, call.workspace.as_deref(), &id)?;
+                    if owner != call.owner
+                        && (!matches!(status.as_str(), "publishing" | "published" | "blocked")
+                            || !matches!(
+                                checkpoint,
+                                None | Some(focus_addon_sdk::AgentCheckpoint::LeasedPush { .. })
+                            ))
+                    {
+                        return Err(
+                            "The review addon can only update local issue publication".into()
+                        );
+                    }
                     self.jobs
-                        .update(&call.owner, &id, status, message, pr_url, checkpoint)?;
+                        .update(&owner, &id, status, message, pr_url, checkpoint)?;
                     Ok("Updated".into())
                 }
                 Service::AgentGit { id, operation } => {
-                    let workspace = self.jobs.git_workspace(&call.owner, &id, &operation)?;
+                    let owner =
+                        self.publication_owner(&call.owner, call.workspace.as_deref(), &id)?;
+                    if owner != call.owner
+                        && !matches!(
+                            operation,
+                            focus_addon_sdk::GitOperation::Read { .. }
+                                | focus_addon_sdk::GitOperation::Commit { .. }
+                                | focus_addon_sdk::GitOperation::PublishLocalReview { .. }
+                        )
+                    {
+                        return Err(
+                            "The review addon can only publish the verified local issue branch"
+                                .into(),
+                        );
+                    }
+                    let workspace = self.jobs.git_workspace(&owner, &id, &operation)?;
                     let record = &self.jobs.records[&id];
                     serde_json::to_string(&AgentGitContext {
                         workspace,
@@ -401,37 +617,36 @@ impl Panel for App {
             && let Some(host) = self.host.clone()
             && self.jobs.root.is_some()
         {
-            let enabled = |owner: &str| {
-                self.jobs
-                    .environment
-                    .sources
-                    .iter()
-                    .any(|source| source.id == owner)
-            };
-            let github = enabled("github") && self.queue.poll(|service| host.request(service));
-            let gitlab = enabled("gitlab")
+            let environment = &self.jobs.environment;
+            let github = environment.issue_source_enabled("github")
+                && self.queue.poll(|service| host.request(service));
+            let gitlab = environment.issue_source_enabled("gitlab")
                 && self
                     .gitlab_queue
                     .poll(|service| host.request(service.with_issue_provider("gitlab")));
-            if github || gitlab {
+            let local = environment.issue_source_enabled("local-issues")
+                && self
+                    .local_queue
+                    .poll_with_interval(std::time::Duration::from_secs(5), |service| {
+                        host.request(service.with_issue_provider("local-issues"))
+                    });
+            let now = std::time::Instant::now();
+            let local_recovery = local && self.local_recovery.is_none_or(|due| now >= due);
+            if github || gitlab || local_recovery {
                 self.recovery.refresh(&self.jobs, &self.context);
+                self.local_recovery = Some(now + std::time::Duration::from_secs(300));
             }
             self.recovery.poll(&self.jobs, &self.context, &host);
+            self.deliver_local_results(&workspace, &host);
             if !self.resume_automatically(ctx) {
                 for owner in focus_addon_sdk::ISSUE_PROVIDERS {
-                    if !self
-                        .jobs
-                        .environment
-                        .sources
-                        .iter()
-                        .any(|source| source.id == owner)
-                    {
+                    if !self.jobs.environment.issue_source_enabled(owner) {
                         continue;
                     }
-                    let queue = if owner == "gitlab" {
-                        &mut self.gitlab_queue
-                    } else {
-                        &mut self.queue
+                    let queue = match owner {
+                        "gitlab" => &mut self.gitlab_queue,
+                        "local-issues" => &mut self.local_queue,
+                        _ => &mut self.queue,
                     };
                     let Some(request) = queue.candidate(
                         owner,
@@ -441,15 +656,19 @@ impl Panel for App {
                         continue;
                     };
                     let result = self.start(owner.into(), workspace.clone(), request, ctx);
-                    let queue = if owner == "gitlab" {
-                        &mut self.gitlab_queue
-                    } else {
-                        &mut self.queue
+                    let queue = match owner {
+                        "gitlab" => &mut self.gitlab_queue,
+                        "local-issues" => &mut self.local_queue,
+                        _ => &mut self.queue,
                     };
                     match result {
                         Ok(_) => {
                             queue.dispatched();
-                            host.request(Service::SyncGithubWorkflow.with_issue_provider(owner));
+                            if owner != "local-issues" {
+                                host.request(
+                                    Service::SyncGithubWorkflow.with_issue_provider(owner),
+                                );
+                            }
                         }
                         Err(error) if jobs::admission_busy(&error) => queue.defer_admission(),
                         Err(error) => queue.dispatch_failed(error),
@@ -492,6 +711,9 @@ impl Panel for App {
         {
             host.request(Service::ManageAddons);
         }
+        if let Some(error) = &self.local_queue.error {
+            ui.label(format!("Local Issues queue: {error}"));
+        }
         if let Some(error) = &self.gitlab_queue.error {
             ui.label(format!("GitLab issue queue: {error}"));
         }
@@ -527,7 +749,7 @@ impl Panel for App {
         records
             .sort_by_key(|(_, record)| !matches!(record.status.as_str(), "running" | "preparing"));
         egui::ScrollArea::vertical().show(ui, |ui| {
-            let queued: Vec<_> = self.queue.pending().iter().chain(self.gitlab_queue.pending()).collect();
+            let queued: Vec<_> = self.queue.pending().iter().chain(self.gitlab_queue.pending()).chain(self.local_queue.pending()).collect();
             if !queued.is_empty() {
                 ui.collapsing(format!("{} queued", queued.len()), |ui| {
                     for request in queued {
@@ -573,13 +795,13 @@ impl Panel for App {
                         if record.result.as_ref().is_some_and(|r| r.status == "ready") && ui.button("Re-run coding and checks").clicked() { retry = Some((record.clone(), true)); }
                     }
                     if let Some(session) = &record.session_id { ui.label(format!("Session: {session}")); }
-                    if let Some(url) = &record.pr_url { ui.hyperlink_to("Open pull request", url); }
+                    if let Some(url) = &record.pr_url { ui.hyperlink_to("Open review request", url); }
                     if let Some(result) = &record.result { ui.collapsing("Result and validation", |ui| { ui.label(&result.summary); for test in &result.tests { ui.label(test); } }); }
                 });
             }
             ui.separator(); ui.strong("Foreground assistants");
             for harness in &self.jobs.environment.harnesses { if let Some(caps) = &harness.capabilities { ui.label(format!("{} · {}", harness.manifest.name, caps.status)); } }
-            if self.jobs.records.is_empty() { ui.label("Label an issue ai:ready in an enabled GitHub or GitLab queue, or start an isolated issue agent from its details."); }
+            if self.jobs.records.is_empty() { ui.label("Label an issue ai:ready in the selected issue manager, or start an isolated agent from an issue’s details."); }
         });
         if let Some(id) = cancel {
             self.jobs.cancel(&id);
@@ -600,7 +822,7 @@ impl Panel for App {
                         }
                     }
                 }
-                ui.label("Delete the local jobs for this issue, their saved sessions, and any clean worktree. The remote issue, review request, and branches are kept. If the issue is still eligible, the queue can pick it up again.");
+                ui.label("Delete the local jobs for this issue, their saved sessions, and any clean worktree. The issue, any review request, and branches are kept. If the issue is still eligible, the queue can pick it up again.");
                 ui.horizontal(|ui| {
                     let available = self.jobs.records.get(&id).is_some_and(|job| self.jobs.can_delete(job));
                     confirm = ui.add_enabled(available, egui::Button::new("Delete issue")).clicked();

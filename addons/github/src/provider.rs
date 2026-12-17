@@ -25,8 +25,8 @@ const CAPABILITIES: Capabilities = Capabilities {
     require_same_repository_review: false,
     recheck_before_publication: false,
     rebase_before_merge: true,
-    auto_merge_label_alias: Some("ai:auto-merge"),
-    check_repair_label: Some("ai:fix_tests"),
+    auto_merge_label_alias: Some(focus_ci_cd_addon::workflow_labels::AUTO_MERGE),
+    check_repair_label: Some(focus_ci_cd_addon::workflow_labels::FIX_TESTS),
 };
 
 fn string(value: &Value) -> String {

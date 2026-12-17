@@ -444,10 +444,7 @@ impl Addons {
             .then(|| {
                 self.entries
                     .iter()
-                    .filter(|a| {
-                        a.enabled
-                            && focus_addon_sdk::ISSUE_PROVIDERS.contains(&a.manifest.id.as_str())
-                    })
+                    .filter(|a| a.enabled && matches!(a.manifest.id.as_str(), "github" | "gitlab"))
                     .map(|a| a.manifest.clone())
                     .collect::<Vec<_>>()
             });

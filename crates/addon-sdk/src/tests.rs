@@ -128,3 +128,27 @@ fn worker_usage_is_optional_and_preserves_zero() {
     assert!(wire["usage"]["tokens"]["output_tokens"].is_null());
     assert!(wire["result"].is_null());
 }
+
+#[test]
+fn automatic_issue_and_review_managers_preserve_forge_defaults() {
+    let mut environment = AgentEnvironment {
+        sources: ["github", "gitlab", "local-issues"]
+            .map(|id| Manifest {
+                id: id.into(),
+                ..Default::default()
+            })
+            .into(),
+        ..Default::default()
+    };
+    assert!(environment.issue_source_enabled("github"));
+    assert!(environment.issue_source_enabled("gitlab"));
+    assert!(!environment.issue_source_enabled("local-issues"));
+    assert_eq!(environment.review_destination("github"), "github");
+    assert_eq!(environment.review_destination("gitlab"), "gitlab");
+    environment.issue_manager = "local-issues".into();
+    assert!(environment.issue_source_enabled("local-issues"));
+    assert!(!environment.issue_source_enabled("github"));
+    assert_eq!(environment.review_destination("local-issues"), "none");
+    environment.review_manager = "gitlab".into();
+    assert_eq!(environment.review_destination("local-issues"), "gitlab");
+}

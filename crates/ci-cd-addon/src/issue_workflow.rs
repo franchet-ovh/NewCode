@@ -91,7 +91,9 @@ impl App {
                     None,
                 ),
             );
-            if let Err(error) = self.add_issue_label(host, &repo, number, "ai:running") {
+            if let Err(error) =
+                self.add_issue_label(host, &repo, number, crate::workflow_labels::RUNNING)
+            {
                 eprintln!(
                     "WARN Could not label the running job {}: {error}",
                     job.request.key
@@ -238,7 +240,10 @@ impl App {
         }
         let issue = self.issue(host, repo, number)?;
         let current_labels = issue.labels.ok_or("Invalid issue labels response")?;
-        for (label, wanted) in [("ai:running", labels.running), ("ai:asking", labels.asking)] {
+        for (label, wanted) in [
+            (crate::workflow_labels::RUNNING, labels.running),
+            (crate::workflow_labels::ASKING, labels.asking),
+        ] {
             let present = current_labels
                 .iter()
                 .any(|entry| entry.name.eq_ignore_ascii_case(label));

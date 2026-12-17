@@ -40,10 +40,22 @@ impl Queue {
     }
 
     pub fn poll(&mut self, request: impl Fn(Service) -> Receiver<ServiceReply>) -> bool {
+        self.poll_with_interval(REFRESH_INTERVAL, request)
+    }
+
+    pub fn poll_with_interval(
+        &mut self,
+        interval: Duration,
+        request: impl Fn(Service) -> Receiver<ServiceReply>,
+    ) -> bool {
         let now = Instant::now();
         let mut refreshed = false;
-        if self.scan.is_none() && self.next_refresh.is_none_or(|due| now >= due) {
-            self.next_refresh = Some(now + REFRESH_INTERVAL);
+        if self.scan.is_none()
+            && self.preparing.is_none()
+            && self.prepared.is_none()
+            && self.next_refresh.is_none_or(|due| now >= due)
+        {
+            self.next_refresh = Some(now + interval);
             self.current = false;
             self.preparing = None;
             self.prepared = None;
@@ -97,7 +109,22 @@ impl Queue {
             match receive(receiver, |text| {
                 serde_json::from_str::<Option<AgentRequest>>(text)
             })? {
-                Ok(Some(request)) => self.prepared = Some(request),
+                Ok(Some(request)) => {
+                    if owner == "local-issues"
+                        && request.metadata["phase"] == "implementation"
+                        && request.remote.is_empty()
+                        && let Some(provider) = request.metadata["review_manager"]
+                            .as_str()
+                            .and_then(focus_addon_sdk::ReviewProvider::from_id)
+                    {
+                        self.preparing = Some(request_service(Service::PrepareLocalReview {
+                            provider,
+                            request,
+                        }));
+                        return None;
+                    }
+                    self.prepared = Some(request);
+                }
                 Ok(None) => {
                     self.pending.pop_front();
                 }

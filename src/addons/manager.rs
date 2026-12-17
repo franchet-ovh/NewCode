@@ -1029,6 +1029,8 @@ impl Addons {
             .as_str()
             .unwrap_or_default()
             .to_owned();
+        let manager_choices = ["issue_manager", "review_manager"]
+            .map(|key| agents.seed[key].as_str().unwrap_or_default().to_owned());
         let mut selected = current.clone();
         let saved_limit = self.max_parallel_agent_tasks().map_or(1, |n| n.get());
         let (generation, task_limit) = self
@@ -1061,6 +1063,73 @@ impl Addons {
                         addon: "agents".into(),
                         values: BTreeMap::from([("max_parallel_tasks".into(), task_limit.clone())]),
                     });
+                }
+            });
+            ui.add_enabled_ui(!self.manager_busy(), |ui| {
+                for ((key, label, options), current) in [
+                    (
+                        "issue_manager",
+                        "Issue manager",
+                        &[
+                            ("", "Automatic"),
+                            ("local-issues", "Local Issues"),
+                            ("github", "GitHub"),
+                            ("gitlab", "GitLab"),
+                        ][..],
+                    ),
+                    (
+                        "review_manager",
+                        "PR/MR manager",
+                        &[
+                            ("", "Automatic"),
+                            ("github", "GitHub"),
+                            ("gitlab", "GitLab"),
+                            ("none", "None"),
+                        ][..],
+                    ),
+                ]
+                .into_iter()
+                .zip(&manager_choices)
+                {
+                    let current = current.as_str();
+                    let mut selected = current;
+                    egui::ComboBox::from_label(label)
+                        .selected_text(
+                            options
+                                .iter()
+                                .find(|(id, _)| *id == current)
+                                .map_or(current, |(_, name)| *name),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (id, name) in options {
+                                let available = id.is_empty()
+                                    || *id == "none"
+                                    || self.entries.iter().any(|entry| {
+                                        entry.manifest.id == *id
+                                            && entry.enabled
+                                            && entry.error.is_none()
+                                    });
+                                ui.add_enabled_ui(available, |ui| {
+                                    ui.selectable_value(&mut selected, id, *name)
+                                });
+                            }
+                        });
+                    if selected != current {
+                        self.manager.settings_update = Some(settings::SettingsUpdate {
+                            addon: "agents".into(),
+                            values: BTreeMap::from([(key.into(), selected.into())]),
+                        });
+                    }
+                    if !current.is_empty()
+                        && current != "none"
+                        && !self.entries.iter().any(|entry| {
+                            entry.manifest.id == current && entry.enabled && entry.error.is_none()
+                        })
+                    {
+                        ui.label(format!(
+                            "{label} is unavailable. Enable {current} or change the selection."
+                        ));
+                    }
                 }
             });
             ui.strong("IA Harness");

@@ -192,6 +192,7 @@ struct LeasedHead<'a> {
     expected: &'a str,
     url: &'a str,
     before_merge: bool,
+    new_review: bool,
 }
 
 fn publish_branch(
@@ -237,10 +238,11 @@ fn publish_branch(
     let url = remote_url(workspace, None, remote)?;
     let push_url = push_url(manifest, workspace, None, remote)?;
     if let Some(lease) = &lease
-        && (lease.url != push_url || !valid_oid(lease.expected))
+        && (lease.url != push_url || !lease.new_review && !valid_oid(lease.expected))
     {
         return Err("PR push destination or expected head is invalid".into());
     }
+    let original_head = git(workspace, None, &["rev-parse", "HEAD"])?;
     let base_commit = fetch_commit(
         manifest,
         workspace,
@@ -249,9 +251,10 @@ fn publish_branch(
         &base_ref,
     )
     .map_err(|error| format!("Could not fetch {remote}/{base}: {error}"))?;
-    let original_head = git(workspace, None, &["rev-parse", "HEAD"])?;
     let mut args = vec!["-c", "rebase.updateRefs=false", "rebase", "--no-autostash"];
-    if let Some(lease) = &lease {
+    if let Some(lease) = &lease
+        && !lease.new_review
+    {
         if lease.before_merge {
             if original_head.trim() != lease.expected {
                 return Err("Local branch no longer matches the tracked PR head".into());
@@ -335,6 +338,9 @@ fn publish_branch(
     }
     if let Some(lease) = lease {
         let head = git(workspace, None, &["rev-parse", "HEAD"])?;
+        if lease.new_review {
+            return Ok(head.trim().into());
+        }
         if let Err(error) = push_leased(
             manifest,
             workspace,
@@ -603,6 +609,77 @@ pub(in crate::addons) fn execute_for_branch(
                         expected: &expected,
                         url: &url,
                         before_merge,
+                        new_review: false,
+                    }),
+                    &mut conflict,
+                )
+            }
+            GitOperation::PublishLocalReview {
+                remote,
+                branch,
+                base,
+                url,
+                expected,
+            } => {
+                if !matches!(manifest.id.as_str(), "github" | "gitlab")
+                    || expected_branch != Some(branch.as_str())
+                    || fingerprint.is_none()
+                    || runtime.is_some()
+                    || branch == base
+                    || url != push_url(manifest, workspace, None, &remote)?
+                {
+                    return Err("Local issue review requires a validated agent worktree and recorded destination".into());
+                }
+                if let Some(expected) = expected {
+                    let head = git(workspace, None, &["rev-parse", "HEAD"])?;
+                    if head.trim() != expected
+                        || !valid_oid(&expected)
+                        || !git(
+                            workspace,
+                            None,
+                            &["status", "--porcelain", "--untracked-files=all"],
+                        )?
+                        .trim()
+                        .is_empty()
+                    {
+                        return Err("The branch changed after review preparation".into());
+                    }
+                    let reference = format!("refs/heads/{branch}");
+                    let remote_head = authenticated_git(
+                        manifest,
+                        workspace,
+                        None,
+                        &[
+                            "ls-remote".into(),
+                            "--refs".into(),
+                            "--".into(),
+                            url.clone(),
+                            reference.clone(),
+                        ],
+                        &url,
+                    )?;
+                    if remote_head.trim() == format!("{expected}\t{reference}") {
+                        return Ok(expected);
+                    }
+                    if !remote_head.trim().is_empty() {
+                        return Err(
+                            "The remote branch has a different head; publication stopped".into(),
+                        );
+                    }
+                    push_leased(manifest, workspace, &url, &branch, "", &expected)?;
+                    return Ok(expected);
+                }
+                publish_branch(
+                    manifest,
+                    workspace,
+                    &remote,
+                    &branch,
+                    &base,
+                    Some(LeasedHead {
+                        expected: "",
+                        url: &url,
+                        before_merge: false,
+                        new_review: true,
                     }),
                     &mut conflict,
                 )

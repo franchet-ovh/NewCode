@@ -1957,6 +1957,20 @@
       ]
     },
     {
+      "id": "local-issues",
+      "path": "addons/local-issues",
+      "versions": [
+        {
+          "version": "0.8.6",
+          "release": "addon_local-issues_0.8.6",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.8.0, <0.9.0",
+          "packages": []
+        }
+      ]
+    },
+    {
       "id": "lsp-python",
       "path": "addons/lsp-python",
       "versions": [

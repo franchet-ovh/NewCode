@@ -301,3 +301,72 @@ fn draft_starter_is_removed_and_rebases_are_leased() {
     let current = publish(&reply.output, true);
     assert!(current.ok && current.output.is_empty());
 }
+
+#[test]
+fn local_review_prepares_before_push_and_reconciles_the_recorded_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let remote = dir.path().join("remote.git");
+    std::fs::create_dir(&repo).unwrap();
+    let command = |args: &[&str]| git(&repo, None, args).unwrap().trim().to_owned();
+    command(&["init", "-b", "main"]);
+    command(&["config", "user.name", "Agent test"]);
+    command(&["config", "user.email", "agent@example.test"]);
+    command(&["commit", "--allow-empty", "-m", "base"]);
+    let base = command(&["rev-parse", "HEAD"]);
+    let url = remote.to_str().unwrap();
+    command(&["clone", "--bare", ".", url]);
+    command(&["remote", "add", "origin", url]);
+    command(&["switch", "-c", "local-issue"]);
+    std::fs::write(repo.join("change"), "verified").unwrap();
+    command(&["add", "."]);
+    command(&["commit", "-m", "implement local issue"]);
+
+    let manifest = Manifest {
+        id: "github".into(),
+        ..Default::default()
+    };
+    let run = |expected| {
+        let fingerprint = focus_addon_support::agent::worktree_fingerprint(&repo).unwrap();
+        execute_for_branch(
+            &manifest,
+            &repo,
+            None,
+            GitOperation::PublishLocalReview {
+                remote: "origin".into(),
+                branch: "local-issue".into(),
+                base: "main".into(),
+                url: url.into(),
+                expected,
+            },
+            Some("local-issue"),
+            Some(&fingerprint),
+        )
+    };
+    let branch = "refs/heads/local-issue";
+    let prepared = run(None);
+    assert!(prepared.ok, "{}", prepared.output);
+    let head = prepared.output;
+    assert_eq!(head, command(&["rev-parse", "HEAD"]));
+    assert!(git(&remote, None, &["rev-parse", "--verify", branch]).is_err());
+
+    // Simulate retrying after the branch reached the forge.
+    git(
+        &remote,
+        None,
+        &[
+            "fetch",
+            "--",
+            repo.to_str().unwrap(),
+            &format!("{branch}:{branch}"),
+        ],
+    )
+    .unwrap();
+    assert!(run(Some(head.clone())).ok);
+    git(&remote, None, &["update-ref", branch, &base]).unwrap();
+    assert!(!run(Some(head)).ok);
+    assert_eq!(
+        git(&remote, None, &["rev-parse", branch]).unwrap().trim(),
+        base
+    );
+}
