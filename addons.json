@@ -3536,7 +3536,15 @@
           "status": "planned",
           "protocol": 1,
           "editor_version_req": ">=0.8.0, <0.9.0",
-          "packages": []
+          "packages": [],
+          "expected_targets": [
+            "aarch64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-unknown-linux-musl",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl"
+          ]
         },
         {
           "version": "0.8.5",
