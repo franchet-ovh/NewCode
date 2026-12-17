@@ -13,16 +13,30 @@ import publish_addon as publisher
 
 
 class AddonReleaseTests(unittest.TestCase):
+    def test_darwin_packaging_signs_binaries_and_runs_validator_for_the_linux_host(self):
+        target = 'aarch64-apple-darwin'
+        host = 'aarch64-unknown-linux-gnu'
+        manifest = {'executable': 'program', 'version': '1.0.0'}
+        with patch.object(publisher, 'check', return_value=(manifest, {})), \
+             patch('package.verify_binary'), patch('package.verify_adhoc') as verify, \
+             patch.object(publisher, 'package_addons', return_value={'schema': 2}) as package, \
+             patch.object(publisher.subprocess, 'check_output', return_value=f'host: {host}\n'), \
+             patch.object(publisher.subprocess, 'run') as command:
+            publisher.package('fixture', 'addon_fixture_1.0.0', target)
+            commands = [call.args[0] for call in command.call_args_list]
+            self.assertEqual(commands[0][:2], ['rcodesign', 'sign'])
+            verify.assert_called_once()
+            self.assertEqual(commands[1][-2:], ['--target', host])
+            self.assertEqual(commands[2], [str(publisher.ROOT / 'target' / host / 'debug/examples/validate-catalog')])
+            self.assertEqual(package.call_args.kwargs['inspector'], publisher.ROOT / 'target' / host / 'debug/examples/inspect-addon')
+
     def test_workspace_releases_require_native_and_portable_packages(self):
         self.assertEqual(set(release_targets({'execution': 'workspace'})), set(NATIVE_ADDON_TARGETS + CONTAINER_TARGETS))
         self.assertEqual(release_targets({}), NATIVE_ADDON_TARGETS)
         matrix = build_matrix({'execution': 'workspace'})['include']
         self.assertEqual(len(matrix), 6)
         for item in matrix:
-            if item['target'] in MACOS_TARGETS:
-                self.assertEqual(item['runner'], 'macos-15' if item['target'].startswith('aarch64') else 'macos-15-intel')
-            else:
-                self.assertEqual(item['runner'], 'ubuntu-24.04-arm' if item['target'].startswith('aarch64') else 'ubuntu-24.04')
+            self.assertEqual(item['runner'], 'ubuntu-24.04-arm' if item['target'].startswith('aarch64') else 'ubuntu-24.04')
         self.assertEqual(len(build_matrix({})['include']), 4)
 
     def test_editor_bounds_preserve_omitted_end_and_validate_ranges(self):

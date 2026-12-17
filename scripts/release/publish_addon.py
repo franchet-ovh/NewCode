@@ -61,7 +61,7 @@ def fingerprint(addon, sha):
         if selected == previous:
             break
     inputs = [str(available[k].parent.relative_to(ROOT)) for k in sorted(selected)]
-    inputs += ['scripts/addons.py', 'scripts/release', 'LICENSE', 'THIRD_PARTY_NOTICES.txt', '.github/actions/component-checks', 'scripts/ci/changes.py', 'scripts/ci/run_bounded.py', '.github/workflows/test.yml', '.github/workflows/component-checks.yml', '.github/workflows/platform-publish.yml']
+    inputs += ['scripts/addons.py', 'scripts/install-zig.py', 'scripts/safe_archive.py', 'scripts/release', 'LICENSE', 'THIRD_PARTY_NOTICES.txt', '.github/actions/component-checks', 'scripts/ci', '.github/workflows/test.yml', '.github/workflows/component-checks.yml', '.github/workflows/platform-publish.yml']
     tree = subprocess.check_output(['git', 'ls-tree', '-r', sha, '--', *inputs], cwd=ROOT)
     # README edits do not change addon executables or release assets.
     tree = b'\n'.join(line for line in tree.splitlines() if not line.endswith(b'.md'))
@@ -120,13 +120,23 @@ def finalize(addon, tag, directory):
 
 def package(addon, tag, target):
     """Verify and package one tested addon target."""
-    from package import verify_binary
+    from package import verify_adhoc, verify_binary
     manifest, _ = check(addon, tag)
     directory = ROOT / 'target' / target / 'release'
-    verify_binary(directory / 'addons' / addon / manifest['executable'], target,
+    executable = directory / 'addons' / addon / manifest['executable']
+    if target.endswith('-apple-darwin'):
+        subprocess.run(['rcodesign', 'sign', str(executable)], check=True)
+        verify_adhoc(executable)
+    verify_binary(executable, target,
                   Path(manifest['executable']).name, manifest['version'])
-    catalog = package_addons(directory, ROOT / 'dist', tag, target, ROOT, [addon])
-    subprocess.run(['cargo', 'run', '--quiet', '--locked', '--manifest-path',
-                    str(ROOT / 'crates/addon-sdk/Cargo.toml'), '--example', 'validate-catalog',
-                    '--target-dir', str(ROOT / 'target'), '--target', target],
+    # Cargo runs publisher tools on Linux even when the release is Mach-O.
+    host = next(line.split(': ', 1)[1] for line in subprocess.check_output(
+        ['rustc', '-vV'], text=True).splitlines() if line.startswith('host: '))
+    sdk = str(ROOT / 'crates/addon-sdk/Cargo.toml')
+    subprocess.run(['cargo', 'build', '--locked', '--manifest-path', sdk, '--examples',
+                    '--target-dir', str(ROOT / 'target'), '--target', host], check=True, cwd=ROOT)
+    tools = ROOT / 'target' / host / 'debug/examples'
+    catalog = package_addons(directory, ROOT / 'dist', tag, target, ROOT, [addon],
+                             inspector=tools / 'inspect-addon')
+    subprocess.run([str(tools / 'validate-catalog')],
                    input=json.dumps(catalog), text=True, check=True, cwd=ROOT)

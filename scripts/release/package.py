@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Package a native release build; never include workspace data or credentials."""
+"""Package Linux and cross-built Darwin releases without workspace data."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 from prepare_version import validate_versions
 from addon_release import TARGETS, RELEASE_TARGETS, MACOS_TARGETS, safe_tag
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from safe_archive import extract
 
 
 def asset_name(tag, target):
@@ -22,6 +28,47 @@ def asset_name(tag, target):
 
 def run(*args, **kwargs):
     return subprocess.check_output(args, text=True, **kwargs).strip()
+
+
+def macos_tool(name):
+    for candidate in (f'llvm-{name}', name):
+        if executable := shutil.which(candidate):
+            return executable
+    for executable in sorted(Path('/usr/local/osxcross/target/bin').glob(f'*-{name}')):
+        if executable.is_file() and os.access(executable, os.X_OK):
+            return str(executable)
+    raise RuntimeError(f'Missing Mach-O inspection tool: {name}')
+
+
+def macos_minimum(headers):
+    versions = []
+    for command in headers.split('Load command'):
+        if re.search(r'\bcmd LC_BUILD_VERSION\b', command):
+            match = re.search(r'\bminos (\d+(?:\.\d+)*)', command)
+        elif re.search(r'\bcmd LC_VERSION_MIN_MACOSX\b', command):
+            match = re.search(r'\bversion (\d+(?:\.\d+)*)', command)
+        else:
+            continue
+        if match:
+            versions.append(tuple(map(int, match[1].split('.'))))
+    if not versions:
+        raise RuntimeError('Missing macOS deployment target in Mach-O executable')
+    return max(versions)
+
+
+def verify_adhoc(binary):
+    try:
+        run('rcodesign', 'verify', str(binary), stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as error:
+        # Pinned rcodesign 0.29.0 checks code pages and internal slots even when
+        # its CMS parser reports this error for a certificate-free signature.
+        # Accept ONLY that one expected diagnostic, never additional problems.
+        # https://github.com/indygreg/apple-platform-rs/blob/apple-codesign/0.29.0/apple-codesign/src/verify.rs
+        if error.returncode != 1 or (error.output or '').strip() != 'CMS error: missing further values (at position 0)':
+            print(error.output or '', file=sys.stderr)
+            if error.stderr:
+                print(error.stderr, file=sys.stderr)
+            raise
 
 
 def verify_binary(binary, target, name="focus-editor", expected_version=None):
@@ -48,15 +95,22 @@ def verify_binary(binary, target, name="focus-editor", expected_version=None):
         if "INTERP" in run("readelf", "-l", str(binary)) or "(NEEDED)" in run("readelf", "-d", str(binary)):
             raise RuntimeError("Container addon must be statically linked")
     else:
-        if run("lipo", "-archs", str(binary)) != architecture:
-            raise RuntimeError(f"Expected a native {architecture} Mach-O executable")
-        libraries = run("otool", "-L", str(binary))
+        if run(macos_tool('lipo'), "-archs", str(binary)) != architecture:
+            raise RuntimeError(f"Expected a thin {architecture} Mach-O executable")
+        libraries = run(macos_tool('otool'), "-L", str(binary))
         print(libraries)
         # No runner-local Homebrew or build-directory dependencies may ship.
         for line in libraries.splitlines()[1:]:
             dependency = line.strip().split(" (", 1)[0]
             if not dependency.startswith(("/usr/lib/", "/System/Library/")):
                 raise RuntimeError(f"Unbundled macOS dependency: {dependency}")
+        minimum = macos_minimum(run(macos_tool('otool'), '-l', str(binary)))
+        supported = tuple(map(int, os.environ.get('MACOSX_DEPLOYMENT_TARGET', '11.0').split('.')))
+        if (minimum + (0,) * 3)[:3] > (supported + (0,) * 3)[:3]:
+            raise RuntimeError('Mach-O executable exceeds the supported macOS deployment target')
+        if sys.platform != 'darwin':
+            print('Darwin executable statically checked; runtime smoke test requires macOS')
+            return
     version = run(str(binary), "--version")
     if not version.startswith(name + " ") or (expected_version is not None and version != f"{name} {expected_version}"):
         raise RuntimeError("Executable version smoke test failed")
@@ -81,7 +135,36 @@ def package_linux(binary, output, stage):
                 raise RuntimeError("Packaged executable lost its execute permission")
 
 
-def package_macos(binary, output, stage):
+def verify_macos_bundle(app, version, target):
+    contents = app / 'Contents'
+    with (contents / 'Info.plist').open('rb') as stream:
+        info = plistlib.load(stream)
+    if (info['CFBundleExecutable'] != 'focus-editor' or
+            info['CFBundleShortVersionString'] != version.split('-', 1)[0].split('+', 1)[0] or
+            info['LSMinimumSystemVersion'] != os.environ.get('MACOSX_DEPLOYMENT_TARGET', '11.0')):
+        raise RuntimeError('Packaged macOS bundle metadata differs from the release')
+    with (contents / '_CodeSignature/CodeResources').open('rb') as stream:
+        seals = plistlib.load(stream)
+    if not isinstance(seals.get('files2'), dict) or not seals['files2']:
+        raise RuntimeError('Missing macOS resource seals')
+    for relative, seal in seals['files2'].items():
+        resource = contents / relative
+        if not resource.resolve().is_relative_to(contents.resolve()) or resource.is_symlink():
+            raise RuntimeError('Invalid macOS sealed resource path')
+        if isinstance(seal, dict):
+            for key, algorithm in (('hash', 'sha1'), ('hash2', 'sha256')):
+                if key in seal and hashlib.new(algorithm, resource.read_bytes()).digest() != seal[key]:
+                    raise RuntimeError('macOS resource seal mismatch')
+    for name in ('focus-editor', 'focus-editor-server'):
+        executable = contents / 'MacOS' / name
+        if not executable.is_file() or executable.is_symlink() or not executable.stat().st_mode & 0o111:
+            raise RuntimeError('Packaged macOS executable is missing or not executable')
+        verify_binary(executable, target, name, version)
+        # rcodesign verifies Mach-O code hashes on Linux, not Gatekeeper policy.
+        verify_adhoc(executable)
+
+
+def package_macos(binary, output, stage, target):
     metadata = json.loads(run("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"))
     version = next(p["version"] for p in metadata["packages"] if p["name"] == "focus-editor")
     app = stage / "Focus Editor.app"
@@ -107,10 +190,9 @@ def package_macos(binary, output, stage):
             "LSMinimumSystemVersion": os.environ.get("MACOSX_DEPLOYMENT_TARGET", "11.0"),
             "NSHighResolutionCapable": True,
         }, stream)
-    run("plutil", "-lint", str(contents / "Info.plist"))
-    run("codesign", "--force", "--sign", "-", str(contents / "MacOS/focus-editor-server"))
-    run("codesign", "--force", "--sign", "-", str(app))
-    run("codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app))
+    # rcodesign recursively ad-hoc signs the app and both nested executables.
+    run('rcodesign', 'sign', str(app))
+    verify_macos_bundle(app, version, target)
     shutil.copy2(Path(__file__).with_name("INSTALL-macos.txt"), stage / "INSTALL.txt")
     shutil.copy2("LICENSE", stage / "LICENSE")
     shutil.copy2("THIRD_PARTY_NOTICES.txt", stage / "THIRD_PARTY_NOTICES.txt")
@@ -121,12 +203,9 @@ def package_macos(binary, output, stage):
             archive.add(stage / name, arcname=name)
     with tempfile.TemporaryDirectory(prefix="focus-release-smoke-") as extracted:
         with tarfile.open(output) as archive:
-            archive.extractall(extracted, filter="data")
+            extract(archive, extracted)
         app = Path(extracted) / "Focus Editor.app"
-        run("codesign", "--verify", "--deep", "--strict", str(app))
-        for name in ("focus-editor", "focus-editor-server"):
-            if run(str(app / "Contents/MacOS" / name), "--version") != f"{name} {version}":
-                raise RuntimeError(f"Packaged {name} version smoke test failed")
+        verify_macos_bundle(app, version, target)
 
 
 def main():
@@ -145,7 +224,7 @@ def main():
         stage = Path(temporary) / "payload"
         stage.mkdir()
         if args.target.endswith("apple-darwin"):
-            package_macos(binary, output, stage)
+            package_macos(binary, output, stage, args.target)
         else:
             package_linux(binary, output, stage)
     print(f"Verified release asset: {output.name}")

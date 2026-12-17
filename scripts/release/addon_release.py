@@ -36,8 +36,8 @@ def build_matrix(manifest):
         'aarch64-unknown-linux-gnu': 'ubuntu-24.04-arm',
         'x86_64-unknown-linux-musl': 'ubuntu-24.04',
         'aarch64-unknown-linux-musl': 'ubuntu-24.04-arm',
-        'x86_64-apple-darwin': 'macos-15-intel',
-        'aarch64-apple-darwin': 'macos-15',
+        'x86_64-apple-darwin': 'ubuntu-24.04',
+        'aarch64-apple-darwin': 'ubuntu-24.04-arm',
     }
     return {'include': [dict(runner=runners[target], target=target) for target in release_targets(manifest)]}
 
@@ -125,7 +125,7 @@ def embedded_only(requirement):
     return False
 
 
-def package_addons(binary_directory, destination, tag, target, root=Path("."), selected=None):
+def package_addons(binary_directory, destination, tag, target, root=Path("."), selected=None, inspector=None):
     destination.mkdir(parents=True, exist_ok=True)
     packages = []
     for _, definition in manifests(root):
@@ -150,7 +150,8 @@ def package_addons(binary_directory, destination, tag, target, root=Path("."), s
             executable = source / manifest["executable"]
             if len(Path(manifest["executable"]).parts) != 1:
                 raise ValueError("An embedded-only addon must place its executable in the package root")
-            info = json.loads(subprocess.check_output([str(executable), "--info"], timeout=10))
+            command = [str(inspector), str(executable)] if inspector else [str(executable), "--info"]
+            info = json.loads(subprocess.check_output(command, timeout=10))
             if info.get("schema") != 1 or info.get("manifest") != manifest:
                 raise ValueError("Embedded addon metadata does not match the staged manifest")
             names.remove("addon.toml")

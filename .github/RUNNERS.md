@@ -1,31 +1,34 @@
 # Workflow runners
 
-Component checks and releases use native GitHub-hosted runners:
+All component jobs use Linux runners with the pinned public
+`joseluisq/rust-linux-darwin-builder` image:
 
-| Target | Runner |
-| --- | --- |
-| Linux amd64 (GNU and musl) | `ubuntu-24.04` |
-| Linux arm64 (GNU and musl) | `ubuntu-24.04-arm` |
-| macOS Intel | `macos-15-intel` |
-| macOS Apple Silicon | `macos-15` |
+| Target | Runner | Tests |
+| --- | --- | --- |
+| Linux amd64 (GNU and musl) | `ubuntu-24.04` | Execute natively |
+| Linux arm64 (GNU and musl) | `ubuntu-24.04-arm` | Execute natively |
+| macOS Intel | `ubuntu-24.04` | Cross-compile only |
+| macOS Apple Silicon | `ubuntu-24.04-arm` | Cross-compile only |
 
-`scripts/release/addon_release.py` defines the component build matrix. The
-`component-checks` composite action shares project selection, toolchain setup,
-formatting, Clippy, tests, and release builds. It rejects a runner whose native
-Rust host differs from the requested target. macOS tests and release builds
-retain bounded execution and upload hang diagnostics and build timings.
+`scripts/release/addon_release.py` defines the component build matrix.
+`scripts/ci/image.py` pins the multi-architecture Bookworm-based image by digest
+and the repository Rust version. The image's bundled Rust is upgraded during
+setup. The `component-checks` action preserves upstream linker configuration,
+installs project dependencies and pinned Zig, and rejects mismatched CPU hosts.
+Explicit host targets keep packaging tools executable on Linux despite the
+image's default musl target and Darwin cross-compilation settings.
 
-Linux component jobs reuse the recipe-versioned, multi-architecture GHCR image
-defined in `ci/Dockerfile`. `scripts/ci/image.py` resolves the matching public
-image to an immutable digest; unavailable images fall back to ordinary setup.
-`ci-image.yml` publishes the image only from main, after native GNU and musl
-smoke checks pass on both architectures. Docker integration smoke tests run
-directly on the host runners.
+There are no macOS runners or repository CI image publication jobs. Darwin
+compilation, static checks, Linux ad-hoc signing, and packaging must succeed
+before that architecture can publish. Runtime macOS tests and Apple's signature
+verification are not performed. Linux GNU and musl tests execute natively;
+Docker integration smoke tests stay on host runners for correct bind mounts.
 
-The `git-workspace` composite action trusts only the current `GITHUB_WORKSPACE`
-checkout and verifies repository discovery. Action and shell containers can use
-different users and home directories, so checkout's temporary Git configuration
-may not cover later shell steps.
+The `git-workspace` action trusts only the current `GITHUB_WORKSPACE` checkout.
+Builder jobs explicitly set `CARGO_HOME=/root/.cargo` and
+`RUSTUP_HOME=/root/.rustup`; GitHub action containers may use another `HOME`.
+Caches include the builder/toolchain setup, component, target, and profile.
+Bounded phases upload process diagnostics and build timing reports on failure.
 
 Workflow edits take effect after being merged; rerunning an older workflow does
-not update its runner selection.
+not update its runner selection or image pin.

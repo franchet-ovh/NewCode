@@ -10,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 from urllib.request import urlopen
+from safe_archive import extract
 
 VERSION = "0.15.2"
 
@@ -36,7 +37,7 @@ def install_zig(destination):
         extracted = Path(temporary) / "unpacked"
         extracted.mkdir()
         with tarfile.open(package) as tar:
-            tar.extractall(extracted, filter="data")
+            extract(tar, extracted)
         (toolchain,) = extracted.iterdir()
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(toolchain, destination, dirs_exist_ok=True)
