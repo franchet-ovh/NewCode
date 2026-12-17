@@ -14,6 +14,10 @@ on:
       artifact-target:
         type: string
         required: true
+    secrets:
+      RELEASE_APP_PRIVATE_KEY:
+        description: Release App key for addon index updates; may also come from the release-version environment
+        required: false
 permissions:
   contents: write
 jobs:
