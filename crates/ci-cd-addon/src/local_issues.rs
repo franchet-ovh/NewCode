@@ -14,6 +14,7 @@ use std::{
 };
 
 pub const ID: &str = "local-issues";
+pub const VERIFIED: &str = "ai:verified";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Issue {
@@ -171,11 +172,14 @@ pub fn labels(environment: &AgentEnvironment) -> BTreeSet<String> {
 
 pub fn save(
     workspace: &Path,
-    draft: Issue,
+    mut draft: Issue,
     environment: &AgentEnvironment,
 ) -> Result<Issue, String> {
     if draft.title.trim().is_empty() || draft.description.trim().is_empty() {
         return Err("Enter a title and description".into());
+    }
+    if draft.id != 0 {
+        draft.labels.remove(VERIFIED);
     }
     if !draft.labels.is_subset(&labels(environment)) {
         return Err("Remove labels unavailable for the selected harness or PR/MR manager".into());
@@ -208,7 +212,7 @@ pub fn save(
                 .ok_or("This issue no longer exists")?;
             if issue.revision != draft.revision {
                 return Err(
-                    "This issue changed while you were editing. Reload it before saving.".into(),
+                    "This issue changed while you were editing. Cancel and reopen it to edit the latest version.".into(),
                 );
             }
             issue.revision = issue
@@ -217,6 +221,9 @@ pub fn save(
                 .ok_or("Issue revision is exhausted")?;
             issue.title = draft.title;
             issue.description = draft.description;
+            if issue.labels.contains(VERIFIED) {
+                draft.labels.insert(VERIFIED.into());
+            }
             issue.labels = draft.labels;
             Ok(issue.clone())
         }
@@ -475,15 +482,18 @@ pub fn save_result(
                 selection.reasoning.as_deref().unwrap_or("default")
             ));
             issue.plan = Some(result.clone());
-        } else if record.request.metadata["review_manager"] == "none" {
-            issue.worktree = Some(record.worktree.clone());
         } else {
-            issue.review_url = Some(
-                record
-                    .pr_url
-                    .clone()
-                    .ok_or("Missing published review URL")?,
-            );
+            if record.request.metadata["review_manager"] == "none" {
+                issue.worktree = Some(record.worktree.clone());
+            } else {
+                issue.review_url = Some(
+                    record
+                        .pr_url
+                        .clone()
+                        .ok_or("Missing published review URL")?,
+                );
+            }
+            issue.labels.insert(VERIFIED.into());
         }
         issue.revision = issue
             .revision

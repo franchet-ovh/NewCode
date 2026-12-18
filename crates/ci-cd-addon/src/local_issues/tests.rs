@@ -84,7 +84,7 @@ fn malformed_json_is_preserved_and_labels_are_validated() {
     assert!(save(workspace, draft("Issue"), &environment()).is_err());
     assert_eq!(fs::read_to_string(&file).unwrap(), "{ broken");
     fs::remove_file(file).unwrap();
-    for label in ["ai:model:unknown", "bug", "ai:fix_tests"] {
+    for label in ["ai:model:unknown", "bug", "ai:fix_tests", VERIFIED] {
         let mut issue = draft("Invalid label");
         issue.labels.insert(label.into());
         assert!(save(workspace, issue, &environment()).is_err());
@@ -192,6 +192,7 @@ fn saves_plan_and_records_local_handoff_idempotently() {
     save_result(workspace, &record, &env).unwrap();
     let mut issue = list(workspace).unwrap().pop().unwrap();
     assert_eq!(issue.revision, 2);
+    assert!(!issue.labels.contains(VERIFIED));
     assert_eq!(issue.plan.as_ref().unwrap().body, "Reviewed plan");
     assert!(issue.labels.contains("ai:model:model"));
     assert!(issue.labels.contains("ai:level:medium"));
@@ -206,7 +207,68 @@ fn saves_plan_and_records_local_handoff_idempotently() {
     save_result(workspace, &record, &env).unwrap();
     save_result(workspace, &record, &env).unwrap();
     let issue = list(workspace).unwrap().pop().unwrap();
+    assert_eq!(issue.revision, 4);
+    assert!(issue.labels.contains(VERIFIED));
+    assert!(issue.labels.contains(crate::workflow_labels::VALIDATED));
     assert_eq!(issue.worktree.as_deref(), Some(record.worktree.as_path()));
     assert!(issue.review_url.is_none());
     assert!(queue(workspace, &env).unwrap().is_empty());
+}
+
+#[test]
+fn forge_handoff_verifies_only_after_publication_and_rejects_stale_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path();
+    let mut env = environment();
+    env.review_manager = "github".into();
+    env.sources.push(Manifest {
+        id: "github".into(),
+        ..Default::default()
+    });
+    let mut issue = draft("Publish result");
+    issue.labels.extend(
+        [
+            "ai:validated",
+            "ai:model:model",
+            "ai:level:default",
+            "ai:automerge",
+        ]
+        .map(str::to_owned),
+    );
+    let issue = save(workspace, issue, &env).unwrap();
+    let request = queue(workspace, &env).unwrap().pop().unwrap();
+    let mut record = ready_record(workspace, request, None);
+    assert_eq!(
+        save_result(workspace, &record, &env).unwrap_err(),
+        "Missing published review URL"
+    );
+    let mut edit = list(workspace).unwrap().pop().unwrap();
+    assert_eq!(edit.revision, issue.revision);
+    assert!(!edit.labels.contains(VERIFIED));
+
+    edit.title = "Updated title".into();
+    let edit = save(workspace, edit, &env).unwrap();
+    let url = "https://example.com/pull/1";
+    record.pr_url = Some(url.into());
+    assert!(save_result(workspace, &record, &env).is_err());
+    let request = queue(workspace, &env).unwrap().pop().unwrap();
+    let mut record = ready_record(workspace, request, None);
+    record.pr_url = Some(url.into());
+    save_result(workspace, &record, &env).unwrap();
+    assert!(save(workspace, edit, &env).is_err());
+
+    let mut verified = list(workspace).unwrap().pop().unwrap();
+    assert_eq!(verified.review_url.as_deref(), Some(url));
+    assert!(verified.labels.contains(VERIFIED));
+    assert!(verified.labels.contains("ai:validated"));
+    assert!(verified.labels.contains("ai:automerge"));
+    verified.title = "Edited after handoff".into();
+    let mut saved = save(workspace, verified, &env).unwrap();
+    assert!(saved.labels.remove(VERIFIED));
+    assert!(
+        save(workspace, saved, &env)
+            .unwrap()
+            .labels
+            .contains(VERIFIED)
+    );
 }
