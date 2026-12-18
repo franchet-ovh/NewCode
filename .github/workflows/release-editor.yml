@@ -1,0 +1,107 @@
+name: Release editor
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Editor version increment
+        required: true
+        default: patch
+        type: choice
+        options: [patch, minor, major]
+permissions:
+  contents: read
+concurrency:
+  group: manual-editor-release
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: release-version
+    permissions:
+      actions: read
+      # Listing all releases, including drafts, requires push access.
+      contents: write
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      matrix: ${{ steps.source.outputs.matrix }}
+      image: ${{ steps.builder.outputs.image }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: builder
+        run: python3 scripts/ci/image.py resolve
+      - name: Look for source from an earlier attempt
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 scripts/release/manual_editor.py find-bundle
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        if: steps.previous.outputs.artifact-id != ''
+        with:
+          artifact-ids: ${{ steps.previous.outputs.artifact-id }}
+          github-token: ${{ github.token }}
+          path: release-source
+      - name: Prepare detached release commit
+        if: steps.previous.outputs.artifact-id == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BASE_SHA: ${{ github.sha }}
+          BUMP: ${{ inputs.bump }}
+        run: python3 scripts/release/manual_editor.py prepare
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: steps.previous.outputs.artifact-id == ''
+        with:
+          name: editor-release-source
+          path: release-source/editor.bundle
+          if-no-files-found: error
+          retention-days: 7
+      - name: Verify release source and select targets
+        id: source
+        env:
+          BASE_SHA: ${{ github.sha }}
+        run: python3 scripts/release/manual_editor.py restore
+  build:
+    needs: prepare
+    uses: ./.github/workflows/component-checks.yml
+    with:
+      source-sha: ${{ github.sha }}
+      source-bundle: editor-release-source
+      release-sha: ${{ needs.prepare.outputs.sha }}
+      matrix: ${{ needs.prepare.outputs.matrix }}
+      image: ${{ needs.prepare.outputs.image }}
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    environment: release-version
+    permissions:
+      contents: write
+    env:
+      BASE_SHA: ${{ github.sha }}
+      RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: editor-release-source
+          path: release-source
+      - name: Verify release checkout
+        run: python3 scripts/release/manual_editor.py restore
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: release-editor-*
+          path: dist
+      - name: Publish complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 scripts/release/manual_editor.py publish

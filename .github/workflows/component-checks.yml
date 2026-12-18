@@ -5,6 +5,12 @@ on:
       source-sha:
         type: string
         required: true
+      source-bundle:
+        type: string
+        required: false
+      release-sha:
+        type: string
+        required: false
       matrix:
         type: string
         required: true
@@ -38,6 +44,17 @@ jobs:
           persist-credentials: false
       - name: Configure workspace Git
         uses: ./.github/actions/git-workspace
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        if: inputs.source-bundle != ''
+        with:
+          name: ${{ inputs.source-bundle }}
+          path: release-source
+      - name: Restore and verify release source
+        if: inputs.source-bundle != ''
+        env:
+          BASE_SHA: ${{ inputs.source-sha }}
+          RELEASE_SHA: ${{ inputs.release-sha }}
+        run: python3 scripts/release/manual_editor.py restore
       - uses: ./.github/actions/component-checks
         with:
           builder: 'true'
