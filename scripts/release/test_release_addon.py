@@ -36,7 +36,8 @@ class ReleaseAddonTests(unittest.TestCase):
                 'status': 'reserved', 'packages': [],
             }]})
 
-    def invoke(self, args, answers=(), interactive=False, bad_file=None, failure=None, index=None):
+    def invoke(self, args, answers=(), interactive=False, bad_file=None, failure=None,
+               index=None, token='', release_pulls=()):
         blobs = []
         calls = []
         registry = copy.deepcopy(self.index if index is None else index)
@@ -63,11 +64,13 @@ class ReleaseAddonTests(unittest.TestCase):
             raise AssertionError(endpoint)
 
         with ExitStack() as stack:
+            stack.enter_context(patch.dict(cli.os.environ, {'GH_TOKEN': token}))
             stack.enter_context(patch.object(cli.shutil, 'which', return_value='/bin/gh'))
             stack.enter_context(patch.object(cli.sys.stdin, 'isatty', return_value=interactive))
             stack.enter_context(patch('builtins.input', side_effect=answers))
             stack.enter_context(patch.object(cli, 'remote', return_value=(registry, 'blob')))
-            query = stack.enter_context(patch.object(cli, 'gh', side_effect=['', SHA]))
+            query = stack.enter_context(patch.object(cli, 'gh', side_effect=[SHA] if token else ['', SHA]))
+            stack.enter_context(patch.object(cli, 'pages', side_effect=release_pulls))
             stack.enter_context(patch.object(cli, 'contents', side_effect=read))
             stack.enter_context(patch.object(cli, 'api', side_effect=api))
             out, err = io.StringIO(), io.StringIO()
@@ -112,6 +115,24 @@ class ReleaseAddonTests(unittest.TestCase):
             self.assertEqual(len(files), 16)
             for addon in ('codex', 'github', 'lsp-rust', 'lsp-python', 'opencode'):
                 self.assertEqual(tomllib.loads(files[f'addons/{addon}/addon.toml'])['version'], expected)
+
+    def test_dispatch_reuses_open_release_pr_for_selected_addon(self):
+        args = ['--repo', 'owner/repo', '--addon', 'github', '--patch', '--skip-open']
+        code, _, err, calls, _, query = self.invoke(args, token='installation-token', release_pulls=[[]])
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(calls[-1][0], 'pulls')
+        query.assert_called_once_with('api', 'repos/owner/repo/commits/main', '--jq', '.sha')
+
+        url = 'https://github.com/owner/repo/pull/123'
+        head = {'ref': 'release/addons-example', 'repo': {'full_name': 'owner/repo'}}
+        pulls = [[{'head': head, 'number': 122}], [{'head': head, 'number': 123, 'html_url': url}]]
+        other_addon = [{'filename': 'addons/codex/addon.toml'}, {'filename': 'addons.json'}]
+        selected_addon = [{'filename': 'addons/github/addon.toml'}]
+        code, out, err, calls, _, _ = self.invoke(args, token='installation-token',
+                                                 release_pulls=[pulls, [other_addon], [other_addon, selected_addon]])
+        self.assertEqual((code, err), (0, ''))
+        self.assertIn(url, out)
+        self.assertFalse(any(data is not None for _, data in calls))
 
     def test_invalid_batch_never_creates_remote_objects(self):
         for args in [

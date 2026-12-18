@@ -1,0 +1,47 @@
+name: Release addon
+on:
+  workflow_dispatch:
+    inputs:
+      addon:
+        description: Addon to release
+        required: true
+        type: choice
+        options: [agents, codex, github, gitlab, local-issues, lsp-python, lsp-rust, opencode]
+      bump:
+        description: Addon version increment
+        required: true
+        default: patch
+        type: choice
+        options: [patch, minor, major]
+permissions:
+  contents: read
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    concurrency:
+      group: manual-addon-release
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    environment: release-version
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Create release preparation App token
+        id: release-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Prepare addon release pull request
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          ADDON: ${{ inputs.addon }}
+          BUMP: ${{ inputs.bump }}
+        run: |
+          python3 scripts/release/release_addon.py --repo "$GH_REPO" --addon="$ADDON" "--$BUMP" --skip-open
