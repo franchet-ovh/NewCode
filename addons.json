@@ -4107,9 +4107,26 @@
       "path": "addons/opencode",
       "versions": [
         {
+          "version": "0.8.7",
+          "release": "addon_opencode_0.8.7",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.8.0, <0.9.0",
+          "packages": [],
+          "detached_source": "de327cfb52e6d435ca2263eaed219ce57a214caf",
+          "expected_targets": [
+            "aarch64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-unknown-linux-musl",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl"
+          ]
+        },
+        {
           "version": "0.8.6",
           "release": "addon_opencode_0.8.6",
-          "status": "planned",
+          "status": "reserved",
           "protocol": 1,
           "editor_version_req": ">=0.8.0, <0.9.0",
           "packages": [],
