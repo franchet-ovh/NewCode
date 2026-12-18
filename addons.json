@@ -2431,6 +2431,21 @@
       "path": "addons/local-issues",
       "versions": [
         {
+          "version": "0.8.10",
+          "release": "addon_local-issues_0.8.10",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.8.0, <0.9.0",
+          "packages": [],
+          "detached_source": "2231c3b674922778e7b65d710499ec708f6326fa",
+          "expected_targets": [
+            "aarch64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu"
+          ]
+        },
+        {
           "version": "0.8.9",
           "release": "addon_local-issues_0.8.9",
           "status": "published",
