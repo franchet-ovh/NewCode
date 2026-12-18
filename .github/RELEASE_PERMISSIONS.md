@@ -1,8 +1,16 @@
 # Release permissions
 
 `test.yml` tests affected components on pushes and pull requests. Only a main
-push that increases a committed editor or addon version can publish. Version
-preparation goes through a pull request; CI never commits source versions.
+push that increases a committed editor or addon version can publish through
+that workflow. Version preparation for main-push publication goes through a
+pull request.
+
+`release-editor.yml` accepts manual dispatches from main. Its preparation job
+uses `release-version` and job-scoped `contents: write` to enumerate draft
+releases. It saves the detached version commit as a workflow artifact. The
+read-only build jobs check and package that commit. After all four pass, the
+publish job uses the same environment and its own write token to push the
+version tag and publish the verified draft. The tag is the only ref written.
 
 Test jobs have read-only permissions. The cancellation job alone receives
 `actions: write` to stop superseded branch runs when a PR opens or their work

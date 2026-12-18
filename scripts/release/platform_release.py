@@ -68,8 +68,9 @@ def prepare(component, manifest, tag, directory, platform):
     return [directory / checksum] + [directory / name for name in sorted(expected)]
 
 
-def assets(repo, tag):
-    release = api(repo, f'releases/tags/{tag}')
+def assets(repo, tag, *, release_id=None):
+    endpoint = f'releases/tags/{tag}' if release_id is None else f'releases/{release_id}'
+    release = api(repo, endpoint)
     result = {}
     for item in release['assets']:
         if item['name'] in result:
@@ -83,15 +84,15 @@ def download(repo, tag, name, directory):
     return directory / name
 
 
-def upload(repo, tag, file):
+def upload(repo, tag, file, *, release_id=None):
     """Never clobber: another publisher/retry may already have stored these bytes."""
-    existing = assets(repo, tag).get(file.name)
+    existing = assets(repo, tag, release_id=release_id).get(file.name)
     if existing is None:
         try:
             gh('release', 'upload', tag, str(file), '--repo', repo)
             return
         except GitHubError:
-            existing = assets(repo, tag).get(file.name)
+            existing = assets(repo, tag, release_id=release_id).get(file.name)
             if existing is None:
                 raise
     if existing['size'] != file.stat().st_size:

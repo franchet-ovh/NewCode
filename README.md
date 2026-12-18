@@ -66,6 +66,10 @@ Each editor architecture publishes its own checksum file: `SHA256SUMS-linux-amd6
 
 Finder launches retain the inherited PATH and add `~/.local/bin`, `~/.opencode/bin`, `/opt/homebrew/bin`, and `/usr/local/bin` for external tools. Git, Docker, Codex, and OpenCode are separate installations; authenticate assistants with their CLI first. Run `focus-editor --version` (or the app's executable path with `--version`) to check the version without opening a window.
 
+In GitHub Actions, open **Release editor**, choose **Run workflow** from `main`, and select **patch** (the default), **minor**, or **major**. The workflow bumps above the highest stable editor version in the selected source, tags, or releases, including drafts. It checks and packages Linux amd64/arm64 and macOS Intel/Apple Silicon from one detached version commit. After all four builds pass, it tags that commit and publishes the draft once the four archives and all checksum files are present. The commit is available through its release tag and leaves `main` unchanged.
+
+If a build or publication fails, use **Re-run failed jobs** on the original Actions run within the seven-day artifact retention period. This reuses the saved source and successful build artifacts. Publication verifies existing uploads before continuing and stops on a conflicting tag or asset. Approve the `release-version` jobs if the repository requires environment review.
+
 To prepare an editor release PR, use Python 3.11+ and an authenticated GitHub CLI (`gh auth login`) with Contents and Pull requests write access:
 
 ```sh
