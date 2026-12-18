@@ -38,7 +38,10 @@ class ManualTests(unittest.TestCase):
             (source / 'Cargo.lock').write_text('[[package]]\n' + manifest.split('\n', 1)[1])
 
             def run_git(*args):
-                return subprocess.check_output(['git', *args], cwd=source, text=True).strip()
+                # Detached maintenance can still write pack files during fixture cleanup.
+                return subprocess.check_output(
+                    ['git', '-c', 'maintenance.auto=false', *args], cwd=source, text=True
+                ).strip()
 
             run_git('init', '-q')
             run_git('add', '.')
