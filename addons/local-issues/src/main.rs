@@ -2,7 +2,10 @@ use focus_addon_sdk::{
     AgentCall, AgentEnvironment, Context, GithubQueuePage, Service, ServiceReply,
 };
 use focus_addon_support::runner::{self, Panel};
-use focus_ci_cd_addon::local_issues::{self, Issue};
+use focus_ci_cd_addon::{
+    local_issues::{self, Issue, VERIFIED},
+    workflow_labels,
+};
 use std::{path::PathBuf, sync::mpsc};
 
 include!(concat!(env!("OUT_DIR"), "/addon_info.rs"));
@@ -13,8 +16,11 @@ struct App {
     environment: AgentEnvironment,
     issues: Vec<Issue>,
     draft: Option<Issue>,
+    original: Option<Issue>,
+    label_search: String,
+    pending_selection: Option<u64>,
     status: String,
-    saving: Option<mpsc::Receiver<Result<(), String>>>,
+    saving: Option<mpsc::Receiver<Result<Issue, String>>>,
 }
 
 impl App {
@@ -22,11 +28,185 @@ impl App {
         if let Some(workspace) = &self.workspace {
             match local_issues::list(workspace) {
                 Ok(issues) => {
-                    self.issues = issues;
+                    self.update_issues(issues);
                     self.status.clear();
                 }
                 Err(error) => self.status = error,
             }
+        }
+    }
+
+    fn update_issues(&mut self, issues: Vec<Issue>) {
+        if !self.dirty()
+            && let Some(draft) = &self.draft
+            && draft.id != 0
+        {
+            let refreshed = issues.iter().find(|issue| issue.id == draft.id).cloned();
+            if let Some(issue) = refreshed {
+                self.original = Some(issue.clone());
+                self.draft = Some(issue);
+            } else {
+                self.set_draft(None);
+            }
+        }
+        self.issues = issues;
+    }
+
+    fn dirty(&self) -> bool {
+        self.draft
+            .as_ref()
+            .zip(self.original.as_ref())
+            .is_some_and(|(draft, original)| {
+                draft.title != original.title
+                    || draft.description != original.description
+                    || draft.labels != original.labels
+            })
+    }
+
+    fn set_draft(&mut self, issue: Option<Issue>) {
+        self.original = issue.clone();
+        self.draft = issue;
+        self.label_search.clear();
+    }
+
+    fn select(&mut self, id: u64) {
+        let issue = if id == 0 {
+            Some(Issue::default())
+        } else {
+            self.issues.iter().find(|issue| issue.id == id).cloned()
+        };
+        self.set_draft(issue);
+        self.status.clear();
+    }
+
+    fn show_list(&mut self, ui: &mut egui::Ui, height: f32) {
+        egui::ScrollArea::vertical()
+            .id_salt("issue_list")
+            .max_height(height)
+            .min_scrolled_height(0.0)
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                let mut selected = None;
+                ui.add_enabled_ui(self.saving.is_none(), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("New issue").clicked() {
+                            selected = Some(0);
+                        }
+                        if ui.button("Refresh").clicked() {
+                            self.reload();
+                        }
+                    });
+                    if self.issues.is_empty() {
+                        ui.label("No local issues.");
+                    }
+                    for issue in &self.issues {
+                        let active = self
+                            .draft
+                            .as_ref()
+                            .is_some_and(|draft| draft.id == issue.id);
+                        if ui
+                            .selectable_label(active, format!("#{} {}", issue.id, issue.title))
+                            .clicked()
+                        {
+                            selected = Some(issue.id);
+                        }
+                        show_chips(ui, &issue.labels);
+                    }
+                });
+                if let Some(id) = selected
+                    && self.draft.as_ref().is_none_or(|draft| draft.id != id)
+                {
+                    if self.dirty() {
+                        self.pending_selection = Some(id);
+                    } else {
+                        self.select(id);
+                    }
+                }
+            });
+    }
+
+    fn show_detail(&mut self, ui: &mut egui::Ui, height: f32, workspace: PathBuf) {
+        let Some(draft) = &mut self.draft else {
+            ui.label("Select an issue or create a new one.");
+            return;
+        };
+        let footer_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+        egui::ScrollArea::vertical()
+            .id_salt(("issue_detail", draft.id))
+            .max_height((height - footer_height).max(0.0))
+            .min_scrolled_height(0.0)
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                ui.add_enabled_ui(self.saving.is_none(), |ui| {
+                    ui.heading(if draft.id == 0 {
+                        "New issue".into()
+                    } else {
+                        format!("Issue #{}", draft.id)
+                    });
+                    ui.label("Title");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.title).desired_width(f32::INFINITY),
+                    );
+                    ui.label("Description");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut draft.description)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.strong("Labels");
+                    show_chips(ui, &draft.labels);
+                    ui.label("Search labels");
+                    ui.text_edit_singleline(&mut self.label_search);
+                    let search = self.label_search.to_lowercase();
+                    let options = local_issues::labels(&self.environment);
+                    let matching: Vec<_> = options
+                        .union(&draft.labels)
+                        .filter(|label| {
+                            label.as_str() != VERIFIED && label.to_lowercase().contains(&search)
+                        })
+                        .cloned()
+                        .collect();
+                    if matching.is_empty() {
+                        ui.label("No matching labels.");
+                    }
+                    for label in matching {
+                        let mut enabled = draft.labels.contains(&label);
+                        if ui.checkbox(&mut enabled, &label).changed() {
+                            if enabled {
+                                draft.labels.insert(label);
+                            } else {
+                                draft.labels.remove(&label);
+                            }
+                        }
+                    }
+                    if let Some(plan) = &draft.plan {
+                        ui.collapsing("Saved plan", |ui| ui.label(&plan.body));
+                    }
+                    if let Some(url) = &draft.review_url {
+                        ui.hyperlink_to("Open review request", url);
+                    }
+                    if let Some(path) = &draft.worktree {
+                        ui.label(format!("Agent worktree {}", path.display()));
+                    }
+                });
+            });
+        let (save, cancel) = ui
+            .add_enabled_ui(self.saving.is_none(), |ui| {
+                ui.horizontal(|ui| (ui.button("Save").clicked(), ui.button("Cancel").clicked()))
+                    .inner
+            })
+            .inner;
+        if save {
+            let (sender, receiver) = mpsc::channel();
+            let draft = draft.clone();
+            let environment = self.environment.clone();
+            std::thread::spawn(move || {
+                let _ = sender.send(local_issues::save(&workspace, draft, &environment));
+            });
+            self.saving = Some(receiver);
+            self.status.clear();
+        } else if cancel {
+            self.set_draft(None);
+            self.reload();
         }
     }
 
@@ -69,7 +249,8 @@ impl Panel for App {
         if workspace != self.workspace {
             self.workspace = workspace;
             self.issues.clear();
-            self.draft = None;
+            self.set_draft(None);
+            self.pending_selection = None;
             self.saving = None;
             self.status.clear();
         }
@@ -99,15 +280,24 @@ impl Panel for App {
         };
         self.saving = None;
         match result {
-            Ok(()) => {
-                self.draft = None;
+            Ok(issue) => {
+                if self
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.id == issue.id)
+                {
+                    self.original = Some(issue.clone());
+                    self.draft = Some(issue);
+                } else {
+                    self.set_draft(Some(issue));
+                }
                 self.reload();
             }
             Err(error) => self.status = error,
         }
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, _: &egui::Context) {
+    fn show(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Local Issues");
         let Some(workspace) = self.workspace.clone() else {
             ui.label("Open a workspace to manage issues.");
@@ -118,84 +308,37 @@ impl Panel for App {
         }
         if self.saving.is_some() {
             ui.label("Saving issue…");
-            return;
         }
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if let Some(draft) = &mut self.draft {
-                ui.label(if draft.id == 0 {
-                    "New issue".into()
-                } else {
-                    format!("Edit issue #{}", draft.id)
-                });
-                ui.label("Title");
-                ui.text_edit_singleline(&mut draft.title);
-                ui.label("Description");
-                ui.text_edit_multiline(&mut draft.description);
-                let options = local_issues::labels(&self.environment);
-                ui.collapsing("Labels", |ui| {
-                    for label in options.union(&draft.labels).cloned().collect::<Vec<_>>() {
-                        let mut enabled = draft.labels.contains(&label);
-                        if ui.checkbox(&mut enabled, &label).changed() {
-                            if enabled {
-                                draft.labels.insert(label);
-                            } else {
-                                draft.labels.remove(&label);
-                            }
+        if ui.available_width() >= 640.0 {
+            let height = ui.available_height();
+            ui.columns(2, |columns| {
+                self.show_list(&mut columns[0], height);
+                self.show_detail(&mut columns[1], height, workspace);
+            });
+        } else {
+            let height = ui.available_height();
+            self.show_list(ui, height * 0.4);
+            ui.separator();
+            self.show_detail(ui, ui.available_height(), workspace);
+        }
+        if let Some(id) = self.pending_selection {
+            let modal =
+                egui::Modal::new(egui::Id::new("discard_local_issue_edits")).show(ctx, |ui| {
+                    ui.heading("Discard unsaved issue edits?");
+                    ui.horizontal(|ui| {
+                        if ui.button("Keep editing").clicked() {
+                            self.pending_selection = None;
                         }
-                    }
-                });
-                if let Some(plan) = &draft.plan {
-                    ui.collapsing("Saved plan", |ui| ui.label(&plan.body));
-                }
-                if let Some(url) = &draft.review_url {
-                    ui.hyperlink_to("Open review request", url);
-                }
-                if let Some(path) = &draft.worktree {
-                    ui.label(format!("Agent worktree {}", path.display()));
-                }
-                let (save, cancel) = ui
-                    .horizontal(|ui| (ui.button("Save").clicked(), ui.button("Cancel").clicked()))
-                    .inner;
-                if save {
-                    let (sender, receiver) = mpsc::channel();
-                    let draft = draft.clone();
-                    let environment = self.environment.clone();
-                    std::thread::spawn(move || {
-                        let result =
-                            local_issues::save(&workspace, draft, &environment).map(|_| ());
-                        let _ = sender.send(result);
+                        if ui.button("Discard edits").clicked() {
+                            self.select(id);
+                            self.pending_selection = None;
+                        }
                     });
-                    self.saving = Some(receiver);
-                    self.status.clear();
-                } else if cancel {
-                    self.draft = None;
-                    self.reload();
-                }
-            } else {
-                ui.horizontal(|ui| {
-                    if ui.button("New issue").clicked() {
-                        self.draft = Some(Issue::default());
-                    }
-                    if ui.button("Refresh").clicked() {
-                        self.reload();
-                    }
                 });
-                if self.issues.is_empty() {
-                    ui.label("No local issues.");
-                }
-                for issue in &self.issues {
-                    if ui
-                        .button(format!("#{} {}", issue.id, issue.title))
-                        .clicked()
-                    {
-                        self.draft = Some(issue.clone());
-                    }
-                    if !issue.labels.is_empty() {
-                        ui.label(issue.labels.iter().cloned().collect::<Vec<_>>().join(", "));
-                    }
-                }
+            if modal.should_close() {
+                self.pending_selection = None;
             }
-        });
+        }
     }
 
     fn state(&self) -> String {
@@ -205,6 +348,43 @@ impl Panel for App {
             self.status.clone()
         }
     }
+}
+
+fn show_chips(ui: &mut egui::Ui, labels: &std::collections::BTreeSet<String>) {
+    if labels.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        for label in labels {
+            let (light, dark) = if label.starts_with("ai:model:") {
+                ([214, 231, 255], [39, 67, 109])
+            } else if label.starts_with("ai:level:") {
+                ([237, 223, 255], [73, 52, 105])
+            } else if workflow_labels::GITHUB_REVIEW.contains(&label.as_str()) {
+                ([255, 230, 195], [100, 65, 29])
+            } else if label == VERIFIED || workflow_labels::ISSUE.contains(&label.as_str()) {
+                ([208, 242, 220], [34, 79, 57])
+            } else {
+                ([230, 232, 235], [65, 68, 74])
+            };
+            let (rgb, foreground) = if ui.visuals().dark_mode {
+                (dark, egui::Color32::WHITE)
+            } else {
+                (light, egui::Color32::BLACK)
+            };
+            let chip = egui::Frame::new()
+                .fill(egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                .corner_radius(5)
+                .inner_margin(egui::Margin::symmetric(5, 2))
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(label).color(foreground))
+                });
+            if label == VERIFIED {
+                chip.response
+                    .on_hover_text("Set by Agents after successful implementation handoff");
+            }
+        }
+    });
 }
 
 fn main() {
@@ -218,5 +398,37 @@ fn main() {
     if let Err(error) = runner::run(App::default()) {
         eprintln!("{error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_updates_clean_details_and_keeps_dirty_drafts_at_their_original_revision() {
+        let mut issue = Issue::default();
+        issue.title.push_str("Issue");
+        issue.id = 1;
+        issue.revision = 1;
+        let mut clean = App::default();
+        clean.set_draft(Some(issue.clone()));
+        let mut dirty = App::default();
+        dirty.set_draft(Some(issue.clone()));
+        dirty.draft.as_mut().unwrap().title = "Unsaved title".into();
+
+        let mut updated = issue;
+        updated.revision = 2;
+        updated.labels.insert(VERIFIED.into());
+        clean.update_issues(vec![updated.clone()]);
+        dirty.update_issues(vec![updated]);
+
+        assert!(!clean.dirty());
+        assert_eq!(clean.draft.as_ref().unwrap().revision, 2);
+        assert!(clean.draft.as_ref().unwrap().labels.contains(VERIFIED));
+        assert!(dirty.dirty());
+        assert_eq!(dirty.draft.as_ref().unwrap().revision, 1);
+        assert_eq!(dirty.draft.as_ref().unwrap().title, "Unsaved title");
+        assert!(dirty.issues[0].labels.contains(VERIFIED));
     }
 }
