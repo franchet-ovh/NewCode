@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 
-from addon_release import build_matrix, bump_version, stable
+from addon_release import build_matrix, bump_version, next_version, stable
 from github_api import api, gh, release_pages
 import platform_release as platform
 from prepare_version import editor_version_files
@@ -32,9 +32,14 @@ def versions(repo):
     return result
 
 
-def prepare(repo, base, bump):
+def prepare(repo, base, bump, explicit=''):
     manifest, _ = definition('editor')
-    version = bump_version(manifest['version'], versions(repo), bump)
+    current = manifest['version']
+    existing = versions(repo)
+    if explicit:
+        version = next_version(current, [current, *existing], explicit)
+    else:
+        version = bump_version(current, existing, bump)
     changes = editor_version_files(Path('Cargo.toml').read_text(), Path('Cargo.lock').read_text(), version)
     manual_source.create_bundle(base, BUNDLE, changes, f'Release editor v{version}')
 
@@ -126,7 +131,8 @@ def main():
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
             print(f'artifact-id={artifact_id}', file=output)
     elif args.command == 'prepare':
-        prepare(os.environ['GH_REPO'], os.environ['BASE_SHA'], os.environ['BUMP'])
+        prepare(os.environ['GH_REPO'], os.environ['BASE_SHA'], os.environ['BUMP'],
+                os.environ.get('EDITOR_VERSION', ''))
     else:
         publish(os.environ['GH_REPO'], os.environ['RELEASE_SHA'], os.environ['GITHUB_RUN_ID'], Path('dist'))
 

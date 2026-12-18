@@ -70,7 +70,7 @@ In GitHub Actions, open **Release editor**, choose **Run workflow** from `main`,
 
 If a build or publication fails, use **Re-run failed jobs** on the original Actions run within the seven-day artifact retention period. This reuses the saved source and successful build artifacts. Publication verifies existing uploads before continuing and stops on a conflicting tag or asset. Approve the `release-version` jobs if the repository requires environment review.
 
-To prepare an editor release PR, use Python 3.11+ and an authenticated GitHub CLI (`gh auth login`) with Contents and Pull requests write access:
+To dispatch **Release editor** from the command line, use Python 3.11+ and an authenticated GitHub CLI (`gh auth login`) with Actions write access:
 
 ```sh
 python3 scripts/release/release_editor.py
@@ -79,9 +79,7 @@ python3 scripts/release/release_editor.py --version 0.8.0
 python3 scripts/release/release_editor.py --with-addon
 ```
 
-By default, the helper proposes the next patch version above remote main and existing editor releases/drafts. Use `--patch`, `--minor`, or `--major` to calculate another bump, or `--version x.y.z` to choose a newer stable version explicitly. These flags are mutually exclusive. Editor and addon release versions are independent; addon tags and prereleases do not influence editor bumps. `--repo owner/repo` selects another repository.
-
-The helper reads one immutable main revision, validates the requested changes, and creates a branch and PR containing the editor Cargo.toml and local Cargo.lock version changes. `--with-addon` includes minor bumps for all indexed source addons in the same PR. Local files and your checkout are untouched. Merge after review and CI; the main push tests and packages that exact commit, then creates the release. Preparation does not create a release or tag.
+The helper dispatches the workflow on `main` and prints the run URL. It defaults to patch. Use `--minor`, `--major`, or `--version x.y.z` to choose another increment or an explicit version above the source and all stable editor tags and releases. `--repo owner/repo` selects another repository. `--with-addon` also dispatches one independent minor release per indexed source addon in that repository.
 
 The **Tests and releases** workflow handles editor and addon releases. On a main push it compares package versions before and after the push. Only increased versions publish: editor Cargo.toml/Cargo.lock must agree; addons additionally require a matching addon.toml. Other TOML edits and existing planned index entries run checks without publishing. Tags are `v<x.y.z>` for the editor and `addon_<id>_<x.y.z>` for addons. Saving a draft or pushing a tag alone does not build downloads.
 

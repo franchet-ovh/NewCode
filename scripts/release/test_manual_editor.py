@@ -19,6 +19,21 @@ MARKER = f'Editor source: {SHA}\nManual release run: 42'
 
 
 class ManualTests(unittest.TestCase):
+    def test_explicit_version_must_exceed_source_and_existing_releases(self):
+        changes = {'Cargo.toml': 'new project', 'Cargo.lock': 'new lock'}
+        with (patch.object(manual, 'definition', return_value=({'version': '2.0.0'}, 'v2.0.0')),
+              patch.object(manual, 'versions', return_value={'1.9.9', '2.1.0'}),
+              patch.object(manual, 'Path'),
+              patch.object(manual, 'editor_version_files', return_value=changes) as files,
+              patch.object(manual_source, 'create_bundle') as create):
+            for existing in ('1.9.9', '2.0.0', '2.1.0'):
+                with self.assertRaises(ValueError):
+                    manual.prepare('owner/repo', SHA, 'patch', existing)
+            create.assert_not_called()
+            manual.prepare('owner/repo', SHA, 'patch', '2.5.0')
+            self.assertEqual(files.call_args.args[-1], '2.5.0')
+            create.assert_called_once_with(SHA, manual.BUNDLE, changes, 'Release editor v2.5.0')
+
     def test_selects_bumps_above_stable_tags_and_drafts(self):
         for bump, expected in [('patch', '2.7.5'), ('minor', '2.8.0'), ('major', '3.0.0')]:
             with self.subTest(bump=bump), patch.object(manual, 'git', return_value=(

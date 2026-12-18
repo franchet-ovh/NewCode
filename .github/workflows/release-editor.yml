@@ -8,6 +8,9 @@ on:
         default: patch
         type: choice
         options: [patch, minor, major]
+      version:
+        description: Explicit editor version (overrides bump)
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -53,6 +56,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           BASE_SHA: ${{ github.sha }}
           BUMP: ${{ inputs.bump }}
+          EDITOR_VERSION: ${{ inputs.version }}
         run: python3 scripts/release/manual_editor.py prepare
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: steps.previous.outputs.artifact-id == ''
