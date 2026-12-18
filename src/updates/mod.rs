@@ -10,6 +10,10 @@ use std::{
 pub(crate) const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const RELEASES: &str = "https://github.com/franchet-ovh/NewCode/releases";
 
+fn fixture_process() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("FOCUS_TEST_DATA_HOME").is_some()
+}
+
 fn hex(bytes: impl AsRef<[u8]>) -> String {
     bytes
         .as_ref()
@@ -34,7 +38,8 @@ pub(crate) struct Updates {
 impl Updates {
     pub fn new() -> Self {
         Self {
-            enabled: !cfg!(test),
+            // Fixture subprocesses must keep running the binaries built by Cargo.
+            enabled: !cfg!(test) && !fixture_process(),
             ..Self::default()
         }
     }
@@ -175,6 +180,9 @@ fn check(progress: impl Fn(String)) -> Result<String, String> {
 
 /// Keep help/version and compatibility-check commands outside this hook.
 pub(crate) fn apply_at_startup() {
+    if fixture_process() {
+        return;
+    }
     if let Err(error) = apply() {
         eprintln!("Focus Editor update: {error}. Continuing with the existing installation.");
     }

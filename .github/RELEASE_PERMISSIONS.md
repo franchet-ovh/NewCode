@@ -22,14 +22,20 @@ must allow the exact **Branch** `main`; a tag rule such as `*` does not allow
 branch runs. Environment approvals, if configured, happen after the corresponding architecture tests/builds.
 Editor publication requires no App credential.
 
-Addon publication uses a dedicated GitHub App installed only on `NewCode`, with
-repository **Contents: read and write** permission (plus mandatory Metadata read).
+Addon release preparation and publication use a dedicated GitHub App installed
+only on `NewCode`, with repository **Contents: read and write** and
+**Pull requests: read and write** permissions (plus mandatory Metadata read).
 The environment stores the `RELEASE_APP_CLIENT_ID` variable and
-`RELEASE_APP_PRIVATE_KEY` secret. The short-lived token is created only for addon
-publication, is passed only to addon plan/registration steps, and is revoked
-when the job ends. It updates only `addons.json` on main, using file-SHA conflict
-checks and retries to preserve concurrent records. Index-only pushes run checks
-without scheduling another release. Build jobs receive no App credential.
+`RELEASE_APP_PRIVATE_KEY` secret. The **Release addon** workflow mints a
+short-lived installation token with both write permissions to create the branch
+and PR and trigger the normal PR checks. A maintainer merges the PR through the
+protected flow after review and checks.
+
+Addon publication mints a separate token scoped to Contents write and passes it
+to the addon plan and registration steps. Those steps update `addons.json` on
+main using file-SHA conflict checks and retries to preserve concurrent records.
+Index-only pushes run checks without scheduling another release. Both tokens are
+revoked when their jobs end. Build jobs receive no App credential.
 
 The private key can also be stored as a repository secret. Each publish caller
 explicitly passes that secret to the reusable workflow; a key configured in the
@@ -51,7 +57,9 @@ write only `addons.json`. Workflow/script changes use ordinary pull requests.
 ## Setup
 
 1. Register a private GitHub App in the organization, disable webhooks, grant
-   repository Contents read/write, and install it only on `NewCode`.
+   repository Contents and Pull requests read/write, and install it only on
+   `NewCode`. For an existing installation, grant Pull requests read/write and
+   approve the updated permissions for the installation.
 2. Set its Client ID and private key in the `release-version` environment:
 
    ```sh
@@ -62,9 +70,10 @@ write only `addons.json`. Workflow/script changes use ordinary pull requests.
 3. Allow the **Branch** `main` in the environment. Add the App to the bypass
    list of `main - pull requests` with mode `always`; retain the separate `main`
    ruleset unchanged.
-4. Merge the workflow changes, then prepare a version-bump PR with
-   `release_editor.py` or `release_addon.py`. After merging, verify that the
-   main run tests the merge SHA and publishes only the bumped components.
+4. Merge the workflow changes, then dispatch **Release addon** from `main`.
+   Verify that the new version-bump PR runs the normal checks. After review and
+   merge, verify that the main run tests the merge SHA and publishes the version
+   tag, assets for each configured target, and catalog entries.
 5. Remove obsolete release deploy keys and the
    `RELEASE_VERSION_DEPLOY_KEY` environment secret if still configured.
 

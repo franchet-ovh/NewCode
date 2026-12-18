@@ -2,6 +2,7 @@
 """Prepare a branch and pull request for selected addon releases from main."""
 import argparse
 import json
+import os
 import re
 import shutil
 import sys
@@ -12,7 +13,7 @@ import copy
 
 from addon_release import next_version, stable, editor_compatibility, version_files
 from addon_index import remote, entry, planned, encode, validate
-from github_api import gh, api
+from github_api import gh, api, pages
 
 DEFAULT_REPO = 'franchet-ovh/NewCode'
 
@@ -33,6 +34,19 @@ def discover(repo):
 def contents(repo, sha, path):
     return gh('api', f'repos/{repo}/contents/{path}?ref={sha}',
               '-H', 'Accept: application/vnd.github.raw+json')
+
+
+def open_release_pr(repo, manifests):
+    for page in pages(repo, 'pulls?state=open&base=main&per_page=100'):
+        for pull in page:
+            head = pull['head']
+            if not (head['repo'] and head['repo']['full_name'] == repo
+                    and head['ref'].startswith('release/addons-')):
+                continue
+            for files in pages(repo, f'pulls/{pull["number"]}/files?per_page=100'):
+                if any(file['filename'] in manifests for file in files):
+                    return pull['html_url']
+    return None
 
 
 def create_pr(repo, sha, changes, releases, title=None):
@@ -133,6 +147,8 @@ def run(argv=None):
         version.add_argument(f'--{bump}', action='store_const', dest='bump', const=bump,
                              help=f'Automatically apply a SemVer {bump} bump to each selected addon')
     parser.add_argument('--repo', default=DEFAULT_REPO, help=f'GitHub owner/repo (default: {DEFAULT_REPO})')
+    parser.add_argument('--skip-open', action='store_true',
+                        help='Reuse an open release PR that already prepares a selected addon')
     parser.add_argument('--from', dest='editor_from', default='', help='Set inclusive minimum supported editor version (x.y.z)')
     parser.add_argument('--to', dest='editor_to', default='', help='Set exclusive maximum supported editor version (x.y.z)')
     args = parser.parse_args(argv)
@@ -147,7 +163,9 @@ def run(argv=None):
             stable(bound)
     if not shutil.which('gh'):
         raise RuntimeError('GitHub CLI (gh) is required; install it and run gh auth login')
-    gh('auth', 'status')
+    # Installation tokens authenticate repository endpoints but cannot query the current user.
+    if not os.environ.get('GH_TOKEN'):
+        gh('auth', 'status')
     sha, index = discover(args.repo)
     # Historical addons can remain in the index after their source is removed.
     tree = api(args.repo, f'git/trees/{sha}?recursive=1')
@@ -166,6 +184,11 @@ def run(argv=None):
     for addon in selected:
         if addon not in addons:
             raise ValueError(f'Unknown addon: {addon}. Available: {", ".join(sorted(addons))}')
+    if args.skip_open:
+        url = open_release_pr(args.repo, {f'{addons[addon]}/addon.toml' for addon in selected})
+        if url:
+            print(f'Release PR already open: {url}')
+            return
     changes, releases = prepare_changes(args.repo, sha, index, selected, args.bump, args.version, args.editor_from, args.editor_to)
     print(f'\nRepository: {args.repo}\nSource: main at {sha}')
     for addon, version in releases:

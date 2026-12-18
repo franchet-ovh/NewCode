@@ -108,7 +108,9 @@ Formatting, Clippy, test compilation, test execution, and optimized builds run w
 
 Addon releases use committed metadata. The root [`addons.json`](addons.json) records every addon, its source directory, version history, editor/protocol compatibility, publication state, and verified per-platform download metadata. Archives remain on GitHub releases as `addon_<id>_<x.y.z>`. The installer reads the index once and displays only each addon's newest **published** version compatible with the current editor, protocol, and platform. Older compatible versions remain available; no release-history scan is needed. An incompatible installed addon remains visible for management and removal.
 
-Prepare a release with Python 3.11+ and an authenticated GitHub CLI (`gh auth login`) with repository Contents and Pull requests write access:
+In **Actions → Release addon → Run workflow**, select the `main` branch, an addon, and a patch, minor, or major increment. The workflow opens a version-bump PR and prints its URL in the job log. If an open release PR already includes that addon, the workflow reports its URL. Review the PR and merge it after checks pass. The resulting **Tests and releases** main run builds and publishes every configured target for that addon, including Linux musl targets where applicable. See [release permissions](.github/RELEASE_PERMISSIONS.md) for credential setup.
+
+You can also prepare a release with Python 3.11+ and an authenticated GitHub CLI (`gh auth login`) with repository Contents and Pull requests write access:
 
 ```sh
 python3 scripts/release/release_addon.py
