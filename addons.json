@@ -280,9 +280,26 @@
       "path": "addons/codex",
       "versions": [
         {
+          "version": "0.8.7",
+          "release": "addon_codex_0.8.7",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.8.0, <0.9.0",
+          "packages": [],
+          "detached_source": "b8c7dfef83ec1a7bf234d7b48c82886ebee94c64",
+          "expected_targets": [
+            "aarch64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-unknown-linux-musl",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl"
+          ]
+        },
+        {
           "version": "0.8.6",
           "release": "addon_codex_0.8.6",
-          "status": "planned",
+          "status": "reserved",
           "protocol": 1,
           "editor_version_req": ">=0.8.0, <0.9.0",
           "packages": [],
