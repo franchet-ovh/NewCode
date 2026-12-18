@@ -1,7 +1,10 @@
 //! Guarded cleanup across addon and editor ownership boundaries.
 use crate::addons::{container, packages, process, services};
 use focus_addon_sdk::{AgentRecord, AgentSessionDeletion, Manifest};
-use focus_addon_support::agent::{Lease, issue_deletion, issue_key, job_id};
+use focus_addon_support::{
+    agent::{self, Lease, issue_deletion, issue_key, job_id},
+    runtime::Runtime,
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -307,6 +310,7 @@ struct Worktree {
     path: PathBuf,
     repository: PathBuf,
     registered: bool,
+    runtime: Option<Runtime>,
     _repository_lease: Option<crate::repository_jobs::Lease>,
     _worktree_lease: Option<crate::repository_jobs::Lease>,
 }
@@ -318,6 +322,72 @@ impl Worktree {
         workspace: Option<&Path>,
     ) -> Result<Self, String> {
         let id = &record.id;
+        if let Some(runtime) = &record.worktree_runtime {
+            let runtime = Runtime::from(runtime.clone());
+            let path = &record.worktree;
+            if !valid_job_id(id)
+                || !path.ends_with(Path::new(".local/share/focus-editor/agents/worktrees").join(id))
+                || runtime.host_workspace != record.workspace
+            {
+                return Err("Invalid container agent worktree path or runtime".into());
+            }
+            let lease = crate::repository_jobs::acquire(&record.workspace)?;
+            let common = git(
+                &record.workspace,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?;
+            let expected = runtime.container_path(Path::new(common.trim_end_matches('\n')))?;
+            let common = container_git(
+                &runtime,
+                &runtime.workspace_folder,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?;
+            if Path::new(common.trim_end_matches('\n')) != expected {
+                return Err("The container's shared Git metadata is unavailable".into());
+            }
+            let exists = agent::container_worktree_exists(&runtime, path, false)?;
+            let listing = container_git(
+                &runtime,
+                &runtime.workspace_folder,
+                &["worktree", "list", "--porcelain", "-z"],
+            )?;
+            let entry = agent::registered_worktree(&listing, path);
+            if let Some(entry) = entry {
+                for field in entry
+                    .split('\0')
+                    .filter(|field| field.starts_with("locked"))
+                {
+                    if field.strip_prefix("locked ") != Some(agent::CONTAINER_WORKTREE_LOCK) {
+                        return Err("Unlock the issue worktree before removing it".into());
+                    }
+                }
+            } else if exists {
+                return Err("The container path is no longer a registered Git worktree".into());
+            }
+            if exists {
+                let top = container_git(&runtime, path, &["rev-parse", "--show-toplevel"])?;
+                let common = container_git(
+                    &runtime,
+                    path,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                )?;
+                if Path::new(top.trim_end_matches('\n')) != path
+                    || Path::new(common.trim_end_matches('\n')) != expected
+                {
+                    return Err(
+                        "The container worktree no longer belongs to the shared repository".into(),
+                    );
+                }
+            }
+            return Ok(Self {
+                path: path.clone(),
+                repository: record.workspace.clone(),
+                registered: entry.is_some(),
+                runtime: Some(runtime),
+                _repository_lease: Some(lease),
+                _worktree_lease: None,
+            });
+        }
         let default_parent = root.join("worktrees");
         let parent = if record.worktree == default_parent.join(id) {
             default_parent
@@ -390,6 +460,7 @@ impl Worktree {
             path,
             repository,
             registered,
+            runtime: None,
             _repository_lease,
             _worktree_lease,
         })
@@ -411,25 +482,44 @@ impl Worktree {
     }
 
     fn check_clean(&self) -> Result<(), String> {
-        reject_symlink(&self.path)?;
-        if self.path.is_dir()
-            && !git(
-                &self.path,
-                &[
-                    "status",
-                    "--porcelain",
-                    "--untracked-files=all",
-                    "--ignore-submodules=none",
-                    "--ignored=matching",
-                ],
-            )?
-            .is_empty()
-        {
+        let args = [
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+            "--ignored=matching",
+        ];
+        let status = if let Some(runtime) = &self.runtime {
+            if agent::container_worktree_exists(runtime, &self.path, false)? {
+                container_git(runtime, &self.path, &args)?
+            } else {
+                String::new()
+            }
+        } else {
+            reject_symlink(&self.path)?;
+            if self.path.is_dir() {
+                git(&self.path, &args)?
+            } else {
+                String::new()
+            }
+        };
+        if !status.is_empty() {
             return Err("Save or move local worktree files before deleting the issue".into());
         }
         Ok(())
     }
     fn remove(self, force: bool) -> Result<(), String> {
+        if let Some(runtime) = &self.runtime {
+            if !force {
+                self.check_clean()?;
+            }
+            if self.registered {
+                agent::remove_container_worktree(runtime, &self.path, force)?;
+            } else if agent::container_worktree_exists(runtime, &self.path, false)? {
+                return Err("The container worktree path appeared during deletion".into());
+            }
+            return Ok(());
+        }
         reject_symlink(&self.path)?;
         Self::check_closed(&self.path)?;
         if self.registered {
@@ -443,6 +533,12 @@ impl Worktree {
         }
         crate::workspaces::forget(&self.path).map_err(|error| error.to_string())
     }
+}
+
+fn container_git(runtime: &Runtime, workspace: &Path, args: &[&str]) -> Result<String, String> {
+    let mut command = agent::worktree_git_command(workspace, Some(runtime));
+    command.args(args);
+    services::run_cancelled(command, None, None, None).result()
 }
 
 fn git(workspace: &Path, args: &[&str]) -> Result<String, String> {

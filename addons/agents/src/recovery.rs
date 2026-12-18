@@ -233,15 +233,26 @@ impl Check {
             if self.record.session_id.is_some() && current != runtime {
                 return Err("Reconnect the original workspace or Dev Container".into());
             }
-            let cwd = if self.record.worktree.is_dir() {
-                &self.record.worktree
+            let cwd = if let Some(saved) = &self.record.worktree_runtime {
+                if context.runtime.as_ref() != Some(saved) {
+                    return Err("Reconnect the original Dev Container".into());
+                }
+                if self.record.worktree.as_os_str().is_empty() {
+                    saved.workspace_folder.clone()
+                } else {
+                    self.record.worktree.clone()
+                }
             } else {
-                &self.record.workspace
+                let cwd = if self.record.worktree.is_dir() {
+                    &self.record.worktree
+                } else {
+                    &self.record.workspace
+                };
+                current.as_ref().map_or_else(
+                    || Ok(cwd.to_path_buf()),
+                    |runtime| runtime.container_path(cwd),
+                )?
             };
-            let cwd = current.as_ref().map_or_else(
-                || Ok(cwd.to_path_buf()),
-                |runtime| runtime.container_path(cwd),
-            )?;
             Ok(Service::AgentSession {
                 assistant: self.record.request.assistant.clone(),
                 workspace: self.record.workspace.clone(),

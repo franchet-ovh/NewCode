@@ -599,6 +599,7 @@ impl Panel for App {
                     let record = &self.jobs.records[&id];
                     serde_json::to_string(&AgentGitContext {
                         workspace,
+                        runtime: record.worktree_runtime.clone(),
                         branch: record.request.branch.clone(),
                         fingerprint: record.tree_fingerprint.clone(),
                     })
@@ -777,7 +778,21 @@ impl Panel for App {
                     if record.request.session.selection.mode == "plan" { ui.label("Planning · no worktree"); } else { ui.label("Worktree:"); ui.monospace(record.worktree.display().to_string()); }
                     ui.horizontal_wrapped(|ui| {
                         if !record.worktree.as_os_str().is_empty() && ui.button("Copy path").clicked() { ctx.copy_text(record.worktree.display().to_string()); }
-                        if ui.add_enabled(!deleting && record.status != "deleting" && record.worktree.is_dir(), egui::Button::new("Open worktree")).clicked() && let Some(host) = &self.host { host.request(Service::OpenWorkspace { path: record.worktree.clone() }); }
+                        let can_open = if let Some(runtime) = &record.worktree_runtime {
+                            self.context.runtime.as_ref() == Some(runtime)
+                                && !record.worktree.as_os_str().is_empty()
+                        } else {
+                            record.worktree.is_dir()
+                        };
+                        if ui.add_enabled(!deleting && record.status != "deleting" && can_open, egui::Button::new("Open worktree")).clicked()
+                            && let Some(host) = &self.host
+                        {
+                            let path = record.worktree.clone();
+                            host.request(match &record.worktree_runtime {
+                                Some(runtime) => Service::OpenAgentWorktree { path, runtime: runtime.clone() },
+                                None => Service::OpenWorkspace { path },
+                            });
+                        }
                         if deleting {
                             ui.spinner();
                         } else if self.jobs.can_delete(&record) {

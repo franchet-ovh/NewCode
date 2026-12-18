@@ -66,6 +66,19 @@ impl EditorApp {
         if let Some(path) = self.addons.take_open_workspace() {
             self.request_workspace(path);
         }
+        if let Some((path, runtime)) = self.addons.take_open_container_worktree() {
+            let mut runtime = crate::dev_container::Runtime::from(runtime);
+            if self.dev_container.runtime() == Some(&runtime) {
+                runtime.workspace_folder = path;
+                self.new_terminal(ctx, None, Some(&runtime));
+                self.panels = true;
+                self.bottom_tab = super::logs::Tab::Terminal;
+                if self.single_panel_layout(ctx.viewport_rect().width()) {
+                    self.mobile.panel = Some(super::mobile::MobilePanel::Terminal);
+                    self.mobile.drawer_open = false;
+                }
+            }
+        }
         self.addons.sync(
             self.settings.workspace.as_deref(),
             self.dev_container.runtime(),

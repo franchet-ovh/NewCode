@@ -104,7 +104,10 @@ pub struct AgentRecord {
     pub id: String,
     pub owner: String,
     pub workspace: PathBuf,
+    /// An absolute path in the recorded runtime, or a host path for legacy and local jobs.
     pub worktree: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_runtime: Option<crate::Runtime>,
     pub request: AgentRequest,
     pub status: String,
     pub message: String,
@@ -385,6 +388,8 @@ pub struct AgentCall {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentGitContext {
     pub workspace: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<crate::Runtime>,
     pub branch: String,
     pub fingerprint: Option<String>,
 }

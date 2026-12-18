@@ -152,6 +152,7 @@ pub(crate) fn ready_record(
         owner: ID.into(),
         workspace: workspace.into(),
         worktree: workspace.join("retained-worktree"),
+        worktree_runtime: None,
         request,
         status: "completed".into(),
         message: String::new(),

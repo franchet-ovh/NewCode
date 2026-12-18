@@ -570,6 +570,10 @@ pub enum Service {
     OpenWorkspace {
         path: PathBuf,
     },
+    OpenAgentWorktree {
+        path: PathBuf,
+        runtime: Runtime,
+    },
     ManageAddons,
 
     /// Addon-owned isolated issue jobs; credentials stay in host services.

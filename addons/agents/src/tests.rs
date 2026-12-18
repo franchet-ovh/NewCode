@@ -48,6 +48,7 @@ fn job(id: &str, status: &str, message: &str) -> AgentRecord {
         owner: "github".into(),
         workspace: PathBuf::new(),
         worktree: PathBuf::new(),
+        worktree_runtime: None,
         request: focus_addon_sdk::AgentRequest {
             key: "owner/repo#42:plan".into(),
             assistant: "codex".into(),

@@ -1,4 +1,5 @@
 //! Process-independent helpers shared by agent providers and the host.
+use crate::runtime::Runtime;
 use base64::Engine;
 use focus_addon_sdk::{AgentResult, AgentWorkerEvent, AgentWorkerInput, ServiceReply};
 use sha2::{Digest, Sha256};
@@ -105,6 +106,214 @@ impl Drop for Lease {
         let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
 }
+/// Prevent host-side Git maintenance from pruning a checkout visible only in Docker.
+pub const CONTAINER_WORKTREE_LOCK: &str = "Focus Editor container agent";
+
+pub fn worktree_git_command(workspace: &Path, runtime: Option<&Runtime>) -> Command {
+    if let Some(runtime) = runtime {
+        let mut command = runtime.command("git");
+        command.arg("-C").arg(workspace);
+        command
+    } else {
+        let mut command = Command::new("git");
+        command.current_dir(workspace);
+        command
+    }
+}
+
+pub fn worktree_git_marker(
+    workspace: &Path,
+    runtime: Option<&Runtime>,
+    marker_path: &Path,
+) -> Result<bool, String> {
+    if let Some(runtime) = runtime {
+        run_cancelled(
+            {
+                let mut command = runtime.command("sh");
+                command.args(["-c", r#"cd -- "$1" && { if [ -e "$2" ] || [ -L "$2" ]; then printf present; fi; }"#, "sh"])
+                    .arg(workspace)
+                    .arg(marker_path);
+                command
+            },
+            None,
+            None,
+            None,
+        )
+        .result()
+        .map(|output| output == "present")
+    } else {
+        match fs::symlink_metadata(workspace.join(marker_path)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(format!("Cannot inspect Git state: {error}")),
+        }
+    }
+}
+
+pub fn container_worktree_path(runtime: &Runtime, id: &str) -> Result<PathBuf, String> {
+    if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Invalid agent job ID".into());
+    }
+    let mut command = runtime.command("sh");
+    command.args([
+        "-c",
+        // The container harness also takes HOME from the runtime user's passwd entry.
+        r#"home=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)
+        home=${home:-$HOME}
+        case "$home" in
+            /*) printf '%s' "$home";;
+            *) printf 'HOME is unset or is not absolute\n' >&2; exit 1;;
+        esac"#,
+    ]);
+    let home = run_cancelled(command, None, None, None)
+        .result()
+        .map_err(|error| format!("Cannot resolve the Dev Container user's home: {error}"))?;
+    let home = Path::new(&home);
+    if !home.is_absolute()
+        || home
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err("The Dev Container user needs an absolute home directory".into());
+    }
+    Ok(home
+        .components()
+        .collect::<PathBuf>()
+        .join(".local/share/focus-editor/agents/worktrees")
+        .join(id))
+}
+
+/// Check every directory in the recorded path before using it. A missing checkout
+/// is normal before creation or after cleanup, but a failed Docker command is an error.
+pub fn container_worktree_exists(
+    runtime: &Runtime,
+    path: &Path,
+    create_parent: bool,
+) -> Result<bool, String> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err("Invalid container worktree path".into());
+    }
+    let mut command = runtime.command("sh");
+    command
+        .args([
+            "-c",
+            r#"
+        set -eu
+        check() {
+            if [ -L "$1" ]; then
+                printf 'Symbolic link in agent worktree path: %s\n' "$1" >&2
+                exit 1
+            fi
+            if [ -e "$1" ] && { [ ! -d "$1" ] || [ ! -x "$1" ]; }; then
+                printf 'Cannot access agent worktree directory: %s\n' "$1" >&2
+                exit 1
+            fi
+        }
+        check_parents() {
+            if [ "$1" != / ]; then
+                parent=${1%/*}
+                check_parents "${parent:-/}"
+            fi
+            check "$1"
+        }
+        check_parents "$1"
+        if [ "$2" = create ]; then
+            mkdir -p -- "${1%/*}"
+            check_parents "$1"
+            if [ ! -w "${1%/*}" ]; then
+                printf 'Cannot write to the agent worktree parent: %s\n' "${1%/*}" >&2
+                exit 1
+            fi
+        fi
+        if [ -d "$1" ]; then printf present; fi
+    "#,
+            "sh",
+        ])
+        .arg(path)
+        .arg(if create_parent { "create" } else { "inspect" });
+    run_cancelled(command, None, None, None)
+        .result()
+        .map(|output| output == "present")
+        .map_err(|error| format!("Cannot access the Dev Container agent worktree: {error}"))
+}
+
+pub fn registered_worktree<'a>(listing: &'a str, path: &Path) -> Option<&'a str> {
+    let path = path.to_str()?;
+    listing.split("\0\0").find(|entry| {
+        entry
+            .split('\0')
+            .next()
+            .and_then(|field| field.strip_prefix("worktree "))
+            == Some(path)
+    })
+}
+
+pub fn remove_container_worktree(
+    runtime: &Runtime,
+    path: &Path,
+    force: bool,
+) -> Result<String, String> {
+    container_worktree_exists(runtime, path, false)?;
+    let git = |args: &[&str]| {
+        let mut command = runtime.command("git");
+        command.args(args);
+        run_cancelled(command, None, None, None).result()
+    };
+    let listing = git(&["worktree", "list", "--porcelain", "-z"])?;
+    let entry =
+        registered_worktree(&listing, path).ok_or("Agent worktree is no longer registered")?;
+    let lock = entry
+        .split('\0')
+        .find(|field| *field == "locked" || field.starts_with("locked "));
+    let managed =
+        lock.and_then(|field| field.strip_prefix("locked ")) == Some(CONTAINER_WORKTREE_LOCK);
+    if lock.is_some() && !managed {
+        return Err("Unlock the issue worktree before removing it".into());
+    }
+    let path = path.to_str().ok_or("Unsupported worktree path")?;
+    if managed {
+        git(&["worktree", "unlock", "--", path])?;
+    }
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.extend(["--", path]);
+    let result = git(&args);
+    if result.is_err() && managed {
+        git(&[
+            "worktree",
+            "lock",
+            "--reason",
+            CONTAINER_WORKTREE_LOCK,
+            "--",
+            path,
+        ])?;
+    }
+    result
+}
+
+pub fn fingerprint(workspace: &Path, runtime: Option<&Runtime>) -> Result<String, String> {
+    if let Some(runtime) = runtime {
+        let mut command = runtime.command("python3");
+        command
+            .args(["-I", "-c", include_str!("agent_fingerprint.py")])
+            .arg(workspace);
+        let fingerprint = run_cancelled(command, None, None, None).result()?;
+        let fingerprint = fingerprint.trim();
+        if fingerprint.len() != 64 || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("Invalid Dev Container worktree fingerprint".into());
+        }
+        Ok(fingerprint.into())
+    } else {
+        worktree_fingerprint(workspace)
+    }
+}
+
 /// Hash the files Git would publish, without following symlinks or staging changes.
 pub fn worktree_fingerprint(workspace: &Path) -> Result<String, String> {
     use std::{

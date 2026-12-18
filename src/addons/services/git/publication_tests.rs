@@ -160,7 +160,15 @@ fn rebased_publication_handles_advanced_base_conflict_empty_range_and_push_rejec
         );
         assert_eq!(command(&["branch", "--show-current"]), "job");
         assert!(command(&["status", "--porcelain"]).is_empty());
-        assert!(!git_state_exists(&worktree, REBASE_STATE).unwrap());
+        assert!(
+            !(PublicationWorktree {
+                path: &worktree,
+                runtime: None,
+                repository: &worktree
+            })
+            .git_state_exists(REBASE_STATE)
+            .unwrap()
+        );
         let head = command(&["rev-parse", "HEAD"]);
         let pushed = git(&remote, None, &["rev-parse", "--verify", "refs/heads/job"]);
         match scenario {

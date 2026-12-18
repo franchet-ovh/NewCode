@@ -372,6 +372,7 @@ impl Addons {
             Service::CancelAgentFetch { .. }
                 | Service::ManageAddons
                 | Service::OpenWorkspace { .. }
+                | Service::OpenAgentWorktree { .. }
         ) {
             if task.addon != "agents"
                 || !self.entries.iter().any(|a| {
@@ -397,6 +398,17 @@ impl Addons {
                 Service::ManageAddons => {
                     self.open_manager();
                     self.manager.selected = Some("agents".into());
+                }
+                Service::OpenAgentWorktree { path, runtime } => {
+                    if self.context.runtime.as_ref() != Some(runtime) {
+                        self.respond(
+                            task,
+                            ServiceReply::error("context", "Reconnect the original Dev Container"),
+                        );
+                        return;
+                    }
+                    self.agent_broker.open_container_worktree =
+                        Some((path.clone(), runtime.clone()));
                 }
                 Service::OpenWorkspace { path } => {
                     self.agent_broker.open = Some(path.clone());

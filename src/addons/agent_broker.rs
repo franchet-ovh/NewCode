@@ -22,6 +22,7 @@ pub(super) struct Broker {
     issue_pending: BTreeMap<u64, Pending>,
     issue_parallelism: BTreeMap<String, (u64, u64, usize)>,
     pub open: Option<PathBuf>,
+    pub open_container_worktree: Option<(PathBuf, focus_addon_sdk::Runtime)>,
     pub(super) fetches: BTreeMap<(u64, u64), AgentFetch>,
     task_poll: Option<TaskPoll>,
 }
@@ -546,6 +547,9 @@ impl Addons {
             .and_then(|value| value.parse().ok())
     }
 
+    pub fn take_open_container_worktree(&mut self) -> Option<(PathBuf, focus_addon_sdk::Runtime)> {
+        self.agent_broker.open_container_worktree.take()
+    }
     pub fn take_open_workspace(&mut self) -> Option<PathBuf> {
         self.agent_broker.open.take()
     }
@@ -815,6 +819,16 @@ impl Addons {
         {
             match serde_json::from_str::<AgentGitContext>(&reply.output) {
                 Ok(scope) => {
+                    if scope.runtime.is_some() && scope.runtime != self.context.runtime {
+                        self.respond(
+                            pending.task,
+                            ServiceReply::error(
+                                "context",
+                                "Reconnect the original Dev Container before publishing",
+                            ),
+                        );
+                        return true;
+                    }
                     let manifest = self
                         .entries
                         .iter()
@@ -835,6 +849,15 @@ impl Addons {
                                 != pending.task.call.generation
                             {
                                 ServiceReply::error("context", "Workspace changed")
+                            } else if let Some(runtime) = scope.runtime {
+                                services::git::execute_container_agent(
+                                    &manifest,
+                                    &scope.workspace,
+                                    &runtime.into(),
+                                    operation,
+                                    &scope.branch,
+                                    scope.fingerprint.as_deref(),
+                                )
                             } else {
                                 services::git::execute_for_branch(
                                     &manifest,
