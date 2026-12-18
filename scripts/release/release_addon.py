@@ -1,21 +1,18 @@
 #!/usr/bin/env python3
-"""Prepare a branch and pull request for selected addon releases from main."""
+"""Dispatch the Release addon workflow for selected addons on main."""
 import argparse
-import json
 import os
 import re
 import shutil
 import sys
 import tomllib
-import base64
-import uuid
-import copy
 
-from addon_release import next_version, stable, editor_compatibility, version_files
-from addon_index import remote, entry, planned, encode, validate
-from github_api import gh, api, pages
+from addon_index import entry, remote
+from addon_release import bump_version, editor_compatibility, next_version, stable
+from github_api import api, gh
 
 DEFAULT_REPO = 'franchet-ovh/NewCode'
+WORKFLOW = 'actions/workflows/release-addon.yml/dispatches'
 
 
 class Cancelled(Exception):
@@ -36,53 +33,6 @@ def contents(repo, sha, path):
               '-H', 'Accept: application/vnd.github.raw+json')
 
 
-def open_release_pr(repo, manifests):
-    for page in pages(repo, 'pulls?state=open&base=main&per_page=100'):
-        for pull in page:
-            head = pull['head']
-            if not (head['repo'] and head['repo']['full_name'] == repo
-                    and head['ref'].startswith('release/addons-')):
-                continue
-            for files in pages(repo, f'pulls/{pull["number"]}/files?per_page=100'):
-                if any(file['filename'] in manifests for file in files):
-                    return pull['html_url']
-    return None
-
-
-def create_pr(repo, sha, changes, releases, title=None):
-    # A single tree/commit publishes the complete batch to the new branch.
-    tree = []
-    for path, content in sorted(changes.items()):
-        blob = api(repo, 'git/blobs', {'content': base64.b64encode(content.encode()).decode(), 'encoding': 'base64'})
-        tree.append({'path': path, 'mode': '100644', 'type': 'blob', 'sha': blob['sha']})
-    base = api(repo, f'git/commits/{sha}')
-    tree = api(repo, 'git/trees', {'base_tree': base['tree']['sha'], 'tree': tree})
-    title = title or 'chore: release addons ' + ', '.join(f'{addon} {version}' for addon, version in releases)
-    commit = api(repo, 'git/commits', {'message': title, 'tree': tree['sha'], 'parents': [sha]})
-    branch = f'release/addons-{sha[:12]}-{uuid.uuid4().hex[:12]}'
-    api(repo, 'git/refs', {'ref': f'refs/heads/{branch}', 'sha': commit['sha']})
-    url = f'https://github.com/{repo}/tree/{branch}'
-    body = ('Prepare independently versioned releases:\n\n' +
-            '\n'.join(f'- `{addon}`: `{version}`' for addon, version in releases) +
-            '\n\nAfter merging, main CI builds the committed versions. The addon index exposes downloads only after successful publication.')
-    try:
-        pull = api(repo, 'pulls', {'title': title, 'head': branch, 'base': 'main', 'body': body})
-    except (RuntimeError, OSError) as error:
-        raise RuntimeError(f'Branch created: {url}\nPR creation failed: {error}\n'
-                           f'Create a PR from {branch} to main; do not rerun the helper for this batch.') from error
-    print(f"Release PR created: {pull['html_url']}\nMerge after review and CI to publish the addons.")
-
-
-def bump_version(current, versions, bump):
-    major, minor, patch = max(stable(v) for v in [current, *versions])
-    version = {
-        'patch': f'{major}.{minor}.{patch + 1}',
-        'minor': f'{major}.{minor + 1}.0',
-        'major': f'{major + 1}.0.0',
-    }[bump]
-    return next_version(current, versions, version)
-
-
 def version_choices(current, versions):
     choices = []
     for bump, label in [
@@ -94,7 +44,7 @@ def version_choices(current, versions):
             version = bump_version(current, versions, bump)
         except ValueError:
             continue
-        choices.append((version, f'{version}  ({label})'))
+        choices.append((bump, f'{version}  ({label})'))
     return choices
 
 
@@ -119,10 +69,10 @@ def select_version(current, versions):
     print(f'\nSource version: {current}')
     print(f'Highest released/reserved version: {versions[-1] if versions else "none"}')
     choices = version_choices(current, versions)
-    version = choose('Select the next stable SemVer version:',
+    bump = choose('Select the next stable SemVer version:',
                      [*choices, (None, 'Custom stable version')], default=1)
-    if version is not None:
-        return version
+    if bump is not None:
+        return {'bump': bump}
     while True:
         version = input('Version (x.y.z; q to cancel): ').strip()
         if version.lower() in ('q', 'quit', 'cancel'):
@@ -131,7 +81,7 @@ def select_version(current, versions):
             print('Enter a stable x.y.z version')
             continue
         try:
-            return next_version(current, versions, version)
+            return {'version': next_version(current, versions, version)}
         except ValueError as error:
             print(error)
 
@@ -147,8 +97,6 @@ def run(argv=None):
         version.add_argument(f'--{bump}', action='store_const', dest='bump', const=bump,
                              help=f'Automatically apply a SemVer {bump} bump to each selected addon')
     parser.add_argument('--repo', default=DEFAULT_REPO, help=f'GitHub owner/repo (default: {DEFAULT_REPO})')
-    parser.add_argument('--skip-open', action='store_true',
-                        help='Reuse an open release PR that already prepares a selected addon')
     parser.add_argument('--from', dest='editor_from', default='', help='Set inclusive minimum supported editor version (x.y.z)')
     parser.add_argument('--to', dest='editor_to', default='', help='Set exclusive maximum supported editor version (x.y.z)')
     args = parser.parse_args(argv)
@@ -184,52 +132,40 @@ def run(argv=None):
     for addon in selected:
         if addon not in addons:
             raise ValueError(f'Unknown addon: {addon}. Available: {", ".join(sorted(addons))}')
-    if args.skip_open:
-        url = open_release_pr(args.repo, {f'{addons[addon]}/addon.toml' for addon in selected})
-        if url:
-            print(f'Release PR already open: {url}')
-            return
-    changes, releases = prepare_changes(args.repo, sha, index, selected, args.bump, args.version, args.editor_from, args.editor_to)
-    print(f'\nRepository: {args.repo}\nSource: main at {sha}')
-    for addon, version in releases:
-        print(f'Addon: {addon}  Version: {version}  Tag: addon_{addon}_{version}')
-    create_pr(args.repo, sha, changes, releases)
-
-
-def prepare_changes(repo, sha, index, selected, bump=None, explicit=None, lower='', upper=''):
-    index = copy.deepcopy(index)
-    releases = []
-    changes = {}
+    requests = []
     for addon in selected:
-        path = entry(index, addon)['path']
-        files = {name: contents(repo, sha, f'{path}/{name}')
-                 for name in ('addon.toml', 'Cargo.toml', 'Cargo.lock')}
-        manifest = tomllib.loads(files['addon.toml'])
-        if manifest['id'] != addon:
-            raise ValueError('Addon manifest ID does not match its directory')
-        current = manifest['version']
-        stable(current)
-        editor_compatibility(manifest, lower, upper)
-        versions = sorted((v['version'] for v in entry(index, addon)['versions']), key=stable)
-        if explicit:
-            version = next_version(current, [current, *versions], explicit)
-        elif bump:
-            version = bump_version(current, versions, bump)
+        inputs = {'addon': addon}
+        if not args.bump or args.editor_from or args.editor_to:
+            manifest = tomllib.loads(contents(args.repo, sha, f'{addons[addon]}/addon.toml'))
+            if manifest['id'] != addon:
+                raise ValueError(f'Addon manifest ID does not match {addon}')
+        if args.bump:
+            inputs['bump'] = args.bump
         else:
-            print(f'\nAddon: {addon}')
-            version = select_version(current, [current, *versions])
-        prepared = version_files(files['addon.toml'], files['Cargo.toml'], files['Cargo.lock'],
-                                 version, lower, upper)
-        changes.update({f'{path}/{name}': text for name, text in prepared.items()})
-        manifest = tomllib.loads(prepared['addon.toml'])
-        for old in entry(index, addon)['versions']:
-            if old['status'] == 'planned':
-                old['status'] = 'reserved'
-        entry(index, addon)['versions'].append(planned(manifest))
-        releases.append((addon, version))
-    validate(index)
-    changes['addons.json'] = encode(index)
-    return changes, releases
+            item = entry(index, addon)
+            versions = sorted([manifest['version'], *(v['version'] for v in item['versions'])], key=stable)
+            if args.version:
+                inputs['version'] = next_version(manifest['version'], versions, args.version)
+            else:
+                print(f'\nAddon: {addon}')
+                inputs.update(select_version(manifest['version'], versions))
+        if args.editor_from or args.editor_to:
+            editor_compatibility(manifest, args.editor_from, args.editor_to)
+        if args.editor_from:
+            inputs['editor_from'] = args.editor_from
+        if args.editor_to:
+            inputs['editor_to'] = args.editor_to
+        requests.append(inputs)
+
+    for position, inputs in enumerate(requests):
+        try:
+            run = api(args.repo, WORKFLOW,
+                      {'ref': 'main', 'inputs': inputs, 'return_run_details': True})
+            print(f"{inputs['addon']}: {run['html_url']}", flush=True)
+        except (RuntimeError, ValueError, KeyError, TypeError, OSError) as error:
+            remaining = ', '.join(item['addon'] for item in requests[position + 1:]) or 'none'
+            raise RuntimeError(f"Could not confirm dispatch for {inputs['addon']}: {error}\n"
+                               f"Addons still awaiting dispatch: {remaining}") from error
 
 
 def main(argv=None):
@@ -238,7 +174,7 @@ def main(argv=None):
     except (Cancelled, EOFError, KeyboardInterrupt):
         print('\nRelease cancelled.', file=sys.stderr)
         return 130
-    except (RuntimeError, ValueError, KeyError, TypeError, StopIteration, OSError) as error:
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError) as error:
         print(f'Error: {error}', file=sys.stderr)
         return 1
     return 0

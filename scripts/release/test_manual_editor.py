@@ -8,6 +8,7 @@ from unittest.mock import patch
 from addon_release import build_matrix
 from github_api import GitHubError
 import manual_editor as manual
+import manual_source
 from package import asset_name
 import platform_release as platform
 from test_platform_release import Remote
@@ -18,6 +19,21 @@ MARKER = f'Editor source: {SHA}\nManual release run: 42'
 
 
 class ManualTests(unittest.TestCase):
+    def test_explicit_version_must_exceed_source_and_existing_releases(self):
+        changes = {'Cargo.toml': 'new project', 'Cargo.lock': 'new lock'}
+        with (patch.object(manual, 'definition', return_value=({'version': '2.0.0'}, 'v2.0.0')),
+              patch.object(manual, 'versions', return_value={'1.9.9', '2.1.0'}),
+              patch.object(manual, 'Path'),
+              patch.object(manual, 'editor_version_files', return_value=changes) as files,
+              patch.object(manual_source, 'create_bundle') as create):
+            for existing in ('1.9.9', '2.0.0', '2.1.0'):
+                with self.assertRaises(ValueError):
+                    manual.prepare('owner/repo', SHA, 'patch', existing)
+            create.assert_not_called()
+            manual.prepare('owner/repo', SHA, 'patch', '2.5.0')
+            self.assertEqual(files.call_args.args[-1], '2.5.0')
+            create.assert_called_once_with(SHA, manual.BUNDLE, changes, 'Release editor v2.5.0')
+
     def test_selects_bumps_above_stable_tags_and_drafts(self):
         for bump, expected in [('patch', '2.7.5'), ('minor', '2.8.0'), ('major', '3.0.0')]:
             with self.subTest(bump=bump), patch.object(manual, 'git', return_value=(
@@ -49,11 +65,12 @@ class ManualTests(unittest.TestCase):
             base = run_git('rev-parse', 'HEAD')
             run_git('clone', '-q', '--depth=1', source.as_uri(), str(shallow))
             bundle = root / 'artifact' / 'editor.bundle'
-            with patch.object(manual, 'git', side_effect=run_git), patch.object(manual, 'BUNDLE', bundle), (
-                patch.object(manual, 'definition', return_value=({'version': '1.0.0'}, 'v1.0.0'))
-            ), patch.object(manual, 'versions', return_value={'1.0.0'}), (
-                patch.object(manual, 'Path', side_effect=lambda name: source / name)
-            ):
+            with (patch.object(manual_source, 'git', side_effect=run_git),
+                  patch.object(manual, 'BUNDLE', bundle),
+                  patch.object(manual, 'definition', return_value=({'version': '1.0.0'}, 'v1.0.0')),
+                  patch.object(manual, 'versions', return_value={'1.0.0'}),
+                  patch.object(manual, 'Path', side_effect=lambda name: source / name),
+                  patch.object(manual_source, 'Path', side_effect=lambda name: source / name)):
                 manual.prepare('owner/repo', base, 'patch')
                 self.assertEqual(run_git('rev-parse', 'HEAD'), base)
                 sha = run_git('bundle', 'list-heads', str(bundle)).split()[0]
@@ -86,6 +103,8 @@ class ManualTests(unittest.TestCase):
                 release['draft'] = remote.draft
 
             with patch.multiple(manual, git=git, api=lambda *args: release, gh=gh), (
+                patch.object(manual_source, 'git', git)
+            ), (
                 patch.object(manual, 'definition', return_value=({}, TAG))
             ), patch.object(manual, 'release_pages', return_value=[[]]) as releases, (
                 patch.object(manual, 'tag_sha', side_effect=lambda repo, tag: tags.get(tag))

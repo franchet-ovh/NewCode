@@ -70,7 +70,7 @@ In GitHub Actions, open **Release editor**, choose **Run workflow** from `main`,
 
 If a build or publication fails, use **Re-run failed jobs** on the original Actions run within the seven-day artifact retention period. This reuses the saved source and successful build artifacts. Publication verifies existing uploads before continuing and stops on a conflicting tag or asset. Approve the `release-version` jobs if the repository requires environment review.
 
-To prepare an editor release PR, use Python 3.11+ and an authenticated GitHub CLI (`gh auth login`) with Contents and Pull requests write access:
+To dispatch **Release editor** from the command line, use Python 3.11+ and an authenticated GitHub CLI (`gh auth login`) with Actions write access:
 
 ```sh
 python3 scripts/release/release_editor.py
@@ -79,9 +79,7 @@ python3 scripts/release/release_editor.py --version 0.8.0
 python3 scripts/release/release_editor.py --with-addon
 ```
 
-By default, the helper proposes the next patch version above remote main and existing editor releases/drafts. Use `--patch`, `--minor`, or `--major` to calculate another bump, or `--version x.y.z` to choose a newer stable version explicitly. These flags are mutually exclusive. Editor and addon release versions are independent; addon tags and prereleases do not influence editor bumps. `--repo owner/repo` selects another repository.
-
-The helper reads one immutable main revision, validates the requested changes, and creates a branch and PR containing the editor Cargo.toml and local Cargo.lock version changes. `--with-addon` includes minor bumps for all indexed source addons in the same PR. Local files and your checkout are untouched. Merge after review and CI; the main push tests and packages that exact commit, then creates the release. Preparation does not create a release or tag.
+The helper dispatches the workflow on `main` and prints the run URL. It defaults to patch. Use `--minor`, `--major`, or `--version x.y.z` to choose another increment or an explicit version above the source and all stable editor tags and releases. `--repo owner/repo` selects another repository. `--with-addon` also dispatches one independent minor release per indexed source addon in that repository.
 
 The **Tests and releases** workflow handles editor and addon releases. On a main push it compares package versions before and after the push. Only increased versions publish: editor Cargo.toml/Cargo.lock must agree; addons additionally require a matching addon.toml. Other TOML edits and existing planned index entries run checks without publishing. Tags are `v<x.y.z>` for the editor and `addon_<id>_<x.y.z>` for addons. Saving a draft or pushing a tag alone does not build downloads.
 
@@ -108,9 +106,9 @@ Formatting, Clippy, test compilation, test execution, and optimized builds run w
 
 Addon releases use committed metadata. The root [`addons.json`](addons.json) records every addon, its source directory, version history, editor/protocol compatibility, publication state, and verified per-platform download metadata. Archives remain on GitHub releases as `addon_<id>_<x.y.z>`. The installer reads the index once and displays only each addon's newest **published** version compatible with the current editor, protocol, and platform. Older compatible versions remain available; no release-history scan is needed. An incompatible installed addon remains visible for management and removal.
 
-In **Actions → Release addon → Run workflow**, select the `main` branch, an addon, and a patch, minor, or major increment. The workflow opens a version-bump PR and prints its URL in the job log. If an open release PR already includes that addon, the workflow reports its URL. Review the PR and merge it after checks pass. The resulting **Tests and releases** main run builds and publishes every configured target for that addon, including Linux musl targets where applicable. See [release permissions](.github/RELEASE_PERMISSIONS.md) for credential setup.
+In **Actions → Release addon → Run workflow**, select `main`, an addon, and a patch, minor, or major increment. You can also supply an explicit version or editor compatibility bounds. The workflow saves a detached version commit, builds and checks every configured target, then publishes the tagged commit and registers its packages in `addons.json`. This includes both Linux musl targets for workspace addons. See [release permissions](.github/RELEASE_PERMISSIONS.md) for credential setup.
 
-You can also prepare a release with Python 3.11+ and an authenticated GitHub CLI (`gh auth login`) with repository Contents and Pull requests write access:
+You can dispatch the same workflow with Python 3.11+ and an authenticated GitHub CLI (`gh auth login`) with Actions write access:
 
 ```sh
 python3 scripts/release/release_addon.py
@@ -123,13 +121,11 @@ python3 scripts/release/release_addon.py --addon lsp-rust --patch --to 0.6.0
 python3 scripts/release/release_addon.py --all --patch --from 0.5.0 --to 0.6.0
 ```
 
-The helper reads an immutable remote `main` revision, validates the complete batch, then creates one `release/addons-*` branch and PR targeting main. It commits the selected addons' `addon.toml`, Cargo package versions, local package entries in their lockfiles, and planned index records together. Local files and your checkout are untouched. It prints the PR URL; merge after review and CI to publish. A failure after branch creation reports the branch to use when recovering the PR.
+The script dispatches one run per selected addon on `main` and prints each run URL. Repeat `--addon` to select several, use `--all` for every indexed source addon, or omit both to choose an addon interactively. Without a bump or version flag, the interactive menu defaults to patch. Noninteractive use requires explicit addon selection and a bump or version flag. `--repo owner/repo` selects a repository with the same workflow and index.
 
-Omitting both `--addon` and `--all` offers an addon list, including language addons. Repeat `--addon` to select several, or use `--all` for every indexed source addon. Without a bump flag the interactive helper offers patch, minor, major, and custom stable SemVer choices; Enter selects patch. `--major`, `--minor`, `--patch`, and `--version` are mutually exclusive. Noninteractive use requires explicit addon selection and a version/bump flag. Each addon uses the maximum of its source and indexed published/reserved/planned versions as its baseline; an explicit version must exceed both. `--repo owner/repo` selects another repository with the same workflow and index.
+Each addon uses its source version, the latest index entries, and any existing tags or releases to determine the next version. `--from x.y.z` changes the inclusive lower editor bound and `--to x.y.z` changes the exclusive upper bound. Omitted bounds retain their source values. Rerun a failed workflow to reuse its saved commit and build artifacts while they are available.
 
-`--from x.y.z` changes the inclusive lower editor bound; `--to x.y.z` changes the exclusive upper bound. Omitted bounds retain their source values. Bounds apply to every selected addon and require a valid existing `>=x.y.z, <x.y.z` range with lower less than upper. These compatibility edits are committed alongside the version bump and subsequently reach archives and catalogs.
-
-An addon publishes only when its version increases in a main push. Bump addon.toml, Cargo.toml, and the local package entry in Cargo.lock together. A manual TOML/lockfile bump works without editing addons.json because publication records its plan after its architecture checks pass. New plans receive a frozen `expected_targets` list. A release becomes published with its first verified architecture, and subsequent jobs may append missing target packages. Existing package checksums, release identity, compatibility, and target plans remain immutable; historical published records without that marker cannot be extended. Code, dependency, compatibility, and index-only changes do not publish unchanged versions. The installer immediately selects the newest compatible published package for its own target, retaining an older compatible version where the new architecture is unavailable. Each architecture includes its own catalog and `SHA256SUMS-<platform>`; combined `addons.json` and `SHA256SUMS` assets are added after all addon targets exist.
+For main-push releases, publication requires a version increase. Bump addon.toml, Cargo.toml, and the local package entry in Cargo.lock together. A manual TOML/lockfile bump works without editing addons.json because publication records its plan after its architecture checks pass. New plans receive a frozen `expected_targets` list. A release becomes published with its first verified architecture, and subsequent jobs may append missing target packages. Existing package checksums, release identity, compatibility, and target plans remain immutable; historical published records without that marker cannot be extended. Code, dependency, compatibility, and index-only changes do not publish unchanged versions. The installer immediately selects the newest compatible published package for its own target, retaining an older compatible version where the new architecture is unavailable. Each architecture includes its own catalog and `SHA256SUMS-<platform>`; combined `addons.json` and `SHA256SUMS` assets are added after all addon targets exist.
 
 After each architecture publishes, its job uses the `release-version` environment and release GitHub App to append verified archive names, sizes, targets, and SHA-256 hashes to main's index. Updates use file-SHA conflict checks with bounded retries and jitter to preserve simultaneous architecture registrations. Index-only pushes do not schedule another release. Planned versions and historical reserved drafts are never offered for installation.
 
@@ -137,7 +133,7 @@ In repository Settings → Environments → `release-version`, allow the exact *
 
 Retry failed architecture jobs in the original **Tests and releases** main run to reuse its tested commit and immutable tag. Already published architectures stay available when another architecture fails. If registration fails after upload, retry that architecture's publication job to verify existing assets and repair its index entry. To supersede failed build inputs, prepare a newer version; unrelated later pushes do not retry failed releases automatically.
 
-Merge these workflow, index, and script changes into main before using the helper. The helper discovers indexed source addons; add an empty index entry to select a new addon through it. A newly added addon with consistent committed TOML/lockfile versions can publish its first version directly on main, and publication creates its index entry. CI validates index history and planned/source metadata. Check the index locally with:
+The helper discovers indexed source addons; add an empty index entry to select a new addon through it. A newly added addon with consistent committed TOML/lockfile versions can publish its first version directly on main, and publication creates its index entry. CI validates index history and planned/source metadata. Check the index locally with:
 
 ```sh
 python3 scripts/release/addon_index.py check

@@ -192,6 +192,16 @@ def next_version(current, versions, explicit=''):
     return f'{previous[0]}.{previous[1]}.{previous[2] + 1}'
 
 
+def bump_version(current, versions, bump):
+    major, minor, patch = max(stable(v) for v in [current, *versions])
+    version = {
+        'patch': f'{major}.{minor}.{patch + 1}',
+        'minor': f'{major}.{minor + 1}.0',
+        'major': f'{major + 1}.0.0',
+    }[bump]
+    return next_version(current, versions, version)
+
+
 def version_files(manifest_text, project_text, lock_text, version, lower='', upper=''):
     """Prepare all three metadata files without writing or resolving dependencies."""
     stable(version)
