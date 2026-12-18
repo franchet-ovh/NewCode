@@ -13,21 +13,117 @@ on:
         default: patch
         type: choice
         options: [patch, minor, major]
+      version:
+        description: Explicit addon version (overrides bump)
+        type: string
+      editor_from:
+        description: Inclusive minimum supported editor version
+        type: string
+      editor_to:
+        description: Exclusive maximum supported editor version
+        type: string
 permissions:
   contents: read
+concurrency:
+  group: manual-addon-release-${{ inputs.addon }}
+  cancel-in-progress: false
+  queue: max
 jobs:
   prepare:
     if: github.ref == 'refs/heads/main'
-    concurrency:
-      group: manual-addon-release
-      cancel-in-progress: false
     runs-on: ubuntu-24.04
     environment: release-version
+    permissions:
+      actions: read
+      contents: write
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      matrix: ${{ steps.source.outputs.matrix }}
+      image: ${{ steps.builder.outputs.image }}
+    env:
+      GH_REPO: ${{ github.repository }}
+      BASE_SHA: ${{ github.sha }}
+      ADDON: ${{ inputs.addon }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
-      - name: Create release preparation App token
+      - id: builder
+        run: python3 scripts/ci/image.py resolve
+      - name: Look for source from an earlier attempt
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/manual_addon.py find-bundle
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        if: steps.previous.outputs.artifact-id != ''
+        with:
+          artifact-ids: ${{ steps.previous.outputs.artifact-id }}
+          github-token: ${{ github.token }}
+          path: release-source
+      - name: Prepare detached release commit
+        if: steps.previous.outputs.artifact-id == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUMP: ${{ inputs.bump }}
+          ADDON_VERSION: ${{ inputs.version }}
+          EDITOR_FROM: ${{ inputs.editor_from }}
+          EDITOR_TO: ${{ inputs.editor_to }}
+        run: python3 scripts/release/manual_addon.py prepare
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: steps.previous.outputs.artifact-id == ''
+        with:
+          name: addon-release-source
+          path: release-source/addon.bundle
+          if-no-files-found: error
+          retention-days: 7
+      - name: Verify release source and select targets
+        id: source
+        run: python3 scripts/release/manual_addon.py restore
+  build:
+    needs: prepare
+    uses: ./.github/workflows/component-checks.yml
+    with:
+      source-sha: ${{ github.sha }}
+      source-bundle: addon-release-source
+      source-bundle-file: addon.bundle
+      release-sha: ${{ needs.prepare.outputs.sha }}
+      matrix: ${{ needs.prepare.outputs.matrix }}
+      image: ${{ needs.prepare.outputs.image }}
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    environment: release-version
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      BASE_SHA: ${{ github.sha }}
+      RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+      ADDON: ${{ inputs.addon }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: addon-release-source
+          path: release-source
+      - name: Verify release checkout
+        run: python3 scripts/release/manual_source.py release-source/addon.bundle
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: release-${{ inputs.addon }}-*
+          path: dist
+      - name: Publish complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/manual_addon.py publish
+      - name: Create index App token
         id: release-token
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510
         with:
@@ -36,12 +132,7 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
-          permission-pull-requests: write
-      - name: Prepare addon release pull request
+      - name: Register verified addon packages
         env:
           GH_TOKEN: ${{ steps.release-token.outputs.token }}
-          GH_REPO: ${{ github.repository }}
-          ADDON: ${{ inputs.addon }}
-          BUMP: ${{ inputs.bump }}
-        run: |
-          python3 scripts/release/release_addon.py --repo "$GH_REPO" --addon="$ADDON" "--$BUMP" --skip-open
+        run: python3 scripts/release/manual_addon.py index

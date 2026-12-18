@@ -51,6 +51,12 @@ def validate(index):
                         or not set(expected).issubset(set(RELEASE_TARGETS + MACOS_TARGETS + CONTAINER_TARGETS))
                         or any(p['target'] not in expected for p in version['packages'])):
                     raise ValueError('Invalid incremental release targets')
+            if 'detached_source' in version:
+                sha = version['detached_source']
+                if not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{40}', sha) or 'expected_targets' not in version:
+                    raise ValueError('Invalid detached addon release source')
+                if version['status'] == 'published' and {p['target'] for p in version['packages']} != set(version['expected_targets']):
+                    raise ValueError('Detached addon release must have all configured packages')
             if version['status'] == 'published':
                 validate_packages(addon_id, version)
             elif version['packages']:
@@ -95,7 +101,7 @@ def record(index, addon_id, version):
     for item in entry(index, addon_id)['versions']:
         if item['version'] == version:
             return item
-    raise ValueError(f'Addon {addon_id} version {version} is not indexed; prepare a release PR first')
+    raise ValueError(f'Addon {addon_id} version {version} is not indexed')
 
 
 def planned(manifest):
@@ -129,6 +135,8 @@ def validate_source(root=ROOT, index=None):
     for addon in index['addons']:
         for version in addon['versions']:
             if version['status'] != 'planned':
+                continue
+            if 'detached_source' in version:
                 continue
             if addon['id'] not in definitions:
                 raise ValueError(f"Planned addon has no source: {addon['id']}")
@@ -167,12 +175,16 @@ def ensure_plan(index, manifest):
     return result
 
 
-def ensure_remote_plan(repo, manifest, incremental=False):
+def ensure_remote_plan(repo, manifest, incremental=False, *, detached_source=None):
     for attempt in range(INDEX_WRITE_ATTEMPTS):
         index, blob_sha = remote(repo)
         updated = ensure_plan(index, manifest)
+        item = record(updated, manifest['id'], manifest['version'])
+        if updated == index and item.get('detached_source') != detached_source:
+            raise ValueError('Addon version is already planned for another release source')
+        if detached_source is not None:
+            item['detached_source'] = detached_source
         if incremental:
-            item = record(updated, manifest['id'], manifest['version'])
             expected = sorted(release_targets(manifest))
             if item.get('expected_targets', expected) != expected:
                 raise ValueError('Incremental release targets differ from the original plan')
@@ -271,6 +283,8 @@ def register(index, addon_id, tag, catalog):
         incoming = catalog['packages']
         if not incoming or len({p['target'] for p in incoming}) != len(incoming):
             raise ValueError('Expected unique verified incremental packages')
+        if 'detached_source' in item and {p['target'] for p in incoming} != set(item['expected_targets']):
+            raise ValueError('Detached addon release must register all configured packages together')
         for package in incoming:
             target = package['target']
             if target not in item['expected_targets'] or (target in packages and packages[target] != package):

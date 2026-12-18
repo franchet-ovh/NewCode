@@ -8,6 +8,7 @@ from unittest.mock import patch
 from addon_release import build_matrix
 from github_api import GitHubError
 import manual_editor as manual
+import manual_source
 from package import asset_name
 import platform_release as platform
 from test_platform_release import Remote
@@ -49,11 +50,12 @@ class ManualTests(unittest.TestCase):
             base = run_git('rev-parse', 'HEAD')
             run_git('clone', '-q', '--depth=1', source.as_uri(), str(shallow))
             bundle = root / 'artifact' / 'editor.bundle'
-            with patch.object(manual, 'git', side_effect=run_git), patch.object(manual, 'BUNDLE', bundle), (
-                patch.object(manual, 'definition', return_value=({'version': '1.0.0'}, 'v1.0.0'))
-            ), patch.object(manual, 'versions', return_value={'1.0.0'}), (
-                patch.object(manual, 'Path', side_effect=lambda name: source / name)
-            ):
+            with (patch.object(manual_source, 'git', side_effect=run_git),
+                  patch.object(manual, 'BUNDLE', bundle),
+                  patch.object(manual, 'definition', return_value=({'version': '1.0.0'}, 'v1.0.0')),
+                  patch.object(manual, 'versions', return_value={'1.0.0'}),
+                  patch.object(manual, 'Path', side_effect=lambda name: source / name),
+                  patch.object(manual_source, 'Path', side_effect=lambda name: source / name)):
                 manual.prepare('owner/repo', base, 'patch')
                 self.assertEqual(run_git('rev-parse', 'HEAD'), base)
                 sha = run_git('bundle', 'list-heads', str(bundle)).split()[0]
@@ -86,6 +88,8 @@ class ManualTests(unittest.TestCase):
                 release['draft'] = remote.draft
 
             with patch.multiple(manual, git=git, api=lambda *args: release, gh=gh), (
+                patch.object(manual_source, 'git', git)
+            ), (
                 patch.object(manual, 'definition', return_value=({}, TAG))
             ), patch.object(manual, 'release_pages', return_value=[[]]) as releases, (
                 patch.object(manual, 'tag_sha', side_effect=lambda repo, tag: tags.get(tag))

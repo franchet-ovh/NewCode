@@ -1,16 +1,63 @@
 #!/usr/bin/env python3
 """Prepare an editor version-bump PR, optionally including addon minor bumps."""
 import argparse
+import base64
 import re
 import shutil
 import sys
 import tomllib
+import uuid
 
-from addon_release import next_version, stable
-from github_api import api, release_pages
-from release_addon import DEFAULT_REPO, bump_version, gh, contents, create_pr, prepare_changes
-from addon_index import remote
+from addon_release import bump_version, next_version, stable, version_files
+from github_api import api, gh, release_pages
+from release_addon import DEFAULT_REPO, contents
+from addon_index import encode, ensure_plan, entry, remote
 from prepare_version import editor_version_files
+
+
+def create_pr(repo, sha, changes, releases, title):
+    # A single tree/commit publishes the complete batch to the new branch.
+    tree = []
+    for path, content in sorted(changes.items()):
+        blob = api(repo, 'git/blobs', {'content': base64.b64encode(content.encode()).decode(), 'encoding': 'base64'})
+        tree.append({'path': path, 'mode': '100644', 'type': 'blob', 'sha': blob['sha']})
+    base = api(repo, f'git/commits/{sha}')
+    tree = api(repo, 'git/trees', {'base_tree': base['tree']['sha'], 'tree': tree})
+    commit = api(repo, 'git/commits', {'message': title, 'tree': tree['sha'], 'parents': [sha]})
+    branch = f'release/addons-{sha[:12]}-{uuid.uuid4().hex[:12]}'
+    api(repo, 'git/refs', {'ref': f'refs/heads/{branch}', 'sha': commit['sha']})
+    url = f'https://github.com/{repo}/tree/{branch}'
+    body = ('Prepare independently versioned releases:\n\n' +
+            '\n'.join(f'- `{addon}`: `{version}`' for addon, version in releases) +
+            '\n\nAfter merging, main CI builds the committed versions. The addon index exposes downloads only after successful publication.')
+    try:
+        pull = api(repo, 'pulls', {'title': title, 'head': branch, 'base': 'main', 'body': body})
+    except (RuntimeError, OSError) as error:
+        raise RuntimeError(f'Branch created: {url}\nPR creation failed: {error}\n'
+                           f'Create a PR from {branch} to main; do not rerun the helper for this release.') from error
+    print(f"Release PR created: {pull['html_url']}\nMerge after review and CI to publish the addons.")
+
+
+def prepare_addon_changes(repo, sha, index, selected):
+    releases = []
+    changes = {}
+    for addon in selected:
+        path = f'addons/{addon}'
+        files = {name: contents(repo, sha, f'{path}/{name}')
+                 for name in ('addon.toml', 'Cargo.toml', 'Cargo.lock')}
+        manifest = tomllib.loads(files['addon.toml'])
+        if manifest['id'] != addon:
+            raise ValueError('Addon manifest ID does not match its directory')
+        versions = [item['version'] for item in entry(index, addon)['versions']]
+        version = bump_version(manifest['version'], versions, 'minor')
+        prepared = version_files(files['addon.toml'], files['Cargo.toml'], files['Cargo.lock'], version)
+        changes.update({f'{path}/{name}': text for name, text in prepared.items()})
+        index = ensure_plan(index, tomllib.loads(prepared['addon.toml']))
+        releases.append((addon, version))
+    if releases:
+        changes['addons.json'] = encode(index)
+    return changes, releases
+
 
 def validate_version(version):
     if not isinstance(version, str):
@@ -82,7 +129,7 @@ def run(argv=None):
             raise ValueError('GitHub truncated the source tree')
         paths = {item['path'] for item in tree['tree'] if item['type'] == 'blob'}
         selected = sorted(a['id'] for a in index['addons'] if a['path'] + '/addon.toml' in paths)
-        addon_changes, addon_releases = prepare_changes(args.repo, sha, index, selected, bump='minor')
+        addon_changes, addon_releases = prepare_addon_changes(args.repo, sha, index, selected)
         changes.update(addon_changes)
         releases.extend(addon_releases)
     create_pr(args.repo, sha, changes, releases, title=f'chore: release editor {chosen}')

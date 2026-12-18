@@ -48,13 +48,13 @@ class ReleaseEditorTests(unittest.TestCase):
         index={'schema':1,'addons':[{'id':'fixture','path':'addons/fixture','versions':[]}]}
         with patch.object(cli, 'remote', return_value=(index,'blob')), \
              patch.object(cli, 'api',return_value={'tree':[{'type':'blob','path':'addons/fixture/addon.toml'}]}), \
-             patch.object(cli, 'prepare_changes',return_value=({'addons/fixture/addon.toml':'new'},[('fixture','1.1.0')])) as addons:
+             patch.object(cli, 'prepare_addon_changes',return_value=({'addons/fixture/addon.toml':'new'},[('fixture','1.1.0')])) as addons:
             code,pr=self.invoke(['--with-addon'])
         self.assertEqual(code,0)
         pr.assert_called_once()
         self.assertEqual(pr.call_args.args[3],[('editor','0.8.1'),('fixture','1.1.0')])
         self.assertIn('addons/fixture/addon.toml',pr.call_args.args[2])
-        self.assertEqual(addons.call_args.kwargs,{'bump':'minor'})
+        self.assertEqual(addons.call_args.args[2:], (index, ['fixture']))
 
     def test_source_discovery_is_pinned_and_validates_editor_identity(self):
         with patch.object(cli,'gh',side_effect=[SHA,PROJECT]) as gh:
