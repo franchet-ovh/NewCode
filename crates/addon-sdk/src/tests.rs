@@ -152,3 +152,17 @@ fn automatic_issue_and_review_managers_preserve_forge_defaults() {
     environment.review_manager = "gitlab".into();
     assert_eq!(environment.review_destination("local-issues"), "gitlab");
 }
+
+#[test]
+fn delete_agent_issue_defaults_to_regular_deletion() {
+    let mut request = json!({"kind": "delete_agent_issue", "id": "job", "group": "issue"});
+    assert!(matches!(
+        serde_json::from_value::<Service>(request.clone()).unwrap(),
+        Service::DeleteAgentIssue { force: false, .. }
+    ));
+    request["force"] = json!(true);
+    assert!(matches!(
+        serde_json::from_value::<Service>(request).unwrap(),
+        Service::DeleteAgentIssue { force: true, .. }
+    ));
+}

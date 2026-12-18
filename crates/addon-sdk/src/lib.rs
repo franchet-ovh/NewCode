@@ -502,6 +502,8 @@ pub enum Service {
     DeleteAgentIssue {
         id: String,
         group: String,
+        #[serde(default)]
+        force: bool,
     },
     /// Restricted to Agents: delete a local issue group after confirming it is closed on GitHub.
     PruneClosedAgentIssue {

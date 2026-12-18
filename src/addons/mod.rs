@@ -528,7 +528,7 @@ impl Addons {
                 && !task.background()
             {
                 ServiceReply::error("context", "Workspace changed")
-            } else if let Service::DeleteAgentIssue { id, group }
+            } else if let Service::DeleteAgentIssue { id, group, .. }
             | Service::PruneClosedAgentIssue { id, group } = &execution_service
             {
                 crate::app_paths::agents()
@@ -541,6 +541,10 @@ impl Addons {
                             workspace.as_deref(),
                             &deletion_harnesses,
                             pruning_sources.as_deref(),
+                            matches!(
+                                &execution_service,
+                                Service::DeleteAgentIssue { force: true, .. }
+                            ),
                         )
                     })
                     .map(|deleted| {

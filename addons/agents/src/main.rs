@@ -807,7 +807,7 @@ impl Panel for App {
             self.jobs.cancel(&id);
         }
         if let Some(id) = self.pending_remove.clone() {
-            let mut confirm = false;
+            let mut confirm = None;
             let mut dismiss = false;
             egui::Modal::new(egui::Id::new("remove_agent_job")).show(ctx, |ui| {
                 ui.heading("Delete issue from Agents?");
@@ -822,19 +822,25 @@ impl Panel for App {
                         }
                     }
                 }
-                ui.label("Delete the local jobs for this issue, their saved sessions, and any clean worktree. The issue, any review request, and branches are kept. If the issue is still eligible, the queue can pick it up again.");
-                ui.horizontal(|ui| {
+                ui.label("Delete the local jobs for this issue, their saved sessions, and the local worktree. The issue, any review request, and branches are kept. If the issue is still eligible, the queue can pick it up again.");
+                ui.label("Regular deletion requires a clean worktree. Force deletion discards tracked edits, untracked files, and ignored files in the local worktree.");
+                ui.horizontal_wrapped(|ui| {
                     let available = self.jobs.records.get(&id).is_some_and(|job| self.jobs.can_delete(job));
-                    confirm = ui.add_enabled(available, egui::Button::new("Delete issue")).clicked();
+                    if ui.add_enabled(available, egui::Button::new("Delete issue")).clicked() {
+                        confirm = Some(false);
+                    }
+                    if ui.add_enabled(available, egui::Button::new("Force delete issue")).clicked() {
+                        confirm = Some(true);
+                    }
                     dismiss = ui.button("Cancel").clicked();
                 });
             });
-            if confirm || dismiss {
+            if confirm.is_some() || dismiss {
                 self.pending_remove = None;
             }
-            if confirm {
+            if let Some(force) = confirm {
                 self.error = None;
-                if let Err(error) = self.jobs.remove(id) {
+                if let Err(error) = self.jobs.remove(id, force) {
                     self.error = Some(error);
                 }
                 ctx.request_repaint();
