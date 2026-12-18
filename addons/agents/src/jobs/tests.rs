@@ -272,6 +272,7 @@ fn deletion_replies_keep_both_jobs_on_failure_and_clear_both_on_success() {
         owner: "github".into(),
         workspace: repo,
         worktree: root.join("worktrees").join(&id),
+        worktree_runtime: None,
         request,
         status: "published".into(),
         message: "Published".into(),
@@ -331,6 +332,7 @@ fn startup_prune_snapshots_github_groups_and_refreshes_deleted_jobs() {
         owner: "github".into(),
         workspace: repo,
         worktree: PathBuf::new(),
+        worktree_runtime: None,
         request,
         status: "merged".into(),
         message: String::new(),
@@ -1203,4 +1205,39 @@ fn command(directory: &Path, args: &[&str]) -> Result<String, String> {
         return Err(String::from_utf8_lossy(&output.stderr).trim().into());
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().into())
+}
+
+#[test]
+fn container_fingerprint_matches_host_fingerprint_for_publishable_files() {
+    let (_temp, repo, ..) = fixture();
+    fs::remove_file(repo.join("file")).unwrap();
+    fs::write(repo.join(".gitignore"), "ignored\n").unwrap();
+    fs::write(repo.join("ignored"), "ignored").unwrap();
+    fs::write(repo.join("new file\n"), b"\x00binary").unwrap();
+    std::os::unix::fs::symlink("missing target", repo.join("link")).unwrap();
+
+    let script = include_str!("../../../../crates/addon-support/src/agent_fingerprint.py");
+    let fingerprint = || {
+        let output = Command::new("python3")
+            .args(["-I", "-c", script])
+            .arg(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let before = fingerprint();
+    assert_eq!(before, worktree_fingerprint(&repo).unwrap());
+    command(&repo, &["add", "--all"]).unwrap();
+    command(&repo, &["commit", "-m", "Agent change"]).unwrap();
+    // Staging removes the deleted entry from the index. Match the host after
+    // that transition and confirm edits are still detected.
+    let committed = fingerprint();
+    assert_eq!(committed, worktree_fingerprint(&repo).unwrap());
+    fs::write(repo.join("new file\n"), "edited").unwrap();
+    assert_ne!(committed, fingerprint());
 }

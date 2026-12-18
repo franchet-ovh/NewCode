@@ -110,7 +110,8 @@ pub(super) fn execute(
         | Service::PrepareGithubDraft { .. }
         | Service::AgentTaskSummary
         | Service::ManageAddons
-        | Service::OpenWorkspace { .. } => {
+        | Service::OpenWorkspace { .. }
+        | Service::OpenAgentWorktree { .. } => {
             ServiceReply::error("host", "Must be routed by the editor")
         }
         Service::Assistants

@@ -4,8 +4,10 @@ use focus_addon_sdk::{
     AgentSessionUpdate, AgentWorkerEvent, AgentWorkerInput, GitOperation, Manifest, Service,
     ServiceReply,
 };
-use focus_addon_support::agent::{self as services, Lease, Worker, worktree_fingerprint};
+use focus_addon_support::agent::{self as services, Lease, Worker};
 use focus_addon_support::{host::Host, runtime::Runtime};
+#[cfg(test)]
+use services::worktree_fingerprint;
 use std::{
     collections::BTreeMap,
     fs,
@@ -557,7 +559,7 @@ impl Manager {
                 if request.retry {
                     return Err("The job no longer exists".into());
                 }
-                if root.join("worktrees").join(&id).exists() {
+                if fs::symlink_metadata(root.join("worktrees").join(&id)).is_ok() {
                     return Err("An untracked worktree already exists for this issue; inspect it before starting again".into());
                 }
             }
@@ -632,8 +634,12 @@ impl Manager {
             worktree: if planning {
                 PathBuf::new()
             } else {
-                previous_worktree.unwrap_or_else(|| root.join("worktrees").join(&id))
+                previous_worktree.unwrap_or_default()
             },
+            worktree_runtime: self
+                .records
+                .get(&id)
+                .and_then(|r| r.worktree_runtime.clone()),
             request,
             status: "preparing".into(),
             message: if planning {
@@ -863,8 +869,10 @@ impl Manager {
                     && matches!(status.as_str(), "publishing" | "merging") =>
             {
                 let git = |args: &[&str]| {
-                    let mut command = Command::new("git");
-                    command.current_dir(&record.worktree).args(args);
+                    let runtime = record.worktree_runtime.clone().map(Runtime::from);
+                    let mut command =
+                        services::worktree_git_command(&record.worktree, runtime.as_ref());
+                    command.args(args);
                     services::run_cancelled(command, None, None, None).result()
                 };
                 if git(&["rev-parse", "HEAD"])?.trim() != head
@@ -874,7 +882,7 @@ impl Manager {
                 {
                     return Err("Worktree changed after the leased push".into());
                 }
-                record.tree_fingerprint = Some(worktree_fingerprint(&record.worktree)?);
+                record.tree_fingerprint = Some(record_fingerprint(&record)?);
                 if status == "publishing" {
                     let key = if owner == "local-issues" {
                         "prepared_review_head"
@@ -1220,22 +1228,18 @@ fn apply_worker_event(record: &mut AgentRecord, event: AgentWorkerEvent) -> Resu
     Ok(())
 }
 
-fn finish_job(
-    record: &mut AgentRecord,
-    planning: bool,
-    git: &impl Fn(&Path, &[&str]) -> Result<String, String>,
-) -> Result<(), String> {
+fn finish_job(record: &mut AgentRecord, planning: bool) -> Result<(), String> {
     let result = record
         .result
         .as_ref()
         .ok_or("Assistant did not return a structured result")?;
     if result.status == "ready" && record.request.metadata["rebase_repair_pending"] == true {
         let conflict = rebase_conflict(record)?;
-        let git = |args: &[&str]| git(&record.worktree, args);
-        check_rebase_worktree(&record.worktree, &record.request.branch, &git)?;
+        let git = |args: &[&str]| local_git(record, args, None);
+        check_rebase_worktree(record, &record.request.branch, &git)?;
         git(&["merge-base", "--is-ancestor", &conflict.base_commit, "HEAD"])
             .map_err(|_| "The resolved branch must contain the fetched PR base")?;
-        record.tree_fingerprint = Some(worktree_fingerprint(&record.worktree)?);
+        record.tree_fingerprint = Some(record_fingerprint(record)?);
         let metadata = record.request.metadata.as_object_mut().unwrap();
         for key in [
             "rebase_repair_pending",
@@ -1254,7 +1258,7 @@ fn finish_job(
     .into();
     record.message = services::scrub(&result.summary, None);
     if record.status == "completed" && !planning && record.tree_fingerprint.is_none() {
-        record.tree_fingerprint = Some(worktree_fingerprint(&record.worktree)?);
+        record.tree_fingerprint = Some(record_fingerprint(record)?);
     }
     Ok(())
 }
@@ -1271,8 +1275,18 @@ fn rebase_conflict(record: &AgentRecord) -> Result<focus_addon_sdk::AgentRebaseC
     Ok(conflict)
 }
 
+fn record_fingerprint(record: &AgentRecord) -> Result<String, String> {
+    let runtime = record.worktree_runtime.clone().map(Runtime::from);
+    if let Some(runtime) = &runtime
+        && !services::container_worktree_exists(runtime, &record.worktree, false)?
+    {
+        return Err("The Dev Container agent worktree is missing".into());
+    }
+    services::fingerprint(&record.worktree, runtime.as_ref())
+}
+
 fn check_rebase_worktree(
-    worktree: &Path,
+    record: &AgentRecord,
     branch: &str,
     git: &impl Fn(&[&str]) -> Result<String, String>,
 ) -> Result<(), String> {
@@ -1285,15 +1299,12 @@ fn check_rebase_worktree(
         "sequencer",
         "BISECT_START",
     ] {
-        let path = worktree.join(git(&["rev-parse", "--git-path", marker])?);
-        match fs::symlink_metadata(path) {
-            Ok(_) => {
-                return Err(format!(
-                    "Git operation still in progress ({marker}); worktree retained"
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error.to_string()),
+        let path = git(&["rev-parse", "--git-path", marker])?;
+        let runtime = record.worktree_runtime.clone().map(Runtime::from);
+        if services::worktree_git_marker(&record.worktree, runtime.as_ref(), Path::new(&path))? {
+            return Err(format!(
+                "Git operation still in progress ({marker}); worktree retained"
+            ));
         }
     }
     if git(&["branch", "--show-current"])? != branch
@@ -1310,23 +1321,35 @@ fn check_rebase_worktree(
     Ok(())
 }
 
-fn container_worktree(
-    runtime: &Runtime,
+fn local_git(
     record: &AgentRecord,
-    host_common: &Path,
-) -> Result<PathBuf, String> {
+    args: &[&str],
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    let runtime = record.worktree_runtime.clone().map(Runtime::from);
+    let mut command = services::worktree_git_command(&record.worktree, runtime.as_ref());
+    command.args(args);
+    services::run_cancelled(command, None, None, cancel)
+        .result()
+        .map(|output| output.trim().into())
+}
+
+fn check_container_registration(
+    runtime: &Runtime,
+    path: &Path,
+    exists: bool,
+) -> Result<(), String> {
+    let mut command = runtime.command("git");
+    command.args(["worktree", "list", "--porcelain", "-z"]);
+    let listing = services::run_cancelled(command, None, None, None).result()?;
+    if services::registered_worktree(&listing, path).is_some() != exists {
+        return Err("The Dev Container agent path and Git worktree registration disagree; inspect the retained checkout".into());
+    }
+    Ok(())
+}
+
+fn check_shared_metadata(runtime: &Runtime, host_common: &Path) -> Result<PathBuf, String> {
     let container_common = runtime.container_path(host_common)?;
-    let parent = host_common.join("focus-agent-worktrees");
-    if parent.is_symlink() {
-        return Err("Agent worktree parent cannot be a symbolic link".into());
-    }
-    let path = parent.join(&record.id);
-    if path.is_symlink() {
-        return Err("Agent worktree cannot be a symbolic link".into());
-    }
-    let translated = container_common
-        .join("focus-agent-worktrees")
-        .join(&record.id);
     let common = runtime
         .command("git")
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
@@ -1355,40 +1378,27 @@ fn container_worktree(
     if !visible.success() || !writable.success() {
         return Err("The Dev Container needs a writable mount of the host Git metadata".into());
     }
-    if !path.exists() {
-        for mut command in [Command::new("git"), runtime.command("git")] {
-            let help = command
-                .current_dir(&record.workspace)
-                .args(["worktree", "add", "-h"])
-                .output()
-                .map_err(|error| error.to_string())?;
-            if !String::from_utf8_lossy(&help.stdout).contains("--relative-paths")
-                && !String::from_utf8_lossy(&help.stderr).contains("--relative-paths")
-            {
-                return Err("Container worktrees require Git with relative worktree support on the host and in the Dev Container".into());
-            }
-        }
-    }
-    if runtime.host_path(&translated)? != path {
-        return Err("The container worktree cannot be mapped back to the host repository".into());
-    }
-    Ok(path)
+    Ok(container_common)
 }
 
-fn prepare_publication_rebase(
-    root: &Path,
-    record: &mut AgentRecord,
-    git: &impl Fn(&Path, &[&str]) -> Result<String, String>,
-) -> Result<(), String> {
+fn prepare_publication_rebase(root: &Path, record: &mut AgentRecord) -> Result<(), String> {
     let conflict = rebase_conflict(record)?;
-    let worktree_git = |args: &[&str]| git(&record.worktree, args);
-    check_rebase_worktree(&record.worktree, &record.request.branch, &worktree_git)?;
+    let worktree = record.worktree.clone();
+    let runtime = record.worktree_runtime.clone().map(Runtime::from);
+    let worktree_git = |args: &[&str]| {
+        let mut command = services::worktree_git_command(&worktree, runtime.as_ref());
+        command.args(args);
+        services::run_cancelled(command, None, None, None)
+            .result()
+            .map(|output| output.trim().into())
+    };
+    check_rebase_worktree(record, &record.request.branch, &worktree_git)?;
     let head = worktree_git(&["rev-parse", "HEAD"])?;
     if head == conflict.original_head {
         let expected = record.request.metadata["rebase_repair_fingerprint"]
             .as_str()
             .ok_or("Missing fingerprint for rebase recovery")?;
-        if worktree_fingerprint(&record.worktree)? != expected {
+        if record_fingerprint(record)? != expected {
             return Err("The worktree changed before conflict resolution".into());
         }
         record.request.metadata["rebase_repair_started"] = serde_json::json!(true);
@@ -1489,31 +1499,94 @@ fn run(
             &record.workspace,
             &["check-ref-format", "--branch", &branch],
         )?;
+        let saved_runtime = record.worktree_runtime.clone().map(Runtime::from);
+        if saved_runtime.is_some() && saved_runtime != runtime {
+            return Err(
+                "Reconnect the original Dev Container and runtime user before retrying".into(),
+            );
+        }
+        if record.worktree_runtime.is_none()
+            && (record.worktree.is_symlink()
+                || record.worktree.parent().is_some_and(Path::is_symlink))
+        {
+            return Err("Agent worktree path cannot be a symbolic link".into());
+        }
+        let mut exists = false;
         if let Some(runtime) = &runtime {
+            if runtime.host_workspace != record.workspace {
+                return Err("The Dev Container does not belong to the job repository".into());
+            }
+            if record.worktree.as_os_str().is_empty() && saved_runtime.is_none() {
+                record.worktree_runtime = Some(runtime.into());
+                save(root, record)?;
+                update(record);
+            }
             let common = git(
                 &record.workspace,
                 &["rev-parse", "--path-format=absolute", "--git-common-dir"],
             )?;
-            let target = container_worktree(runtime, record, Path::new(&common))?;
-            if record.worktree != target {
-                if record.worktree.exists() {
-                    return Err("The retained worktree is outside this Dev Container; reopen its original runtime before retrying".into());
+            let container_common = check_shared_metadata(runtime, Path::new(&common))?;
+            if record.worktree.as_os_str().is_empty() {
+                let target = services::container_worktree_path(runtime, &record.id)?;
+                if services::container_worktree_exists(runtime, &target, true)? {
+                    return Err(
+                        "An untracked container worktree already exists for this issue".into(),
+                    );
                 }
-                if target.exists() {
-                    return Err("An untracked container worktree already exists for this issue; inspect it before retrying".into());
-                }
+                check_container_registration(runtime, &target, false)?;
                 record.worktree = target;
                 save(root, record)?;
                 update(record);
+            } else if saved_runtime.is_some() {
+                exists = services::container_worktree_exists(runtime, &record.worktree, true)?;
+                check_container_registration(runtime, &record.worktree, exists)?;
+                if exists {
+                    let actual = local_git(
+                        record,
+                        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                        Some(cancel),
+                    )?;
+                    let top = local_git(record, &["rev-parse", "--show-toplevel"], Some(cancel))?;
+                    if Path::new(&actual) != container_common || Path::new(&top) != record.worktree
+                    {
+                        return Err("The retained worktree has different Git metadata".into());
+                    }
+                }
+            } else {
+                // Older shared-mount jobs keep their host paths and host Git operations.
+                runtime.container_path(&record.worktree)?;
+                exists = true;
             }
+        } else {
+            if record.worktree.as_os_str().is_empty() {
+                let path = root.join("worktrees").join(&record.id);
+                if path.parent().is_some_and(Path::is_symlink)
+                    || fs::symlink_metadata(&path).is_ok()
+                {
+                    return Err("An untracked worktree already exists for this issue".into());
+                }
+                record.worktree = path;
+                save(root, record)?;
+                update(record);
+            }
+            exists = record
+                .worktree
+                .try_exists()
+                .map_err(|error| error.to_string())?;
+        }
+        if exists
+            && !rebase_repair
+            && local_git(record, &["branch", "--show-current"], Some(cancel))? != branch
+        {
+            return Err("Existing worktree has a different branch".into());
         }
         if rebase_repair {
-            if runtime.is_some() || !record.worktree.is_dir() {
+            if !exists {
                 return Err(
                     "Reconnect the original worktree to resolve the rebase conflicts".into(),
                 );
             }
-            prepare_publication_rebase(root, record, &git)?;
+            prepare_publication_rebase(root, record)?;
             break 'prepare;
         }
         if record.request.metadata["draft_marker"].is_string()
@@ -1576,7 +1649,7 @@ fn run(
         {
             return Err("The draft branch changed before implementation; worktree retained".into());
         }
-        if !record.worktree.exists() {
+        if !exists {
             let reference = if record.owner == "local-issues" {
                 if let Some(start) = record.request.metadata["local_start"].as_str() {
                     start.to_owned()
@@ -1594,22 +1667,25 @@ fn run(
                 &["show-ref", "--verify", &format!("refs/heads/{branch}")],
             )
             .is_ok();
-            let mut args = vec!["worktree", "add"];
-            let container_path;
-            let path = if let Some(runtime) = &runtime {
-                let relative = record
-                    .worktree
-                    .strip_prefix(&runtime.host_workspace)
-                    .map_err(|_| "Worktree is outside the Dev Container workspace")?;
-                container_path = runtime.workspace_folder.join(relative);
-                args.push("--relative-paths");
-                &container_path
+            let mut args = if record.worktree_runtime.is_some() {
+                vec![
+                    "-c",
+                    "worktree.useRelativePaths=false",
+                    "worktree",
+                    "add",
+                    "--lock",
+                    "--reason",
+                    services::CONTAINER_WORKTREE_LOCK,
+                ]
             } else {
                 fs::create_dir_all(record.worktree.parent().unwrap())
                     .map_err(|error| error.to_string())?;
-                &record.worktree
+                vec!["worktree", "add"]
             };
-            let path = path.to_str().ok_or("Unsupported worktree path")?;
+            let path = record
+                .worktree
+                .to_str()
+                .ok_or("Unsupported worktree path")?;
             if branch_exists {
                 if let Some(starter) = record.request.metadata["starter_sha"].as_str()
                     && record.request.metadata["repair"] != true
@@ -1634,31 +1710,33 @@ fn run(
                 }
             }
             if let Some(runtime) = &runtime {
+                if services::container_worktree_exists(runtime, &record.worktree, false)? {
+                    return Err(
+                        "An untracked container worktree already exists for this issue".into(),
+                    );
+                }
                 let mut command = runtime.command("git");
                 command.args(args);
                 services::run_cancelled(command, None, None, Some(cancel)).result()?;
-                runtime.container_path(&record.worktree)?;
-                git(&record.worktree, &["rev-parse", "--show-toplevel"])?;
             } else {
                 git(&record.workspace, &args)?;
             }
-        } else if git(&record.worktree, &["branch", "--show-current"])? != branch {
-            return Err("Existing worktree has a different branch".into());
         }
         if record.request.metadata["repair"].as_bool() == Some(true)
             && record.request.metadata["repair_prepared"].as_bool() != Some(true)
         {
+            let worktree_git = |args: &[&str]| local_git(record, args, Some(cancel));
             let expected = record.request.metadata["expected_head"]
                 .as_str()
                 .ok_or("Missing repair head")?;
             let remote_head = format!("refs/remotes/{}/{branch}", record.request.remote);
-            if git(&record.worktree, &["rev-parse", "--verify", &remote_head])? != expected {
+            if worktree_git(&["rev-parse", "--verify", &remote_head])? != expected {
                 return Err(
                     "Repair stopped: the remote PR branch changed before preparation".into(),
                 );
             }
-            if git(&record.worktree, &["rev-parse", "HEAD"])? != expected
-                || !git(&record.worktree, &["status", "--porcelain"])?.is_empty()
+            if worktree_git(&["rev-parse", "HEAD"])? != expected
+                || !worktree_git(&["status", "--porcelain"])?.is_empty()
             {
                 return Err("Repair stopped: worktree changed since publication".into());
             }
@@ -1666,14 +1744,8 @@ fn run(
                 .as_str()
                 .ok_or("Missing repair base")?;
             let reference = format!("{}/{base}", record.request.remote);
-            if let Err(error) = git(
-                &record.worktree,
-                &["merge", "--no-commit", "--no-ff", &reference],
-            ) && git(
-                &record.worktree,
-                &["diff", "--name-only", "--diff-filter=U"],
-            )?
-            .is_empty()
+            if let Err(error) = worktree_git(&["merge", "--no-commit", "--no-ff", &reference])
+                && worktree_git(&["diff", "--name-only", "--diff-filter=U"])?.is_empty()
             {
                 return Err(error);
             }
@@ -1700,7 +1772,7 @@ fn run(
     };
     fs::write(&skill, &skill_text).map_err(|e| e.to_string())?;
     let common = git(
-        working_directory,
+        &record.workspace,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
     let mut roots = vec![PathBuf::from(common), directory.clone()];
@@ -1750,7 +1822,12 @@ fn run(
                 .iter()
                 .filter_map(|path| runtime.container_path(path).ok())
                 .collect();
-            (runtime.container_path(working_directory)?, Some(skill_text))
+            let cwd = if record.worktree_runtime.is_some() && !planning {
+                working_directory.clone()
+            } else {
+                runtime.container_path(working_directory)?
+            };
+            (cwd, Some(skill_text))
         } else {
             (working_directory.clone(), None)
         };
@@ -1798,7 +1875,7 @@ fn run(
                 if let Some(result) = reply.finished {
                     session.finished = true;
                     result?;
-                    return finish_job(record, planning, &git);
+                    return finish_job(record, planning);
                 }
                 thread::sleep(Duration::from_millis(250));
             }
@@ -1882,7 +1959,7 @@ fn run(
                     "Assistant worker exited with {status}; inspect the retained worktree and session"
                 ));
             }
-            return finish_job(record, planning, &git);
+            return finish_job(record, planning);
         }
         thread::sleep(Duration::from_millis(100));
     }

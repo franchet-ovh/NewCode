@@ -51,6 +51,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, AgentRecord) {
         owner: "github".into(),
         workspace: repo.clone(),
         worktree,
+        worktree_runtime: None,
         request: focus_addon_sdk::AgentRequest {
             key: "owner/repo#1".into(),
             assistant: "codex".into(),

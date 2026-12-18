@@ -165,27 +165,36 @@ fn authenticated_git(
 
 const REBASE_STATE: &[&str] = &["rebase-merge", "rebase-apply"];
 
-fn git_state_exists(workspace: &Path, markers: &[&str]) -> Result<bool, String> {
-    for marker in markers {
-        let path = git(workspace, None, &["rev-parse", "--git-path", marker])?;
-        match std::fs::symlink_metadata(workspace.join(path.trim_end_matches('\n'))) {
-            Ok(_) => return Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-            Err(error) => return Err(format!("Cannot inspect Git state ({marker}): {error}")),
-        }
-    }
-    Ok(false)
+struct PublicationWorktree<'a> {
+    path: &'a Path,
+    runtime: Option<&'a Runtime>,
+    repository: &'a Path,
 }
 
-fn publish_rebased(
-    manifest: &Manifest,
-    workspace: &Path,
-    remote: &str,
-    branch: &str,
-    base: &str,
-    conflict: &mut Option<focus_addon_sdk::AgentRebaseConflict>,
-) -> Result<String, String> {
-    publish_branch(manifest, workspace, remote, branch, base, None, conflict)
+impl PublicationWorktree<'_> {
+    fn git(&self, args: &[&str]) -> Result<String, String> {
+        let Some(runtime) = self.runtime else {
+            return git(self.path, None, args);
+        };
+        let mut command =
+            focus_addon_support::agent::worktree_git_command(self.path, Some(runtime));
+        command.args(args);
+        run(command, None, None).result()
+    }
+
+    fn git_state_exists(&self, markers: &[&str]) -> Result<bool, String> {
+        for marker in markers {
+            let path = self.git(&["rev-parse", "--git-path", marker])?;
+            if focus_addon_support::agent::worktree_git_marker(
+                self.path,
+                self.runtime,
+                Path::new(path.trim_end_matches('\n')),
+            )? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 struct LeasedHead<'a> {
@@ -197,7 +206,7 @@ struct LeasedHead<'a> {
 
 fn publish_branch(
     manifest: &Manifest,
-    workspace: &Path,
+    worktree: &PublicationWorktree<'_>,
     remote: &str,
     branch: &str,
     base: &str,
@@ -205,47 +214,41 @@ fn publish_branch(
     conflict: &mut Option<focus_addon_sdk::AgentRebaseConflict>,
 ) -> Result<String, String> {
     let base_ref = format!("refs/heads/{base}");
-    git(workspace, None, &["check-ref-format", &base_ref])?;
-    valid_branch(workspace, None, branch)?;
-    if git_state_exists(workspace, REBASE_STATE)?
-        || git_state_exists(
-            workspace,
-            &[
-                "MERGE_HEAD",
-                "CHERRY_PICK_HEAD",
-                "REVERT_HEAD",
-                "sequencer",
-                "BISECT_START",
-            ],
-        )?
-        || !git(
-            workspace,
-            None,
-            &[
+    worktree.git(&["check-ref-format", &base_ref])?;
+    valid_branch(worktree.repository, None, branch)?;
+    if worktree.git_state_exists(REBASE_STATE)?
+        || worktree.git_state_exists(&[
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "sequencer",
+            "BISECT_START",
+        ])?
+        || !worktree
+            .git(&[
                 "status",
                 "--porcelain",
                 "--untracked-files=all",
                 "--ignore-submodules=none",
-            ],
-        )?
-        .trim()
-        .is_empty()
+            ])?
+            .trim()
+            .is_empty()
     {
         return Err(
             "Publication requires a clean worktree with no Git operation in progress".into(),
         );
     }
-    let url = remote_url(workspace, None, remote)?;
-    let push_url = push_url(manifest, workspace, None, remote)?;
+    let url = remote_url(worktree.repository, None, remote)?;
+    let push_url = push_url(manifest, worktree.repository, None, remote)?;
     if let Some(lease) = &lease
         && (lease.url != push_url || !lease.new_review && !valid_oid(lease.expected))
     {
         return Err("PR push destination or expected head is invalid".into());
     }
-    let original_head = git(workspace, None, &["rev-parse", "HEAD"])?;
+    let original_head = worktree.git(&["rev-parse", "HEAD"])?;
     let base_commit = fetch_commit(
         manifest,
-        workspace,
+        worktree.repository,
         if lease.is_some() { &push_url } else { remote },
         if lease.is_some() { &push_url } else { &url },
         &base_ref,
@@ -259,57 +262,50 @@ fn publish_branch(
             if original_head.trim() != lease.expected {
                 return Err("Local branch no longer matches the tracked PR head".into());
             }
-            if git(
-                workspace,
-                None,
-                &[
+            if worktree
+                .git(&[
                     "merge-base",
                     "--is-ancestor",
                     base_commit.trim(),
                     lease.expected,
-                ],
-            )
-            .is_ok()
+                ])
+                .is_ok()
             {
                 return Ok(String::new());
             }
-        } else if git(
-            workspace,
-            None,
-            &["merge-base", "--is-ancestor", lease.expected, "HEAD"],
-        )
-        .is_ok()
-            && git(
-                workspace,
-                None,
-                &[
+        } else if worktree
+            .git(&["merge-base", "--is-ancestor", lease.expected, "HEAD"])
+            .is_ok()
+            && worktree
+                .git(&[
                     "diff-tree",
                     "--quiet",
                     &format!("{}^", lease.expected),
                     lease.expected,
-                ],
-            )
-            .is_ok()
+                ])
+                .is_ok()
         {
             // The starter is deliberately empty. Force replay even when the base is unchanged.
             args.extend(["--no-keep-empty", "--force-rebase"]);
         }
     }
     args.push(base_commit.trim());
-    if let Err(error) = git(workspace, None, &args) {
-        let recovery = git_state_exists(workspace, REBASE_STATE).and_then(|in_progress| {
-            if in_progress {
-                let unmerged = git(workspace, None, &["ls-files", "--unmerged"]);
-                git(workspace, None, &["rebase", "--abort"])?;
-                if unmerged.is_ok_and(|files| !files.is_empty()) {
-                    *conflict = Some(focus_addon_sdk::AgentRebaseConflict {
-                        original_head: original_head.trim().into(),
-                        base_commit: base_commit.trim().into(),
-                    });
+    if let Err(error) = worktree.git(&args) {
+        let recovery = worktree
+            .git_state_exists(REBASE_STATE)
+            .and_then(|in_progress| {
+                if in_progress {
+                    let unmerged = worktree.git(&["ls-files", "--unmerged"]);
+                    worktree.git(&["rebase", "--abort"])?;
+                    if unmerged.is_ok_and(|files| !files.is_empty()) {
+                        *conflict = Some(focus_addon_sdk::AgentRebaseConflict {
+                            original_head: original_head.trim().into(),
+                            base_commit: base_commit.trim().into(),
+                        });
+                    }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
         let error = format!("Could not rebase onto {remote}/{base}: {error}");
         return Err(match recovery {
             Ok(()) => error,
@@ -320,30 +316,26 @@ fn publish_branch(
     }
     let range = format!("{}..HEAD", base_commit.trim());
     let empty = if lease.is_some() {
-        git(workspace, None, &["rev-parse", "HEAD^{tree}"])?
-            == git(
-                workspace,
-                None,
-                &["rev-parse", &format!("{}^{{tree}}", base_commit.trim())],
-            )?
+        worktree.git(&["rev-parse", "HEAD^{tree}"])?
+            == worktree.git(&["rev-parse", &format!("{}^{{tree}}", base_commit.trim())])?
     } else {
-        git(workspace, None, &["rev-list", "--count", &range])?.trim() == "0"
+        worktree.git(&["rev-list", "--count", &range])?.trim() == "0"
     };
     if empty {
         if lease.is_some() {
-            git(workspace, None, &["reset", "--keep", original_head.trim()])?;
+            worktree.git(&["reset", "--keep", original_head.trim()])?;
             return Err("No commits remain above the PR base after rebase; draft retained".into());
         }
         return Err("No commits remain above the PR base after rebase; no PR created".into());
     }
     if let Some(lease) = lease {
-        let head = git(workspace, None, &["rev-parse", "HEAD"])?;
+        let head = worktree.git(&["rev-parse", "HEAD"])?;
         if lease.new_review {
             return Ok(head.trim().into());
         }
         if let Err(error) = push_leased(
             manifest,
-            workspace,
+            worktree.repository,
             lease.url,
             branch,
             lease.expected,
@@ -352,7 +344,7 @@ fn publish_branch(
             let reference = format!("refs/heads/{branch}");
             let remote = authenticated_git(
                 manifest,
-                workspace,
+                worktree.repository,
                 None,
                 &[
                     "ls-remote".into(),
@@ -366,7 +358,7 @@ fn publish_branch(
             match remote {
                 Ok(remote) if remote.trim() == format!("{}\t{reference}", head.trim()) => (),
                 Ok(_) => {
-                    git(workspace, None, &["reset", "--keep", original_head.trim()])?;
+                    worktree.git(&["reset", "--keep", original_head.trim()])?;
                     return Err(format!(
                         "Could not push {branch} with its PR head lease: {error}"
                     ));
@@ -378,7 +370,7 @@ fn publish_branch(
     }
     authenticated_git(
         manifest,
-        workspace,
+        worktree.repository,
         None,
         &[
             "push".into(),
@@ -469,6 +461,51 @@ pub(in crate::addons) fn execute_for_branch(
     expected_branch: Option<&str>,
     fingerprint: Option<&str>,
 ) -> ServiceReply {
+    execute_scoped(
+        manifest,
+        workspace,
+        runtime,
+        operation,
+        expected_branch,
+        fingerprint,
+        None,
+    )
+}
+
+pub(in crate::addons) fn execute_container_agent(
+    manifest: &Manifest,
+    path: &Path,
+    runtime: &Runtime,
+    operation: GitOperation,
+    branch: &str,
+    fingerprint: Option<&str>,
+) -> ServiceReply {
+    execute_scoped(
+        manifest,
+        path,
+        None,
+        operation,
+        Some(branch),
+        fingerprint,
+        Some(runtime),
+    )
+}
+
+fn execute_scoped(
+    manifest: &Manifest,
+    workspace: &Path,
+    runtime: Option<&Runtime>,
+    operation: GitOperation,
+    expected_branch: Option<&str>,
+    fingerprint: Option<&str>,
+    agent_runtime: Option<&Runtime>,
+) -> ServiceReply {
+    let repository = agent_runtime.map_or(workspace, |runtime| runtime.host_workspace.as_path());
+    let worktree = PublicationWorktree {
+        path: workspace,
+        runtime: agent_runtime,
+        repository,
+    };
     let mut conflict = None;
     let runtime = if manifest.id == "gitlab"
         && match &operation {
@@ -482,20 +519,45 @@ pub(in crate::addons) fn execute_for_branch(
     } else {
         runtime
     };
+    let local_git = |args: &[&str]| {
+        if agent_runtime.is_some() {
+            worktree.git(args)
+        } else {
+            git(workspace, runtime, args)
+        }
+    };
     let perform = || -> Result<String, String> {
         let _lease = if operation.mutation() {
-            Some(crate::repository_jobs::acquire(workspace)?)
+            Some(crate::repository_jobs::acquire(repository)?)
         } else {
             None
         };
+        if let Some(runtime) = agent_runtime {
+            if !focus_addon_support::agent::container_worktree_exists(runtime, workspace, false)? {
+                return Err("The Dev Container agent worktree is missing".into());
+            }
+            let common = git(
+                repository,
+                None,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?;
+            let expected = runtime.container_path(Path::new(common.trim_end_matches('\n')))?;
+            let actual = local_git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+            let top = local_git(&["rev-parse", "--show-toplevel"])?;
+            if Path::new(actual.trim_end_matches('\n')) != expected
+                || Path::new(top.trim_end_matches('\n')) != workspace
+            {
+                return Err("The agent worktree no longer belongs to the shared repository".into());
+            }
+        }
         if let Some(expected) = expected_branch
-            && git(workspace, runtime, &["symbolic-ref", "--short", "HEAD"])?.trim() != expected
+            && local_git(&["symbolic-ref", "--short", "HEAD"])?.trim() != expected
         {
             return Err("Agent worktree branch changed; publication stopped".into());
         }
         if operation.mutation()
             && let Some(expected) = fingerprint
-            && focus_addon_support::agent::worktree_fingerprint(workspace)? != expected
+            && focus_addon_support::agent::fingerprint(workspace, agent_runtime)? != expected
         {
             return Err(
                 "Agent worktree changed after validation; re-run coding/checks before publication"
@@ -513,26 +575,22 @@ pub(in crate::addons) fn execute_for_branch(
                 if expected_branch != Some(branch.as_str()) || fingerprint.is_none() {
                     return Err("Repair publication requires a validated agent worktree".into());
                 }
-                valid_branch(workspace, runtime, &branch)?;
-                if push_url(manifest, workspace, runtime, &remote)? != url {
+                valid_branch(repository, runtime, &branch)?;
+                if push_url(manifest, repository, runtime, &remote)? != url {
                     return Err("Repair push destination changed; worktree retained".into());
                 }
-                let head = git(workspace, runtime, &["rev-parse", "HEAD"])?;
+                let head = local_git(&["rev-parse", "HEAD"])?;
                 let head = head.trim();
                 if head == expected
                     || !matches!(expected.len(), 40 | 64)
                     || !expected.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    || git(
-                        workspace,
-                        runtime,
-                        &[
-                            "--no-replace-objects",
-                            "merge-base",
-                            "--is-ancestor",
-                            &expected,
-                            head,
-                        ],
-                    )
+                    || local_git(&[
+                        "--no-replace-objects",
+                        "merge-base",
+                        "--is-ancestor",
+                        &expected,
+                        head,
+                    ])
                     .is_err()
                 {
                     return Err("Repair must advance the original PR head by fast-forward".into());
@@ -549,7 +607,7 @@ pub(in crate::addons) fn execute_for_branch(
                     url.clone(),
                     format!("{head}:{reference}"),
                 ];
-                authenticated_git(manifest, workspace, runtime, &args, &url)
+                authenticated_git(manifest, repository, runtime, &args, &url)
             }
             GitOperation::PushDraftStarter {
                 remote,
@@ -601,7 +659,7 @@ pub(in crate::addons) fn execute_for_branch(
                 }
                 publish_branch(
                     manifest,
-                    workspace,
+                    &worktree,
                     &remote,
                     &branch,
                     &base,
@@ -626,28 +684,24 @@ pub(in crate::addons) fn execute_for_branch(
                     || fingerprint.is_none()
                     || runtime.is_some()
                     || branch == base
-                    || url != push_url(manifest, workspace, None, &remote)?
+                    || url != push_url(manifest, repository, None, &remote)?
                 {
                     return Err("Local issue review requires a validated agent worktree and recorded destination".into());
                 }
                 if let Some(expected) = expected {
-                    let head = git(workspace, None, &["rev-parse", "HEAD"])?;
+                    let head = local_git(&["rev-parse", "HEAD"])?;
                     if head.trim() != expected
                         || !valid_oid(&expected)
-                        || !git(
-                            workspace,
-                            None,
-                            &["status", "--porcelain", "--untracked-files=all"],
-                        )?
-                        .trim()
-                        .is_empty()
+                        || !local_git(&["status", "--porcelain", "--untracked-files=all"])?
+                            .trim()
+                            .is_empty()
                     {
                         return Err("The branch changed after review preparation".into());
                     }
                     let reference = format!("refs/heads/{branch}");
                     let remote_head = authenticated_git(
                         manifest,
-                        workspace,
+                        repository,
                         None,
                         &[
                             "ls-remote".into(),
@@ -666,12 +720,12 @@ pub(in crate::addons) fn execute_for_branch(
                             "The remote branch has a different head; publication stopped".into(),
                         );
                     }
-                    push_leased(manifest, workspace, &url, &branch, "", &expected)?;
+                    push_leased(manifest, repository, &url, &branch, "", &expected)?;
                     return Ok(expected);
                 }
                 publish_branch(
                     manifest,
-                    workspace,
+                    &worktree,
                     &remote,
                     &branch,
                     &base,
@@ -696,16 +750,29 @@ pub(in crate::addons) fn execute_for_branch(
                     return Err("Rebased publication requires a validated agent worktree".into());
                 }
                 // Keep the push under this lease because rebasing can change the fingerprint.
-                publish_rebased(manifest, workspace, &remote, &branch, &base, &mut conflict)
+                publish_branch(
+                    manifest,
+                    &worktree,
+                    &remote,
+                    &branch,
+                    &base,
+                    None,
+                    &mut conflict,
+                )
             }
             GitOperation::RemoveWorktree { expected } => {
                 if expected_branch.is_none() || runtime.is_some() {
-                    return Err("Only editor-owned host agent worktrees can be removed".into());
+                    return Err("Only editor-owned agent worktrees can be removed".into());
                 }
-                if git(workspace, None, &["rev-parse", "HEAD"])?.trim() != expected
-                    || !git(workspace, None, &["status", "--porcelain"])?.is_empty()
+                if local_git(&["rev-parse", "HEAD"])?.trim() != expected
+                    || !local_git(&["status", "--porcelain"])?.is_empty()
                 {
                     return Err("Worktree changed since merge; cleanup stopped".into());
+                }
+                if let Some(runtime) = agent_runtime {
+                    return focus_addon_support::agent::remove_container_worktree(
+                        runtime, workspace, false,
+                    );
                 }
                 let path = workspace.to_str().ok_or("Unsupported worktree path")?;
                 git(workspace, None, &["worktree", "remove", "--", path])
@@ -714,13 +781,13 @@ pub(in crate::addons) fn execute_for_branch(
                 if message.trim().is_empty() {
                     return Err("A commit message is required".into());
                 }
-                git(workspace, runtime, &["add", "--all", "--", "."])?;
-                if git(workspace, runtime, &["status", "--porcelain"])?.is_empty()
-                    && git(workspace, runtime, &["rev-parse", "--verify", "MERGE_HEAD"]).is_err()
+                local_git(&["add", "--all", "--", "."])?;
+                if local_git(&["status", "--porcelain"])?.is_empty()
+                    && local_git(&["rev-parse", "--verify", "MERGE_HEAD"]).is_err()
                 {
                     return Ok("No uncommitted changes".into());
                 }
-                git(workspace, runtime, &["commit", "-m", &message])
+                local_git(&["commit", "-m", &message])
             }
             GitOperation::Read { args } => {
                 let allowed = matches!(
@@ -757,19 +824,14 @@ pub(in crate::addons) fn execute_for_branch(
                 {
                     return Err("Only current-branch queries are supported".into());
                 }
-                run(
-                    git_command(workspace, runtime, &args, None, None)?,
-                    None,
-                    None,
-                )
-                .result()
+                local_git(&args.iter().map(String::as_str).collect::<Vec<_>>())
             }
             GitOperation::Fetch { remote, branch } | GitOperation::Push { remote, branch } => {
-                valid_branch(workspace, runtime, &branch)?;
+                valid_branch(repository, runtime, &branch)?;
                 let url = if pushing {
-                    push_url(manifest, workspace, runtime, &remote)?
+                    push_url(manifest, repository, runtime, &remote)?
                 } else {
-                    remote_url(workspace, runtime, &remote)?
+                    remote_url(repository, runtime, &remote)?
                 };
                 let args = if pushing {
                     vec![
@@ -787,10 +849,10 @@ pub(in crate::addons) fn execute_for_branch(
                         format!("refs/heads/{branch}:refs/remotes/{remote}/{branch}"),
                     ]
                 };
-                authenticated_git(manifest, workspace, runtime, &args, &url)
+                authenticated_git(manifest, repository, runtime, &args, &url)
             }
             GitOperation::Checkout { branch, remote } => {
-                valid_branch(workspace, runtime, &branch)?;
+                valid_branch(repository, runtime, &branch)?;
                 remote_url(workspace, runtime, &remote)?;
                 if !git(workspace, runtime, &["status", "--porcelain"])?
                     .trim()
@@ -828,7 +890,7 @@ pub(in crate::addons) fn execute_for_branch(
                 expected,
                 base,
             } => {
-                valid_branch(workspace, runtime, &branch)?;
+                valid_branch(repository, runtime, &branch)?;
                 valid_branch(workspace, runtime, &base)?;
                 if branch == base {
                     return Err("The base branch cannot be deleted".into());
@@ -868,7 +930,7 @@ pub(in crate::addons) fn execute_for_branch(
                 branch,
                 expected,
             } => {
-                valid_branch(workspace, runtime, &branch)?;
+                valid_branch(repository, runtime, &branch)?;
                 let url = push_url(manifest, workspace, runtime, &remote)?;
                 let args = vec![
                     "push".into(),
