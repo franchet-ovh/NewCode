@@ -538,7 +538,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "focus-addon-local-issues"
-version = "0.8.7"
+version = "0.8.10"
 dependencies = [
  "egui",
  "focus-addon-sdk",
