@@ -3,7 +3,7 @@ name = "Local Issues"
 category = "CI/CD"
 description = "Manage workspace issues and queue them for Agents."
 publisher = "Focus Editor project"
-version = "0.8.7"
+version = "0.8.9"
 editor_version_req = ">=0.8.0, <0.9.0"
 protocol = 1
 execution = "host"
