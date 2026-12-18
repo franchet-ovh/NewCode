@@ -241,6 +241,49 @@ fn issue_deletion_checks_both_jobs_and_resumes_after_partial_session_cleanup() {
 }
 
 #[test]
+fn force_issue_deletion_discards_local_files_but_respects_git_worktree_lock() {
+    if isolated_removal_test(
+        "force_issue_deletion_discards_local_files_but_respects_git_worktree_lock",
+    ) {
+        return;
+    }
+    let (_temp, repo, root, record) = fixture();
+    let path = &record.worktree;
+    let name = path.to_str().unwrap();
+    let delete = |force| {
+        delete_issue(
+            &root,
+            &record.id,
+            &record.id,
+            None,
+            &Harnesses::new(),
+            None,
+            force,
+        )
+    };
+
+    fs::write(repo.join(".git/info/exclude"), "ignored\n").unwrap();
+    fs::write(path.join("ignored"), "ignored data").unwrap();
+    assert!(delete(false).unwrap_err().contains("Save or move"));
+    fs::write(path.join("file"), "tracked edit").unwrap();
+    fs::write(path.join("scratch"), "untracked data").unwrap();
+
+    command(&repo, &["worktree", "lock", name]).unwrap();
+    assert!(
+        delete(true)
+            .unwrap_err()
+            .contains("Unlock the issue worktree")
+    );
+    assert!(path.join("ignored").exists());
+    command(&repo, &["worktree", "unlock", name]).unwrap();
+
+    assert!(delete(true).unwrap());
+    assert!(!path.exists());
+    assert!(!root.join("jobs").join(&record.id).exists());
+    command(&repo, &["rev-parse", &record.request.branch]).unwrap();
+}
+
+#[test]
 fn deleting_a_planning_only_issue_needs_no_repository_or_harness_without_a_session() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

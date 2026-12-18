@@ -800,7 +800,7 @@ impl Manager {
                     || self.publishing.contains_key(&job.id)
             })
     }
-    pub fn remove(&mut self, id: String) -> Result<(), String> {
+    pub fn remove(&mut self, id: String, force: bool) -> Result<(), String> {
         let record = self.records.get(&id).ok_or("Unknown agent job")?;
         if !self.can_delete(record) {
             return Err("Another operation is using this job".into());
@@ -810,6 +810,7 @@ impl Manager {
         let receiver = host.request(Service::DeleteAgentIssue {
             id,
             group: group.clone(),
+            force,
         });
         self.removing.insert(group, receiver);
         Ok(())

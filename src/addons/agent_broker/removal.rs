@@ -38,6 +38,7 @@ pub(in crate::addons) fn delete_issue(
     workspace: Option<&Path>,
     harnesses: &Harnesses,
     pruning_sources: Option<&[Manifest]>,
+    force: bool,
 ) -> Result<bool, String> {
     let should_delete = |record: &AgentRecord| {
         let Some(sources) = pruning_sources else {
@@ -113,7 +114,7 @@ pub(in crate::addons) fn delete_issue(
         id,
         group,
         workspace,
-        pruning_sources.is_some(),
+        force || pruning_sources.is_some(),
         should_delete,
         delete_sessions,
     )
@@ -429,6 +430,7 @@ impl Worktree {
         Ok(())
     }
     fn remove(self, force: bool) -> Result<(), String> {
+        reject_symlink(&self.path)?;
         Self::check_closed(&self.path)?;
         if self.registered {
             let name = self.path.to_str().ok_or("Unsupported worktree path")?;
