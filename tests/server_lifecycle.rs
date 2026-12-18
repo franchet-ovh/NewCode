@@ -590,4 +590,8 @@ fn separate_server_launches_and_reattaches_persistent_editors() {
             .is_success()
     );
     wait(|| records(root).is_empty().then_some(()));
+    assert!(
+        !root.join("data/focus-editor/updates").exists(),
+        "Lifecycle fixtures must not stage editor updates"
+    );
 }
