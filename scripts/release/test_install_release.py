@@ -162,13 +162,79 @@ shutil.copyfile(pathlib.Path(os.environ['INSTALL_TEST_FIXTURES']) / name, args[a
                 self.assertEqual((self.destination / 'focus-editor-server').read_text(), 'previous version')
 
     def test_unsupported_platform_fails_before_downloading(self):
-        for system, arch in [('Darwin', 'arm64'), ('Linux', 'armv7l')]:
+        for system, arch in [('FreeBSD', 'arm64'), ('Linux', 'armv7l'), ('Darwin', 'i386')]:
             with self.subTest(system=system, arch=arch):
                 self.env['INSTALL_TEST_OS'] = system
                 self.env['INSTALL_TEST_ARCH'] = arch
                 result = self.run_installer()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse((self.root / 'requests.jsonl').exists())
+
+    def macos_release(self, arch, checksums, server='regular'):
+        self.env.update(INSTALL_TEST_OS='Darwin', INSTALL_TEST_ARCH=arch)
+        platform = 'macos-arm64' if arch == 'arm64' else 'macos-amd64'
+        path = self.fixtures / f'focus-editor-{self.tag}-{platform}.tar.gz'
+        root = 'Focus Editor.app/Contents'
+        with tarfile.open(path, 'w:gz') as archive:
+            self.member(archive, f'{root}/Info.plist', b'app metadata')
+            self.member(archive, f'{root}/MacOS/focus-editor', f'focus-editor {platform}'.encode())
+            if server == 'regular':
+                self.member(archive, f'{root}/MacOS/focus-editor-server', f'focus-editor-server {platform}'.encode())
+            elif server == 'symlink':
+                info = tarfile.TarInfo(f'{root}/MacOS/focus-editor-server')
+                info.type = tarfile.SYMTYPE
+                info.linkname = 'focus-editor'
+                archive.addfile(info)
+        self.asset(path.name)
+        checksum = f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n'
+        (self.fixtures / checksums).write_text(checksum)
+        self.asset(checksums)
+        self.write_release()
+        return path
+
+    @unittest.skipUnless(shutil.which('shasum'), 'macOS installer tests require shasum')
+    def test_macos_intel_creates_bin_directory_using_legacy_macos_checksums(self):
+        self.macos_release('x86_64', 'SHA256SUMS-macos')
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({path.name for path in self.destination.iterdir()}, {'focus-editor', 'focus-editor-server'})
+        for binary in ('focus-editor', 'focus-editor-server'):
+            path = self.destination / binary
+            self.assertEqual(path.read_text(), f'{binary} macos-amd64')
+            self.assertEqual(path.stat().st_mode & 0o777, 0o755)
+        self.assertIn('/SHA256SUMS-macos"', (self.root / 'requests.jsonl').read_text())
+
+    @unittest.skipUnless(shutil.which('shasum'), 'macOS installer tests require shasum')
+    def test_macos_arm64_prefers_target_checksums_and_preserves_addon_data(self):
+        self.seed_installation()
+        self.macos_release('arm64', 'SHA256SUMS-macos-arm64')
+        self.asset('SHA256SUMS-macos')
+        self.write_release()
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for binary in ('focus-editor', 'focus-editor-server'):
+            self.assertEqual((self.destination / binary).read_text(), f'{binary} macos-arm64')
+        self.assertEqual((self.destination / 'keep.txt').read_text(), 'keep this file')
+        self.assertEqual((self.destination.parent / 'addons/existing-addon').read_text(), 'existing data')
+        requests = (self.root / 'requests.jsonl').read_text()
+        self.assertIn('/SHA256SUMS-macos-arm64"', requests)
+        self.assertNotIn('/SHA256SUMS-macos"', requests)
+
+    @unittest.skipUnless(shutil.which('shasum'), 'macOS installer tests require shasum')
+    def test_macos_validation_failures_preserve_both_installed_binaries(self):
+        self.seed_installation()
+        for server, error in [('missing', 'both required binaries'), ('symlink', 'regular file'),
+                              ('regular', 'checksum verification failed')]:
+            with self.subTest(server=server):
+                self.release['assets'] = []
+                path = self.macos_release('arm64', 'SHA256SUMS-macos-arm64', server)
+                if server == 'regular':
+                    path.write_bytes(b'tampered')
+                result = self.run_installer()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                for binary in ('focus-editor', 'focus-editor-server'):
+                    self.assertEqual((self.destination / binary).read_text(), 'previous version')
 
     def test_release_tag_uses_the_packagers_filename_sanitization(self):
         previous = self.fixtures / f'focus-editor-{self.tag}-linux-amd64.tar.gz'

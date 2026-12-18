@@ -10,23 +10,42 @@ die() {
 if [[ $# -gt 0 ]]; then
     if [[ $# -eq 1 && ( $1 == --help || $1 == -h ) ]]; then
         printf '%s\n' \
-            'Install the latest stable Focus Editor release for this Linux architecture.' \
-            'Destination: $HOME/.local/share/focus-editor/bin (no leading dot).' \
+            'Install the latest stable Focus Editor release on Linux or macOS (amd64 or arm64).' \
+            'Destination: $HOME/.local/share/focus-editor/bin.' \
             'Installs focus-editor and focus-editor-server only; addons are untouched.' \
-            'Requires: bash, curl, jq, tar, sha256sum, and standard Linux utilities.'
+            'Requires: bash, curl, jq, tar, and sha256sum (Linux) or shasum (macOS).'
         exit 0
     fi
     die 'Usage: install-release.sh [--help]'
 fi
 
-[[ $(uname -s) == Linux ]] || die 'Release binary installation currently supports Linux only.'
-case "$(uname -m)" in
-    x86_64 | amd64) platform=linux-amd64 ;;
-    aarch64 | arm64) platform=linux-arm64 ;;
-    *) die "Unsupported architecture: $(uname -m). Available: amd64 and arm64." ;;
+system=$(uname -s)
+machine=$(uname -m)
+case "$machine" in
+    x86_64 | amd64) architecture=amd64 ;;
+    aarch64 | arm64) architecture=arm64 ;;
+    *) die "Unsupported architecture: $machine. Available: amd64 and arm64." ;;
 esac
 
-for command in curl jq tar sha256sum install mktemp awk tr mv mkdir rm; do
+case "$system" in
+    Linux)
+        platform="linux-$architecture"
+        legacy_checksums=SHA256SUMS
+        verify_checksum=(sha256sum --check --status)
+        payload=''
+        replace=(mv -fT)
+        ;;
+    Darwin)
+        platform="macos-$architecture"
+        legacy_checksums=SHA256SUMS-macos
+        verify_checksum=(shasum -a 256 --check)
+        payload='Focus Editor.app/Contents/MacOS/'
+        replace=(mv -f)
+        ;;
+    *) die "Unsupported operating system: $system. Available: Linux and macOS." ;;
+esac
+
+for command in curl jq tar "${verify_checksum[0]}" install mktemp awk tr mv mkdir rm; do
     command -v "$command" >/dev/null 2>&1 || die "Required command not found: $command"
 done
 : "${HOME:?HOME must be set}"
@@ -78,7 +97,7 @@ asset_url() {
 archive_url=$(asset_url "$archive") \
     || die "Latest release $tag has no $platform binary archive. Its release build may still be running: $repository/releases/tag/$tag"
 checksums_url=$(asset_url "SHA256SUMS-$platform") \
-    || checksums_url=$(asset_url SHA256SUMS) \
+    || checksums_url=$(asset_url "$legacy_checksums") \
     || die "Latest release $tag has no checksums for $platform. Its architecture build may still be running."
 
 printf 'Downloading %s…\n' "$archive"
@@ -89,26 +108,27 @@ awk -v name="$archive" '
     END { if (count != 1) exit 1 }
 ' "$work_dir/SHA256SUMS" > "$work_dir/selected-checksum" \
     || die "SHA256SUMS must contain exactly one checksum for $archive."
-(cd "$work_dir" && sha256sum --check --status selected-checksum) \
+(cd "$work_dir" && "${verify_checksum[@]}" selected-checksum >/dev/null) \
     || die 'Archive checksum verification failed; existing binaries were not changed.'
 
 mkdir "$work_dir/unpacked"
-tar --extract --gzip --file "$work_dir/$archive" --directory "$work_dir/unpacked" \
-    --no-same-owner --no-same-permissions focus-editor focus-editor-server \
+tar -xzf "$work_dir/$archive" -C "$work_dir/unpacked" \
+    --no-same-owner --no-same-permissions "${payload}focus-editor" "${payload}focus-editor-server" \
     || die 'Release archive does not contain both required binaries.'
 for binary in focus-editor focus-editor-server; do
-    [[ -f "$work_dir/unpacked/$binary" && ! -L "$work_dir/unpacked/$binary" ]] \
+    [[ -f "$work_dir/unpacked/$payload$binary" && ! -L "$work_dir/unpacked/$payload$binary" ]] \
         || die "Release archive does not contain a regular file for $binary."
+    [[ ! -d "$destination/$binary" ]] || die "Cannot replace directory: $destination/$binary"
 done
 
 mkdir -p -- "$destination"
 install_stage=$(mktemp -d "$destination/.install.XXXXXX")
 for binary in focus-editor focus-editor-server; do
-    install -m 755 -- "$work_dir/unpacked/$binary" "$install_stage/$binary"
+    install -m 755 -- "$work_dir/unpacked/$payload$binary" "$install_stage/$binary"
 done
 for binary in focus-editor focus-editor-server; do
     # Rename on the destination filesystem, allowing updates to running binaries.
-    mv -fT -- "$install_stage/$binary" "$destination/$binary"
+    "${replace[@]}" -- "$install_stage/$binary" "$destination/$binary"
 done
 
 printf 'Installed %s to %s\n' "$tag" "$destination"

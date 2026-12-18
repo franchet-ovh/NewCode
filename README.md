@@ -7,7 +7,7 @@ Licensed under the [Apache License 2.0](LICENSE).
 ## Release downloads
 
 To install only the editor and server from the latest stable GitHub release on
-Linux amd64 or arm64, run:
+Linux amd64 or arm64, or macOS 11 or newer on Intel or Apple Silicon, run:
 
 ```sh
 bash scripts/install.sh --prebuilt
@@ -16,11 +16,12 @@ bash scripts/install.sh --prebuilt
 The `--prebuilt` flag skips compilation and runs `scripts/install-release.sh`.
 Running `bash scripts/install.sh` builds from source.
 
-The installer requires `curl`, `jq`, `tar`, and `sha256sum`. It verifies the release
-checksum and installs `focus-editor` and `focus-editor-server` into
-`$HOME/.local/share/focus-editor/bin` (without a leading dot), leaving addons and
-their data untouched. Add this directory to `PATH` if needed. If the latest
-release's assets have not finished uploading, rerun the installer after its build
+The installer requires `curl`, `jq`, `tar`, and a checksum tool (`sha256sum` on
+Linux or `shasum` on macOS). It verifies the release checksum and installs `focus-editor` and
+`focus-editor-server` into `$HOME/.local/share/focus-editor/bin`. On macOS, it
+extracts both commands from the release's app bundle. Add this directory to
+`PATH` if needed. If the latest release's assets have not finished uploading,
+rerun the installer after its build
 completes.
 
 The editor checks for editor and addon updates in the background at startup and
