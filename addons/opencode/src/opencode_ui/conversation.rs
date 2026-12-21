@@ -26,10 +26,28 @@ impl OpenCodeUi {
                     self.older_messages();
                 }
                 let failures = self.failures.conversation_errors(&self.messages);
-                if self.messages.is_empty() && failures.is_empty() {
+                let answers: Vec<_> = self
+                    .session
+                    .as_ref()
+                    .and_then(|session| self.answered_questions.get(session))
+                    .into_iter()
+                    .flatten()
+                    .map(|answer| (answer.position(&self.messages), answer))
+                    .collect();
+                let show_answers = |ui: &mut egui::Ui, position| {
+                    for (_, answer) in answers.iter().filter(|(at, _)| *at == position) {
+                        answer.show(ui);
+                    }
+                };
+                if self.messages.is_empty()
+                    && failures.is_empty()
+                    && answers.is_empty()
+                    && self.questions.is_empty()
+                {
                     crate::assistant_ui::empty(ui);
                 }
                 show_failures(ui, &failures, 0);
+                show_answers(ui, (0, None));
                 for (index, message) in self.messages.iter().enumerate() {
                     ui.push_id((&self.session, &message.id), |ui| {
                         let role = if string(&message.info, "role") == "user" {
@@ -112,6 +130,7 @@ impl OpenCodeUi {
                                     }
                                     _ => {}
                                 });
+                                show_answers(ui, (index + 1, Some(part_index)));
                             }
                             if let Some(usage) = crate::agent_worker::message_usage(&message.info) {
                                 ui.weak(usage.display());
@@ -132,6 +151,7 @@ impl OpenCodeUi {
                             }
                         });
                     });
+                    show_answers(ui, (index + 1, None));
                     ui.add_space(10.0);
                     show_failures(ui, &failures, index + 1);
                 }
@@ -140,6 +160,26 @@ impl OpenCodeUi {
                         ui.spinner();
                         ui.weak("OpenCode is working…");
                     });
+                }
+                if !self.questions.is_empty() {
+                    // Fill unused viewport space on short transcripts. Long prompts
+                    // and transcripts still use the conversation scrollbar.
+                    let id = ui.make_persistent_id("pending_question_height");
+                    let previous = ui.data_mut(|data| data.get_temp::<f32>(id));
+                    let remaining = ui.available_height();
+                    ui.add_space((remaining - previous.unwrap_or(remaining)).max(0.0));
+                    let height = ui
+                        .scope(|ui| self.pending_questions(ui))
+                        .response
+                        .rect
+                        .height();
+                    if previous != Some(height) {
+                        ui.data_mut(|data| data.insert_temp(id, height));
+                        if remaining > height || previous.is_some_and(|height| remaining > height) {
+                            ui.ctx()
+                                .request_discard("Align questions above the composer");
+                        }
+                    }
                 }
             });
         if go {

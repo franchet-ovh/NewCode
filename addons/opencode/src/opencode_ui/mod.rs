@@ -17,6 +17,7 @@ mod header;
 mod issue;
 mod next_events;
 mod permissions;
+mod questions;
 mod requests;
 mod responses;
 mod usage;
@@ -44,9 +45,7 @@ enum Operation {
         previous_agent: Option<String>,
     },
     Abort,
-    QuestionAnswer {
-        id: String,
-    },
+    QuestionAnswer(Box<questions::Submission>),
 }
 struct Pending {
     operation: Operation,
@@ -85,6 +84,7 @@ pub(crate) struct OpenCodeUi {
     failures: failures::Failures,
     permissions: permissions::Permissions,
     questions: Vec<Value>,
+    answered_questions: HashMap<String, Vec<questions::Submission>>,
     answers: HashMap<String, Answers>,
     form_answers: HashMap<String, forms::Answers>,
     live_parts: std::collections::HashSet<(String, String)>,
@@ -128,6 +128,7 @@ impl Default for OpenCodeUi {
             failures: Default::default(),
             permissions: Default::default(),
             questions: Vec::new(),
+            answered_questions: HashMap::new(),
             answers: HashMap::new(),
             form_answers: HashMap::new(),
             live_parts: Default::default(),
