@@ -27,6 +27,8 @@ pub struct Manifest {
     #[serde(default)]
     pub background_agents: bool,
     #[serde(default)]
+    pub image_viewer: bool,
+    #[serde(default)]
     pub agent_session_deletion: bool,
     #[serde(default)]
     pub languages: Vec<language::Language>,

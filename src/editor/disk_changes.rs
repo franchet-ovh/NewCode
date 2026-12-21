@@ -88,6 +88,9 @@ impl DiskChanges {
 impl EditorApp {
     pub(super) fn initialize_disk_changes(&mut self) {
         for path in self.open_files.clone() {
+            if self.is_image_tab(&path) {
+                continue;
+            }
             let version = DiskVersion::read(&path);
             let text = if self.active_file.as_ref() == Some(&path) {
                 self.buffer.clone()

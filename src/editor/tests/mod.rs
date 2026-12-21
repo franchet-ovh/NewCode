@@ -34,6 +34,7 @@ pub(super) fn test_app() -> EditorApp {
         document_ids: Default::default(),
         next_document_id: 0,
         document_previews: Default::default(),
+        images: Default::default(),
         buffer: "fn main() {\n    println!(\"Hello\");\n}\n".into(),
         columns: None,
         column_drag: None,

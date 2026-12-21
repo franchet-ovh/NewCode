@@ -292,7 +292,7 @@ impl EditorApp {
                         );
                         if ui
                             .add_enabled(
-                                self.document_active(),
+                                self.text_document_active(),
                                 focus_addon_support::ui_theme::control_button("Save")
                                     .min_size(egui::vec2(48.0, 44.0)),
                             )
@@ -480,7 +480,7 @@ impl EditorApp {
     }
 
     fn panels_outline(&mut self, root: &mut egui::Ui) {
-        if self.mobile.panel != Some(MobilePanel::Editor) || !self.document_active() {
+        if self.mobile.panel != Some(MobilePanel::Editor) || !self.text_document_active() {
             return;
         }
         let compact = is_compact(root.ctx().viewport_rect().width());

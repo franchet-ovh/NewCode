@@ -137,7 +137,7 @@ fn restoring_tabs_keeps_preview_path_but_uses_saved_disk_contents() {
     app.preview_file(b.clone());
     app.save_settings();
     let settings = toml::from_str(&fs::read_to_string(&app.settings_path).unwrap()).unwrap();
-    let (files, active, buffer) = restore_open_files(&settings);
+    let (files, active, buffer) = restore_open_files(&settings, false);
     assert_eq!(files, [a, b.clone()]);
     assert_eq!(active, Some(b));
     assert_eq!(buffer, "b.txt");

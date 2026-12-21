@@ -10,6 +10,7 @@ impl EditorApp {
             to.display()
         );
         self.disk_changes.remap(from, to);
+        self.images.invalidate();
         self.explorer_cache.clear();
         self.git_ui.external_change();
         let remap = |path: &Path| match path.strip_prefix(from) {

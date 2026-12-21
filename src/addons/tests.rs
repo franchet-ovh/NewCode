@@ -338,3 +338,28 @@ fn language_manifests_validate_extensions_without_affecting_existing_addons() {
         );
     }
 }
+
+pub(crate) fn add_image_viewer(addons: &mut Addons) {
+    let manifest = toml::from_str(include_str!("../../addons/images/addon.toml")).unwrap();
+    addons.entries.push(Addon {
+        manifest,
+        directory: PathBuf::new(),
+        storage: PathBuf::new(),
+        enabled: true,
+        process: None,
+        error: None,
+        view: View::default(),
+        values: BTreeMap::new(),
+        icon: None,
+        working: false,
+        incarnation: 0,
+        surface: surface::Surface::default(),
+        seed: serde_json::Value::Null,
+        status: String::new(),
+    });
+}
+
+#[test]
+fn legacy_addon_manifest_has_no_image_viewer_capability() {
+    assert!(!Fixture::new().manifest().image_viewer);
+}

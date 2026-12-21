@@ -98,7 +98,11 @@ pub(super) fn editorconfig(path: &Path, fallback_tab: usize) -> Result<Overrides
 
 impl EditorApp {
     pub(super) fn refresh_indentation(&mut self) {
-        let Some(path) = &self.active_file else {
+        let Some(path) = self
+            .active_file
+            .as_ref()
+            .filter(|path| !self.is_image_tab(path))
+        else {
             return;
         };
         let base = indentation::resolve(
@@ -233,7 +237,10 @@ impl EditorApp {
             ("Convert Indentation to Tabs", false),
         ] {
             if ui
-                .add_enabled(self.document_active(), crate::ui_theme::menu_item(label))
+                .add_enabled(
+                    self.text_document_active(),
+                    crate::ui_theme::menu_item(label),
+                )
                 .clicked()
             {
                 self.apply_indent_action(ui.ctx(), Action::Convert { spaces }, None);

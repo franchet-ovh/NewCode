@@ -24,6 +24,7 @@ mod document_paths;
 mod document_preview;
 mod documents;
 mod explorer;
+mod image_viewer;
 mod indentation;
 mod language;
 mod layout;
@@ -73,6 +74,7 @@ pub(crate) struct EditorApp {
     document_ids: HashMap<PathBuf, egui::Id>,
     next_document_id: u64,
     document_previews: document_preview::Previews,
+    images: image_viewer::Images,
     buffer: String,
     columns: Option<column_selection::ColumnSelection>,
     column_drag: Option<egui::Vec2>,
@@ -159,7 +161,15 @@ impl EditorApp {
                 empty.active_file = None;
                 empty
             });
-        let (open_files, active_file, buffer) = restore_open_files(&tabs);
+        let mut addons = crate::addons::Addons::default();
+        addons.sync(settings.workspace.as_deref(), dev_container.runtime());
+        addons.set_workspace_storage(settings.workspace.as_deref());
+        addons.discover(&settings.addon_enabled);
+        addons.suppressed = arguments.disabled_addons.clone();
+        addons.apply_settings(&settings.addon_enabled, &settings.addon_state);
+        addons.enable_update_checks();
+        let (open_files, active_file, buffer) =
+            restore_open_files(&tabs, addons.image_viewer_enabled());
         let next_document_id = open_files.len() as u64;
         let document_ids = open_files
             .iter()
@@ -171,13 +181,6 @@ impl EditorApp {
                 )
             })
             .collect();
-        let mut addons = crate::addons::Addons::default();
-        addons.sync(settings.workspace.as_deref(), dev_container.runtime());
-        addons.set_workspace_storage(settings.workspace.as_deref());
-        addons.discover(&settings.addon_enabled);
-        addons.suppressed = arguments.disabled_addons.clone();
-        addons.apply_settings(&settings.addon_enabled, &settings.addon_state);
-        addons.enable_update_checks();
         let panels = arguments.panels || settings.layout == crate::settings::Layout::Panels;
         let mut app = Self {
             indentation: indentation::State::load(),
@@ -196,6 +199,7 @@ impl EditorApp {
             document_ids,
             next_document_id,
             document_previews: Default::default(),
+            images: Default::default(),
             buffer,
             columns: None,
             column_drag: None,
@@ -232,6 +236,7 @@ impl EditorApp {
             reveal_active_tab: true,
             editor_layout_cache: Arc::new(Mutex::new(EditorLayoutCache::default())),
         };
+        app.restore_image_tabs();
         app.initialize_disk_changes();
         app
     }
@@ -316,7 +321,7 @@ impl EditorApp {
         {
             self.reset_terminals(ctx, cwd.as_deref(), runtime.as_ref());
         }
-        let save_path = if self.document_active()
+        let save_path = if self.text_document_active()
             && !self.terminal_focused(ctx)
             && shortcuts::consume(ctx, shortcuts::SAVE)
         {
@@ -326,6 +331,9 @@ impl EditorApp {
         };
         let opened_find = self.editor_shortcuts(ctx);
         self.update_addons(ctx);
+        if !self.addons.image_viewer_enabled() {
+            self.images.invalidate();
+        }
         self.updates.tick(ctx);
         self.update_window_title(ctx);
         // Hidden panels still own live processes and asynchronous work.

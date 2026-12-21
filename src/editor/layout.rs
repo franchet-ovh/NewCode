@@ -21,9 +21,9 @@ impl EditorApp {
     }
 
     pub(super) fn document_shortcuts(&self) -> &'static [egui::KeyboardShortcut] {
-        if self.document_active() {
+        if self.text_document_active() {
             &[shortcuts::SAVE, shortcuts::FIND, shortcuts::CLOSE]
-        } else if self.git_ui.diff_active() {
+        } else if self.document_active() || self.git_ui.diff_active() {
             &[shortcuts::CLOSE]
         } else {
             &[]
@@ -52,7 +52,7 @@ impl EditorApp {
         if self.terminal_focused(ctx) {
             return false;
         }
-        let opened_find = self.document_active() && shortcuts::consume(ctx, shortcuts::FIND);
+        let opened_find = self.text_document_active() && shortcuts::consume(ctx, shortcuts::FIND);
         if opened_find {
             self.open_find(ctx);
         }
@@ -155,7 +155,7 @@ impl EditorApp {
         let ctx = &context;
         let save_shortcut = ctx.format_shortcut(&shortcuts::SAVE);
         let save = ui
-            .add_enabled_ui(self.document_active(), |ui| {
+            .add_enabled_ui(self.text_document_active(), |ui| {
                 if egui::containers::menu::is_in_menu(ui) {
                     ui.add(theme::menu_item("Save").shortcut_text(save_shortcut.as_str()))
                 } else {
@@ -177,7 +177,7 @@ impl EditorApp {
         }
         ui.separator();
         theme::menu_button(ui, "Edit", |ui| {
-            let active = self.document_active();
+            let active = self.text_document_active();
             if ui
                 .add_enabled(
                     active,
@@ -397,6 +397,9 @@ impl EditorApp {
             return;
         }
         if self.git_ui.show_diff(ui) {
+            return;
+        }
+        if self.image_document(ui) {
             return;
         }
         if self.document_active() {

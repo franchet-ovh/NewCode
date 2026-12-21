@@ -26,7 +26,7 @@ mod services;
 mod settings;
 mod surface;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod widgets;
 
 use crate::dev_container::Runtime;
@@ -184,6 +184,12 @@ impl Drop for Addons {
 }
 
 impl Addons {
+    pub(crate) fn image_viewer_enabled(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|addon| addon.enabled && addon.manifest.image_viewer)
+    }
+
     pub fn set_workspace_storage(&mut self, workspace: Option<&Path>) {
         self.empty_storage = None;
         self.storage_root = None;
