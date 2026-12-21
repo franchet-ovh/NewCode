@@ -224,14 +224,7 @@ impl EditorApp {
         ctx.request_repaint();
     }
 
-    pub(super) fn indentation_menu(&mut self, ui: &mut egui::Ui) {
-        if ui
-            .add(crate::ui_theme::menu_item("Indentation Settings…"))
-            .clicked()
-        {
-            self.open_indentation_settings(ui.ctx());
-            ui.close();
-        }
+    pub(super) fn indentation_conversion_controls(&mut self, ui: &mut egui::Ui) {
         for (label, spaces) in [
             ("Convert Indentation to Spaces", true),
             ("Convert Indentation to Tabs", false),
@@ -401,7 +394,7 @@ impl EditorApp {
                     ui.label(self.indent_details());
                 });
                 ui.separator();
-                self.indentation_menu(ui);
+                self.indentation_conversion_controls(ui);
             });
         self.indentation.open = open;
         if changed {

@@ -49,7 +49,9 @@ fn toolbar_bounds_title_and_keeps_actions_on_the_right() {
         };
         let workspace = find("Workspace").visual_bounding_rect();
         let dev = find("Dev Container").visual_bounding_rect();
-        let addons = find("Addons").visual_bounding_rect();
+        for label in ["Addons", "Updates"] {
+            assert!(texts.iter().all(|text| text.galley.job.text != label));
+        }
         let edit = find("Edit").visual_bounding_rect();
         let save = find("Save").visual_bounding_rect();
         let title = texts
@@ -60,16 +62,12 @@ fn toolbar_bounds_title_and_keeps_actions_on_the_right() {
         assert!(workspace.right() < title.left());
         assert!(title.width() > 0.0, "Workspace title must remain visible");
         assert!(title.right() < dev.left());
-        assert!(
-            dev.right() < addons.left()
-                && addons.right() < edit.left()
-                && edit.right() < save.left()
-        );
+        assert!(dev.right() < edit.left() && edit.right() < save.left());
         assert!(
             save.right() <= width - 8.0 && save.right() > width - 35.0,
             "save={save:?} width={width} dev={dev:?}"
         );
-        for control in [workspace, dev, addons, edit, save] {
+        for control in [workspace, dev, edit, save] {
             assert!(
                 (control.center().y - theme::Metrics::default().toolbar_height / 2.0).abs() <= 2.0,
                 "misaligned control: {control:?}"

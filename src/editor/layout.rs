@@ -235,7 +235,7 @@ impl EditorApp {
                 ui.close();
             }
             ui.separator();
-            self.indentation_menu(ui);
+            self.indentation_conversion_controls(ui);
         });
         theme::menu_button(ui, "Appearance", |ui| {
             for (value, label) in theme::APPEARANCE_PRESETS {
@@ -248,10 +248,6 @@ impl EditorApp {
                 }
             }
         });
-        theme::menu_button(ui, "Addons", |ui| {
-            self.addons.menu(ui, &mut self.settings.addon_enabled)
-        });
-        theme::menu_button(ui, "Updates", |ui| self.updates.menu(ui));
         if self.addons.take_manager_request() {
             self.sidebar_mode = SidebarMode::AddonManager;
             if self.single_panel_layout(ctx.viewport_rect().width()) {

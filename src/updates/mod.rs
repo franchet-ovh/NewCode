@@ -1,6 +1,7 @@
 //! Daily background checks and activation only at the next process startup.
 mod install;
 mod network;
+use eframe::egui;
 use std::{
     path::Path,
     sync::mpsc,
@@ -96,34 +97,35 @@ impl Updates {
     pub fn summary(&self) -> Option<&str> {
         (self.message.starts_with("Update ready")).then_some(self.message.as_str())
     }
-    pub fn menu(&mut self, ui: &mut eframe::egui::Ui) {
+    pub fn settings_controls(&mut self, ui: &mut egui::Ui, control_height: f32) {
+        use crate::ui_theme::control_button;
+
+        let size = egui::vec2(ui.available_width(), control_height);
         ui.label(if self.message.is_empty() {
             "Editor updates have not been checked"
         } else {
             &self.message
         });
         if self.failed {
-            let download = ui.add(crate::ui_theme::menu_item("Download a published release"));
+            let download = ui.add(control_button("Download a published release").min_size(size));
             let background = download.clicked_with_open_in_background();
             if download.clicked() || background {
-                ui.ctx().open_url(eframe::egui::OpenUrl {
+                ui.ctx().open_url(egui::OpenUrl {
                     url: RELEASES.into(),
                     new_tab: background,
                 });
-                ui.close();
             }
         }
-        ui.separator();
         if ui
             .add_enabled(
                 self.pending.is_none(),
-                crate::ui_theme::menu_item("Check for editor updates"),
+                control_button("Check for editor updates").min_size(size),
             )
             .clicked()
         {
             self.enabled = true;
             self.last_check = None;
-            ui.close();
+            ui.ctx().request_repaint();
         }
     }
 }
