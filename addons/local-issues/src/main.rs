@@ -3,12 +3,64 @@ use focus_addon_sdk::{
 };
 use focus_addon_support::runner::{self, Panel};
 use focus_ci_cd_addon::{
-    local_issues::{self, Issue, VERIFIED},
+    local_issues::{self, Issue, STATUS_LABELS, VERIFIED},
     workflow_labels,
 };
 use std::{path::PathBuf, sync::mpsc};
 
 include!(concat!(env!("OUT_DIR"), "/addon_info.rs"));
+
+struct StatusFilter {
+    text: String,
+    terms: Vec<(&'static str, bool)>,
+    error: Option<String>,
+}
+
+impl Default for StatusFilter {
+    fn default() -> Self {
+        Self {
+            text: "!DONE".into(),
+            terms: vec![("DONE", true)],
+            error: None,
+        }
+    }
+}
+
+impl StatusFilter {
+    fn update(&mut self) {
+        let terms = self
+            .text
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|term| !term.is_empty())
+            .map(|term| {
+                let name = term.strip_prefix('!').unwrap_or(term);
+                STATUS_LABELS
+                    .into_iter()
+                    .find(|label| label.eq_ignore_ascii_case(name))
+                    .map(|label| (label, term.starts_with('!')))
+                    .ok_or_else(|| format!("Invalid status term: {term}"))
+            })
+            .collect::<Result<Vec<_>, _>>();
+        match terms {
+            Ok(terms) => {
+                self.terms = terms;
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn matches(&self, issue: &Issue) -> bool {
+        self.terms.is_empty()
+            || self.terms.iter().any(|(label, negated)| {
+                issue
+                    .labels
+                    .iter()
+                    .any(|value| value.eq_ignore_ascii_case(label))
+                    != *negated
+            })
+    }
+}
 
 #[derive(Default)]
 struct App {
@@ -18,6 +70,7 @@ struct App {
     draft: Option<Issue>,
     original: Option<Issue>,
     label_search: String,
+    status_filter: StatusFilter,
     pending_selection: Option<u64>,
     status: String,
     saving: Option<mpsc::Receiver<Result<Issue, String>>>,
@@ -80,9 +133,23 @@ impl App {
     }
 
     fn show_list(&mut self, ui: &mut egui::Ui, height: f32) {
+        let start = ui.cursor().top();
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("Filter by status");
+            let input = ui
+                .text_edit_singleline(&mut self.status_filter.text)
+                .labelled_by(label.id);
+            if input.changed() {
+                self.status_filter.update();
+            }
+        });
+        if let Some(error) = &self.status_filter.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        let filter_height = ui.cursor().top() - start;
         egui::ScrollArea::vertical()
             .id_salt("issue_list")
-            .max_height(height)
+            .max_height((height - filter_height).max(0.0))
             .min_scrolled_height(0.0)
             .auto_shrink(false)
             .show(ui, |ui| {
@@ -99,7 +166,15 @@ impl App {
                     if self.issues.is_empty() {
                         ui.label("No local issues.");
                     }
-                    for issue in &self.issues {
+                    let mut matching = self
+                        .issues
+                        .iter()
+                        .filter(|issue| self.status_filter.matches(issue))
+                        .peekable();
+                    if !self.issues.is_empty() && matching.peek().is_none() {
+                        ui.label("No issues match the status filter");
+                    }
+                    for issue in matching {
                         let active = self
                             .draft
                             .as_ref()
@@ -404,6 +479,35 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_filter_defaults_to_not_done_and_retains_last_valid_terms() {
+        let unlabeled = Issue::default();
+        let mut done = unlabeled.clone();
+        done.labels.insert("DONE".into());
+        let mut todo_and_done = done.clone();
+        todo_and_done.labels.insert("TODO".into());
+        let mut filter = StatusFilter::default();
+        assert_eq!(filter.text, "!DONE");
+        assert!(filter.matches(&unlabeled));
+        assert!(!filter.matches(&done));
+
+        filter.text = "todo, !done BACKLOG".into();
+        filter.update();
+        assert!(filter.matches(&todo_and_done));
+        assert!(filter.matches(&unlabeled));
+        assert!(!filter.matches(&done));
+
+        filter.text = "DONE, !unknown".into();
+        filter.update();
+        assert!(filter.error.is_some());
+        assert!(!filter.matches(&done));
+
+        filter.text.clear();
+        filter.update();
+        assert!(filter.error.is_none());
+        assert!(filter.matches(&done));
+    }
 
     #[test]
     fn refresh_updates_clean_details_and_keeps_dirty_drafts_at_their_original_revision() {
