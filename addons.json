@@ -2429,7 +2429,22 @@
     {
       "id": "images",
       "path": "addons/images",
-      "versions": []
+      "versions": [
+        {
+          "version": "0.1.0",
+          "release": "addon_images_0.1.0",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.8.3, <0.9.0",
+          "packages": [],
+          "expected_targets": [
+            "aarch64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu"
+          ]
+        }
+      ]
     },
     {
       "id": "local-issues",
