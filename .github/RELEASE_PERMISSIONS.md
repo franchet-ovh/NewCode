@@ -9,8 +9,11 @@ pull request.
 uses `release-version` and job-scoped `contents: write` to enumerate draft
 releases. It saves the detached version commit as a workflow artifact. The
 read-only build jobs check and package that commit. After all four pass, the
-publish job uses the same environment and its own write token to push the
-version tag and publish the verified draft. The tag is the only ref written.
+publish job uses the same environment and a repository-scoped release App token
+with Contents and Workflows write access to push the version tag and publish
+the verified draft. GitHub requires Workflows write access when the workflow
+files in the tested commit differ from those on the current main branch.
+The tag is the only ref written.
 
 Test jobs have read-only permissions. The cancellation job alone receives
 `actions: write` to stop superseded branch runs when a PR opens or their work
@@ -20,25 +23,25 @@ reaches main. Fork PRs do not run that job. Publication uses `GITHUB_TOKEN` with
 Architecture publish jobs in `platform-publish.yml` use the `release-version` environment. Each waits only for its own target checks and shared tooling; Darwin checks compile tests without running them on Linux; CI summary does not gate publication. Its deployment rules
 must allow the exact **Branch** `main`; a tag rule such as `*` does not allow
 branch runs. Environment approvals, if configured, happen after the corresponding architecture tests/builds.
-Editor publication requires no App credential.
+Editor publication from a main push uses the workflow token.
 
 The **Release addon** workflow uses the same detached source and build flow as
 the editor workflow. The publish job uses its Contents write token to tag the
 tested source and publish all verified packages. Local dispatch requires Actions
 write access.
 
-Addon publication uses a dedicated GitHub App installed on `NewCode` with
-**Contents: read and write** permission (plus mandatory Metadata read). The
+The dedicated release GitHub App is installed on `NewCode` with
+**Contents: read and write** and **Workflows: read and write** permissions
+(plus mandatory Metadata read). The
 `release-version` environment stores its `RELEASE_APP_CLIENT_ID` variable and
-`RELEASE_APP_PRIVATE_KEY` secret. The App token is scoped to the index update
-steps, which use file-SHA conflict checks and retries to preserve concurrent
-records. Index-only pushes run checks without scheduling another release. Build
-jobs receive no App credential.
+`RELEASE_APP_PRIVATE_KEY` secret. Addon index update steps request only
+Contents write access and use file-SHA conflict checks and retries to preserve
+concurrent records. Index-only pushes run checks without scheduling another
+release. Build jobs receive no App credential.
 
 The private key can also be stored as a repository secret. Each publish caller
 explicitly passes that secret to the reusable workflow; a key configured in the
-`release-version` environment takes precedence. Editor-only releases do not
-require the key.
+`release-version` environment takes precedence.
 
 Two rulesets protect `refs/heads/main`:
 
@@ -55,7 +58,9 @@ write only `addons.json`. Workflow/script changes use ordinary pull requests.
 ## Setup
 
 1. Register a private GitHub App in the organization, disable webhooks, grant
-   repository Contents read/write, and install it only on `NewCode`.
+   repository Contents and Workflows read/write, and install it only on
+   `NewCode`. For an existing installation, approve the new Workflows
+   permission before dispatching the updated editor workflow.
 2. Set its Client ID and private key in the `release-version` environment:
 
    ```sh
@@ -74,5 +79,6 @@ write only `addons.json`. Workflow/script changes use ordinary pull requests.
 
 To revoke addon index writes, remove the App bypass, uninstall the App, revoke
 its key, and delete the environment variable/secret. Keep main protection in
-place. Failed publication can be retried from its original workflow run;
-existing tags are never moved.
+place. Failed publication can be retried from its original workflow run once
+the underlying failure is resolved. If the fix changes the workflow, dispatch
+a new run from the updated main branch. Existing tags are never moved.
