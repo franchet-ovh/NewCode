@@ -2,7 +2,7 @@
 use super::*;
 use super::{
     catalog,
-    packages::{self, Prepared, Receipt},
+    packages::{self, InstalledRelease, Receipt, ReleaseState},
 };
 use crate::ui_theme as theme;
 use focus_addon_sdk::{Catalog, Package};
@@ -10,16 +10,17 @@ use focus_addon_sdk::{Catalog, Package};
 pub(super) enum Event {
     Progress(String),
     Catalog(Catalog),
-    Prepared(Prepared),
-    Installed(Manifest, Receipt),
+    Installed(Box<(Manifest, Receipt)>),
     Removed(String),
+    Cleaned(String),
     Error(String),
     RuntimeImported(String),
 }
+type Inventory = BTreeMap<String, Result<Vec<InstalledRelease>, String>>;
+
 pub(super) struct Manager {
     pub requested: bool,
     pub detail_visible: bool,
-    installed: bool,
     query: String,
     pub(super) selected: Option<String>,
     release: String,
@@ -29,8 +30,11 @@ pub(super) struct Manager {
     progress: String,
     error: Option<String>,
     uninstall: Option<String>,
+    cleanup: Option<(String, Vec<String>)>,
+    inventory: Inventory,
+    inventory_pending: Option<mpsc::Receiver<Inventory>>,
+    inventory_checked: Option<std::time::Instant>,
     restart: Option<String>,
-    queued: Option<Prepared>,
     changing: Option<String>,
     settings: Option<settings::Draft>,
     settings_update: Option<settings::SettingsUpdate>,
@@ -41,12 +45,27 @@ pub(super) struct Manager {
     update_catalog: Option<Catalog>,
     agent_install: bool,
 }
+impl Manager {
+    fn default_version(&self, addon: &Addon) -> String {
+        self.inventory
+            .get(&addon.manifest.id)
+            .and_then(|result| result.as_ref().ok())
+            .and_then(|releases| {
+                releases
+                    .iter()
+                    .find(|release| release.state == ReleaseState::Default)
+            })
+            .map_or_else(
+                || addon.manifest.display_version().into_owned(),
+                |release| release.version.clone(),
+            )
+    }
+}
 impl Default for Manager {
     fn default() -> Self {
         Self {
             requested: false,
             detail_visible: false,
-            installed: true,
             query: String::new(),
             selected: None,
             release: "latest".into(),
@@ -56,8 +75,11 @@ impl Default for Manager {
             progress: String::new(),
             error: None,
             uninstall: None,
+            cleanup: None,
+            inventory: BTreeMap::new(),
+            inventory_pending: None,
+            inventory_checked: None,
             restart: None,
-            queued: None,
             changing: None,
             settings: None,
             settings_update: None,
@@ -80,7 +102,7 @@ impl Addons {
             available(catalog).iter().any(|package| {
                 self.entries.iter().any(|addon| {
                     addon.manifest.id == package.id
-                        && newer(&package.version, &addon.manifest.version)
+                        && newer(&package.version, &self.manager.default_version(addon))
                 })
             })
         })
@@ -149,38 +171,62 @@ impl Addons {
     }
 
     pub fn manager_busy(&self) -> bool {
-        self.manager.pending.is_some() || self.manager.queued.is_some()
+        self.manager.pending.is_some()
     }
 
     pub(super) fn installation_pending(&self, id: &str) -> bool {
         self.manager.changing.as_deref() == Some(id)
-            || self
-                .manager
-                .queued
-                .as_ref()
-                .is_some_and(|p| p.manifest.id == id)
     }
 
-    fn ready_upgrade(&mut self) -> Option<Prepared> {
-        if self
-            .manager
-            .queued
-            .as_ref()
-            .is_some_and(|p| !self.upgrade_busy(&p.manifest.id))
-        {
-            self.manager.queued.take()
-        } else {
-            None
+    fn refresh_inventory(&mut self) {
+        self.manager.inventory_pending = None;
+        self.manager.inventory_checked = None;
+    }
+
+    fn inventory_tick(&mut self, ctx: &egui::Context) {
+        const INTERVAL: Duration = Duration::from_secs(10);
+        if let Some(rx) = &self.manager.inventory_pending {
+            match rx.try_recv() {
+                Ok(inventory) => {
+                    self.manager.inventory = inventory;
+                    self.manager.inventory_pending = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.manager.inventory_pending = None,
+                Err(mpsc::TryRecvError::Empty) => (),
+            }
         }
-    }
-
-    fn upgrade_busy(&self, id: &str) -> bool {
-        self.entries
-            .iter()
-            .any(|a| a.manifest.id == id && a.working)
-            || self.host_tasks.get(id).copied().unwrap_or(0) > 0
-            || self.confirm.as_ref().is_some_and(|task| task.addon == id)
-            || self.assistant_pending(id)
+        if self.manager_busy() || (!self.manager.detail_visible && !self.manager.update_checks) {
+            return;
+        }
+        if self.manager.inventory_pending.is_none()
+            && self
+                .manager
+                .inventory_checked
+                .is_none_or(|last| last.elapsed() >= INTERVAL)
+            && let Ok(root) = crate::app_paths::data_root()
+        {
+            let ids: Vec<_> = self
+                .entries
+                .iter()
+                .map(|addon| addon.manifest.id.clone())
+                .collect();
+            let (tx, rx) = mpsc::channel();
+            self.manager.inventory_pending = Some(rx);
+            self.manager.inventory_checked = Some(std::time::Instant::now());
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let inventory = ids
+                    .into_iter()
+                    .map(|id| {
+                        let releases = packages::inventory(&root, &id);
+                        (id, releases)
+                    })
+                    .collect();
+                let _ = tx.send(inventory);
+                ctx.request_repaint();
+            });
+        }
+        ctx.request_repaint_after(INTERVAL);
     }
 }
 enum Action {
@@ -192,6 +238,7 @@ enum Action {
     Restart(String),
     Credentials(String),
     Remove(String),
+    Cleanup(String, Vec<String>),
 }
 
 #[cfg(test)]
@@ -201,7 +248,7 @@ fn newer(candidate: &str, installed: &str) -> bool {
         semver::Version::parse(candidate),
         semver::Version::parse(installed),
     ) {
-        (Ok(candidate), Ok(installed)) => candidate > installed,
+        (Ok(candidate), Ok(installed)) => candidate.cmp_precedence(&installed).is_gt(),
         _ => false,
     }
 }
@@ -265,6 +312,7 @@ impl Addons {
         {
             self.manager.catalog = Some(catalog.clone());
         }
+        self.refresh_inventory();
         self.manager.requested = true;
         self.manager.detail_visible = true;
         if let Ok(root) = crate::app_paths::data_root() {
@@ -340,8 +388,13 @@ impl Addons {
                         let _ = tx.send(Event::Progress(text));
                     })?;
                     let _ = tx.send(Event::Progress("Checking archive and checksum…".into()));
-                    packages::prepare_archive(&root, download.path(), Some((&package, &release)))
-                        .map(Event::Prepared)
+                    let prepared = packages::prepare_archive(
+                        &root,
+                        download.path(),
+                        Some((&package, &release)),
+                    )?;
+                    packages::commit(&root, prepared)
+                        .map(|installed| Event::Installed(Box::new(installed)))
                 });
             }
             Action::Enable(id, enabled) => {
@@ -357,6 +410,7 @@ impl Addons {
                 if let Some(addon) = self.entries.iter_mut().find(|a| a.manifest.id == id) {
                     addon.enabled = enabled;
                     if !enabled {
+                        addon.binding = None;
                         if let Some(process) = addon.process.take() {
                             self.retiring.insert(id.clone(), process.retire());
                         }
@@ -368,21 +422,7 @@ impl Addons {
                     self.detail = false;
                 }
             }
-            Action::Restart(id) => {
-                if id == "agents" && self.host_tasks.get("agents").copied().unwrap_or(0) > 0 {
-                    self.manager.error =
-                        Some("Wait for the current agent Git operation to finish".into());
-                    return;
-                }
-                if let Some(addon) = self.entries.iter_mut().find(|a| a.manifest.id == id) {
-                    if let Some(process) = addon.process.take() {
-                        self.retiring.insert(id.clone(), process.retire());
-                    }
-                    addon.error = None;
-                    addon.working = false;
-                }
-                self.activate(id, ctx);
-            }
+            Action::Restart(id) => self.restart_managed(&id),
             Action::Credentials(id) => {
                 self.credentials = Some(Credentials {
                     addon: id,
@@ -391,26 +431,43 @@ impl Addons {
                     pending: None,
                 })
             }
-            Action::Remove(id) => self.manager.uninstall = Some(id),
+            Action::Remove(id) => {
+                self.manager.cleanup = None;
+                self.manager.uninstall = Some(id);
+            }
+            Action::Cleanup(id, releases) => {
+                self.manager.uninstall = None;
+                self.manager.cleanup = Some((id, releases));
+            }
         }
     }
-    fn stop_managed(&mut self, id: &str) -> Result<(), String> {
+    pub(super) fn restart_managed(&mut self, id: &str) {
+        match self.stop_managed(id, false) {
+            Ok(()) => {
+                self.manager.error = None;
+                self.restarting.insert(id.into());
+                self.refresh_inventory();
+            }
+            Err(error) => self.manager.error = Some(error),
+        }
+    }
+
+    fn stop_managed(&mut self, id: &str, uninstall: bool) -> Result<(), String> {
         if id == "agents" && self.host_tasks.get(id).copied().unwrap_or(0) > 0 {
             return Err("Wait for the current agent Git operation to finish".into());
         }
         if let Some(addon) = self.entries.iter_mut().find(|a| a.manifest.id == id) {
-            if addon.working {
-                return Err("Wait for this addon's current operation to finish before changing its installation".into());
+            if uninstall && addon.working {
+                return Err("Wait for this addon's current operations to finish".into());
             }
+            addon.binding = None;
+            addon.error = None;
+            addon.working = false;
             if let Some(process) = addon.process.take() {
-                if addon.enabled {
+                if uninstall && addon.enabled {
                     self.manager.restart = Some(id.into());
                 }
-                if process.is_container() {
-                    self.retiring.insert(id.into(), process.retire());
-                } else {
-                    process.stop_now();
-                }
+                self.retiring.insert(id.into(), process.retire());
             }
         }
         Ok(())
@@ -427,7 +484,7 @@ impl Addons {
             }
         };
         self.worker(ctx, "Validating local addon…", move |_| {
-            if source
+            let prepared = if source
                 .extension()
                 .is_some_and(|extension| extension == "toml")
             {
@@ -437,12 +494,24 @@ impl Addons {
                     return Ok(Event::RuntimeImported(message));
                 }
                 packages::prepare_archive(&root, &source, None)
-            }
-            .map(Event::Prepared)
+            }?;
+            packages::commit(&root, prepared).map(|installed| Event::Installed(Box::new(installed)))
         });
     }
     pub fn manager_tick(&mut self, ctx: &egui::Context, enabled_settings: &BTreeMap<String, bool>) {
+        if let Some(retry) = self.discovery_retry {
+            if retry <= std::time::Instant::now() {
+                self.discover(enabled_settings);
+                self.refresh_inventory();
+            }
+            if let Some(retry) = self.discovery_retry {
+                ctx.request_repaint_after(
+                    retry.saturating_duration_since(std::time::Instant::now()),
+                );
+            }
+        }
         self.update_check_tick(ctx);
+        self.inventory_tick(ctx);
         let mut events = Vec::new();
         if let Some(receiver) = &self.manager.pending {
             loop {
@@ -464,9 +533,6 @@ impl Addons {
                 }
             }
         }
-        if let Some(prepared) = self.ready_upgrade() {
-            events.push(Event::Prepared(prepared));
-        }
         for event in events {
             match event {
                 Event::RuntimeImported(message) => {
@@ -482,78 +548,66 @@ impl Addons {
                     self.manager.pending = None;
                     self.manager.progress = "Catalog ready".into();
                 }
-                Event::Prepared(prepared) => {
-                    let id = prepared.manifest.id.clone();
-                    if self.upgrade_busy(&id) {
-                        self.manager.pending = None;
-                        self.manager.progress = "Waiting for addon tasks to finish…".into();
-                        self.manager.queued = Some(prepared);
-                        continue;
-                    }
-                    let root = match crate::app_paths::data_root() {
-                        Ok(root) => root,
-                        Err(e) => {
-                            self.manager.pending = None;
-                            self.manager.error = Some(e.to_string());
-                            continue;
-                        }
-                    };
-                    if let Err(error) = self.stop_managed(&id) {
-                        self.manager.pending = None;
-                        self.manager.error = Some(error);
-                        continue;
-                    }
-                    self.manager.changing = Some(id);
-                    let retirement = self.retiring.remove(&prepared.manifest.id);
-                    self.worker(ctx, "Installing addon…", move |_| {
-                        if let Some(done) = retirement {
-                            done.recv().map_err(|_| "Addon retirement failed")?;
-                        }
-                        packages::commit(&root, prepared).map(|(m, r)| Event::Installed(m, r))
-                    });
-                }
-                Event::Installed(manifest, receipt) => {
+                Event::Installed(installed) => {
+                    let (manifest, receipt) = *installed;
                     self.manager.changing = None;
                     self.manager.pending = None;
                     let id = manifest.id.clone();
                     let is_harness = manifest.category == "IA Harness";
-                    if let Ok(root) = crate::app_paths::data_root() {
-                        let storage = match self.addon_storage(&id) {
-                            Ok(storage) => storage,
-                            Err(error) => {
-                                self.manager.error = Some(error);
-                                continue;
-                            }
-                        };
-                        let seed = self
-                            .entries
-                            .iter()
-                            .find(|a| a.manifest.id == id)
-                            .map(|a| a.seed.clone())
-                            .unwrap_or_default();
-                        self.entries.retain(|a| a.manifest.id != id);
-                        self.entries.push(Addon {
-                            directory: root.join("addons").join(&id),
-                            storage,
-                            enabled: !self.suppressed.contains(&id)
-                                && enabled_settings
-                                    .get(&id)
-                                    .copied()
-                                    .unwrap_or(manifest.enabled_by_default),
-                            manifest,
-                            error: None,
-                            process: None,
-                            view: View::default(),
-                            values: BTreeMap::new(),
-                            icon: None,
-                            working: false,
-                            incarnation: 0,
-                            surface: Default::default(),
-                            seed,
-                            status: String::new(),
+                    self.refresh_inventory();
+                    let display_version = manifest.display_version().into_owned();
+                    let inventory = self
+                        .manager
+                        .inventory
+                        .entry(id.clone())
+                        .or_insert_with(|| Ok(Vec::new()));
+                    if inventory.is_err() {
+                        *inventory = Ok(Vec::new());
+                    }
+                    if let Ok(releases) = inventory {
+                        releases.retain(|release| {
+                            release.version != display_version
+                                && release.state != ReleaseState::Default
                         });
-                        self.entries
-                            .sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+                        releases.push(InstalledRelease {
+                            version: display_version.clone(),
+                            state: ReleaseState::Default,
+                        });
+                    }
+                    let index = self
+                        .entries
+                        .iter()
+                        .position(|addon| addon.manifest.id == id);
+                    if index.is_none_or(|index| {
+                        self.entries[index].binding.is_none()
+                            && self.entries[index].process.is_none()
+                    }) {
+                        let entry = crate::app_paths::addons()
+                            .map_err(|error| error.to_string())
+                            .and_then(|root| {
+                                self.installed_entry(root.join(&id), manifest, enabled_settings)
+                            });
+                        match entry {
+                            Ok(mut addon) => {
+                                if let Some(index) = index {
+                                    addon.seed = std::mem::take(&mut self.entries[index].seed);
+                                    self.entries[index] = addon;
+                                } else {
+                                    self.entries.push(addon);
+                                    self.entries
+                                        .sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+                                }
+                            }
+                            Err(error) => self.manager.error = Some(error),
+                        }
+                    }
+                    if let Some(addon) = self.entries.iter().find(|addon| addon.manifest.id == id)
+                        && addon.manifest.display_version() != display_version
+                    {
+                        self.manager.progress =
+                            "Release installed. Restart to use it in this workspace.".into();
+                    } else {
+                        self.manager.progress = "Addon installed".into();
                     }
                     self.manager.receipts.insert(id.clone(), receipt);
                     if self.manager.agent_install && is_harness {
@@ -563,13 +617,15 @@ impl Addons {
                         self.manager.selected = Some(id);
                     }
                     self.manager.detail_visible = true;
-                    self.manager.installed = true;
-                    self.manager.progress = "Addon installed".into();
-                    if let Some(id) = self.manager.restart.take() {
-                        self.activate(id, ctx);
-                    }
+                }
+                Event::Cleaned(message) => {
+                    self.manager.pending = None;
+                    self.manager.progress = message;
+                    self.refresh_inventory();
                 }
                 Event::Removed(id) => {
+                    self.manager.inventory.remove(&id);
+                    self.refresh_inventory();
                     self.manager.changing = None;
                     self.manager.pending = None;
                     self.manager.restart = None;
@@ -587,8 +643,9 @@ impl Addons {
                     self.manager.pending = None;
                     self.manager.error = Some(error);
                     if let Some(id) = self.manager.restart.take() {
-                        self.activate(id, ctx);
+                        self.restarting.insert(id);
                     }
+                    self.refresh_inventory();
                 }
             }
         }
@@ -620,10 +677,6 @@ impl Addons {
     ) {
         theme::panel_header(ui, "Addons");
         let mut action = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.manager.installed, true, "Installed");
-            ui.selectable_value(&mut self.manager.installed, false, "Browse catalog");
-        });
         theme::text_field(
             ui,
             "addon_search",
@@ -672,74 +725,118 @@ impl Addons {
         }
         ui.separator();
         let query = self.manager.query.to_lowercase();
-        let rows: Vec<(String, String, String)> = if self.manager.installed {
-            self.entries
-                .iter()
-                .filter(|a| {
-                    format!(
-                        "{} {} {} {}",
-                        a.manifest.id, a.manifest.name, a.manifest.description, a.manifest.category
-                    )
-                    .to_lowercase()
-                    .contains(&query)
-                })
-                .map(|a| {
-                    (
-                        a.manifest.id.clone(),
-                        a.manifest.name.clone(),
-                        format!(
-                            "{} · {} · {}",
-                            a.manifest.category,
-                            a.manifest.display_version(),
-                            state(a)
-                        ),
-                    )
-                })
-                .collect()
-        } else {
-            self.manager
-                .catalog
-                .as_ref()
-                .map(|c| {
-                    available(c)
-                        .into_iter()
-                        .filter(|p| {
-                            format!("{} {} {}", p.id, p.name, p.description)
-                                .to_lowercase()
-                                .contains(&query)
-                        })
-                        .map(|p| (p.id, p.name, p.version))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        let mut rows = BTreeMap::new();
+        if let Some(catalog) = &self.manager.catalog {
+            for package in available(catalog) {
+                rows.insert(package.id.clone(), (None, Some(package)));
+            }
+        }
+        for addon in &self.entries {
+            rows.entry(addon.manifest.id.clone()).or_default().0 = Some(addon);
+        }
+        let busy = self.manager_busy();
         egui::ScrollArea::vertical()
             .id_salt("addon_manager_list")
             .min_scrolled_height(0.0)
             .show(ui, |ui| {
-                if rows.is_empty() {
-                    ui.label(if self.manager.installed {
-                        "No installed addons match this search."
-                    } else {
-                        if self.manager.catalog.is_some() {
-                            "No compatible addons match this editor, platform, and search."
-                        } else {
-                            "Refresh a release catalog to browse available addons."
+                let mut found = false;
+                for (id, (installed, remote)) in rows {
+                    let searchable = format!(
+                        "{id} {} {}",
+                        installed
+                            .map(|a| format!(
+                                "{} {} {}",
+                                a.manifest.name, a.manifest.description, a.manifest.category
+                            ))
+                            .unwrap_or_default(),
+                        remote
+                            .as_ref()
+                            .map(|p| format!("{} {} {}", p.name, p.description, p.category))
+                            .unwrap_or_default()
+                    );
+                    if !searchable.to_lowercase().contains(&query) {
+                        continue;
+                    }
+                    found = true;
+                    let name = installed
+                        .map(|a| a.manifest.name.as_str())
+                        .or_else(|| remote.as_ref().map(|p| p.name.as_str()))
+                        .unwrap_or(&id);
+                    let default = installed.map(|addon| self.manager.default_version(addon));
+                    let mut versions = Vec::new();
+                    if let (Some(addon), Some(default)) = (installed, &default) {
+                        let version = addon.manifest.display_version();
+                        if addon.binding.is_some() {
+                            versions.push(format!("Workspace {version} · {}", state(addon)));
                         }
+                        if addon.binding.is_none() {
+                            versions.push(format!("Installed {default} · {}", state(addon)));
+                        } else if &version != default {
+                            versions.push(format!("Installed default {default}"));
+                        }
+                    }
+                    if let Some(package) = &remote {
+                        versions.push(format!("Catalog {}", package.version));
+                    }
+                    ui.push_id(&id, |ui| {
+                        if theme::list_row(
+                            ui,
+                            name,
+                            &versions.join(" · "),
+                            self.manager.selected.as_ref() == Some(&id),
+                        )
+                        .clicked()
+                        {
+                            self.manager.selected = Some(id.clone());
+                            self.manager.detail_visible = true;
+                        }
+                        ui.add_enabled_ui(!busy, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if let (Some(package), Some(catalog)) =
+                                    (&remote, &self.manager.catalog)
+                                    && default.as_ref().is_none_or(|version| {
+                                        newer(&package.version, version)
+                                            || (catalog.release != "latest"
+                                                && package.version != *version)
+                                    })
+                                    && theme::role_button(
+                                        ui,
+                                        if installed.is_some() {
+                                            "Update"
+                                        } else {
+                                            "Install"
+                                        },
+                                        theme::ButtonRole::Primary,
+                                    )
+                                    .clicked()
+                                {
+                                    let release = package
+                                        .source_release
+                                        .clone()
+                                        .unwrap_or_else(|| catalog.release.clone());
+                                    action =
+                                        Some(Action::Install(Box::new(package.clone()), release));
+                                }
+                                if let Some(addon) = installed
+                                    && ui
+                                        .add_enabled_ui(addon.enabled, |ui| {
+                                            theme::role_button(
+                                                ui,
+                                                "Restart",
+                                                theme::ButtonRole::Secondary,
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                {
+                                    action = Some(Action::Restart(id.clone()));
+                                }
+                            });
+                        });
                     });
                 }
-                for (id, name, detail) in rows {
-                    if theme::list_row(
-                        ui,
-                        &name,
-                        &detail,
-                        self.manager.selected.as_ref() == Some(&id),
-                    )
-                    .clicked()
-                    {
-                        self.manager.selected = Some(id);
-                        self.manager.detail_visible = true;
-                    }
+                if !found {
+                    ui.label("No addons match this search.");
                 }
             });
         if let Some(action) = action {
@@ -769,7 +866,7 @@ impl Addons {
                         theme::empty_state(
                             ui,
                             "Manage addons",
-                            "Select an installed addon, or browse the catalog to find a package.",
+                            "Select an addon to see its details.",
                         );
                         return;
                     };
@@ -937,6 +1034,50 @@ impl Addons {
                         });
                         ui.add_space(16.0);
                     }
+                    if installed.is_some() {
+                        ui.separator();
+                        ui.strong("Installed releases");
+                        match self.manager.inventory.get(&id) {
+                            Some(Ok(releases)) => {
+                                for release in releases {
+                                    let state = match release.state {
+                                        ReleaseState::Default => "Installed default",
+                                        ReleaseState::InUse => "In use",
+                                        ReleaseState::Unused => "Eligible for cleanup",
+                                        ReleaseState::Invalid => "Invalid release",
+                                    };
+                                    ui.label(format!("{} · {state}", release.version));
+                                }
+                                if releases
+                                    .iter()
+                                    .any(|release| release.state == ReleaseState::Unused)
+                                    && ui
+                                        .add_enabled_ui(!manager_busy, |ui| {
+                                            theme::role_button(
+                                                ui,
+                                                "Clean old releases…",
+                                                theme::ButtonRole::Secondary,
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                {
+                                    let versions = releases
+                                        .iter()
+                                        .filter(|release| release.state != ReleaseState::Default)
+                                        .map(|release| release.version.clone())
+                                        .collect();
+                                    action = Some(Action::Cleanup(id.clone(), versions));
+                                }
+                            }
+                            Some(Err(error)) => {
+                                ui.label(error);
+                            }
+                            None => {
+                                ui.spinner();
+                            }
+                        }
+                    }
                     if let Some(addon) = installed {
                         ui.separator();
                         ui.strong("Remove addon");
@@ -977,6 +1118,43 @@ impl Addons {
         true
     }
     pub fn manager_dialog(&mut self, ctx: &egui::Context) {
+        if let Some((id, releases)) = self.manager.cleanup.as_ref() {
+            let mut confirm = false;
+            let mut cancel = false;
+            egui::Window::new("Clean old addon releases")
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(format!("Remove unused releases of {id}?"));
+                    ui.label(format!("Releases to check: {}", releases.join(", ")));
+                    ui.label("Workspace addon data is preserved.");
+                    ui.horizontal(|ui| {
+                        confirm = ui
+                            .add_enabled_ui(!self.manager_busy(), |ui| {
+                                theme::role_button(
+                                    ui,
+                                    "Clean releases",
+                                    theme::ButtonRole::Destructive,
+                                )
+                            })
+                            .inner
+                            .clicked();
+                        cancel = theme::role_button(ui, "Cancel", theme::ButtonRole::Secondary)
+                            .clicked();
+                    });
+                });
+            if cancel {
+                self.manager.cleanup = None;
+            }
+            if confirm {
+                let (id, releases) = self.manager.cleanup.take().unwrap();
+                match crate::app_paths::data_root() {
+                    Ok(root) => self.worker(ctx, "Cleaning old addon releases…", move |_| {
+                        packages::cleanup(&root, &id, &releases).map(Event::Cleaned)
+                    }),
+                    Err(error) => self.manager.error = Some(error.to_string()),
+                }
+            }
+        }
         let Some(id) = &self.manager.uninstall else {
             return;
         };
@@ -990,7 +1168,9 @@ impl Addons {
                 ui.label("Workspace addon data is preserved.");
                 ui.label("Credentials remain in the OS keyring. Use Credentials → Forget before uninstalling to remove a stored token.");
                 ui.horizontal(|ui| {
-                    confirm = theme::role_button(ui, "Uninstall", theme::ButtonRole::Destructive).clicked();
+                    confirm = ui.add_enabled_ui(!self.manager_busy(), |ui| {
+                        theme::role_button(ui, "Uninstall", theme::ButtonRole::Destructive)
+                    }).inner.clicked();
                     cancel = ui.add(focus_addon_support::ui_theme::control_button("Cancel")).clicked();
                 });
             });
@@ -999,12 +1179,12 @@ impl Addons {
         }
         if confirm {
             let id = self.manager.uninstall.take().unwrap();
-            if let Err(error) = self.stop_managed(&id) {
-                self.manager.error = Some(error);
-                return;
-            }
             match crate::app_paths::data_root() {
                 Ok(root) => {
+                    if let Err(error) = self.stop_managed(&id, true) {
+                        self.manager.error = Some(error);
+                        return;
+                    }
                     self.manager.changing = Some(id.clone());
                     let retirement = self.retiring.remove(&id);
                     self.worker(ctx, "Uninstalling addon…", move |_| {

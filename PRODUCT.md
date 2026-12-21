@@ -127,14 +127,16 @@ Build and release tooling discovers addon manifests. Checks run affected project
 
 ## Addon management
 
-Provide a built-in Addons activity directly below Source Control. Its searchable
-Installed and Available lists open details in the center with install/update,
-enable/disable, restart, credential, and uninstall controls. Use the official
-release catalog and trusted local manifests/archives. Updates are explicit,
-validate compatibility and SHA-256, run in the background, and replace only the
-affected addon with rollback and cross-instance process locks. Keep persistent
-data beside logs under addon-data/<id>, outside executable installations; keep
-data and credentials on uninstall unless data removal is explicitly selected.
+Provide a built-in Addons activity directly below Source Control. One searchable
+list shows the workspace release, installed default, and compatible catalog
+release, with row actions to install, update, and restart. Details include
+activation, settings, credentials, installed releases, confirmed cleanup, and
+uninstall. Catalog and trusted local packages install in the background with
+compatibility checks, catalog checksum verification, and transactional publication.
+Workspaces retain their running release until Restart or a new workspace session.
+Container launches use the matching musl package for the workspace release.
+Cleanup preserves the installed default and releases leased by any workspace.
+Uninstall preserves workspace addon data and credentials.
 Release builds select their own tag; source builds allow latest or an explicit
 tag. Publish standalone packages for every manifest-discovered addon on both
 Linux architectures, an aggregate addons.json catalog, and verified checksums.

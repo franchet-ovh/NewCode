@@ -5,7 +5,12 @@ use std::fs;
 impl Addon {
     pub(super) fn load_icon(&mut self, ctx: &egui::Context) {
         if self.icon.is_none()
-            && let Ok(bytes) = fs::read(self.directory.join(&self.manifest.icon))
+            && let Ok(bytes) = fs::read(
+                self.binding
+                    .as_ref()
+                    .map_or(&self.directory, |binding| &binding.payload)
+                    .join(&self.manifest.icon),
+            )
             && let Ok(image) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
         {
             let image = image.to_rgba8();
@@ -117,7 +122,7 @@ impl Addons {
                 .add(focus_addon_support::ui_theme::control_button("Restart"))
                 .clicked()
             {
-                addon.error = None;
+                self.restart_managed(&id);
             }
             return;
         }

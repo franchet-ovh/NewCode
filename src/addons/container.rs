@@ -114,11 +114,12 @@ fn cache_directory(data_root: &Path) -> PathBuf {
     data_root.join("container-addons")
 }
 fn package_directory(root: &Path, manifest: &Manifest, target: &str) -> Result<PathBuf, String> {
-    semver::Version::parse(&manifest.version).map_err(|e| e.to_string())?;
+    let version = manifest.display_version();
+    semver::Version::parse(&version).map_err(|e| e.to_string())?;
     if !focus_addon_sdk::valid_id(&manifest.id) || !TARGETS.contains(&target) {
         return Err("Invalid container package identity".into());
     }
-    Ok(root.join(&manifest.id).join(&manifest.version).join(target))
+    Ok(root.join(&manifest.id).join(version.as_ref()).join(target))
 }
 
 /// The normal local-addon picker also accepts matching portable runtime archives.
@@ -162,7 +163,8 @@ fn import_into(root: &Path, source: &Path) -> Result<Option<String>, String> {
     store(&directory, source, &package)?;
     Ok(Some(format!(
         "Imported {} {} container package for {target}. Restart the addon to use it.",
-        manifest.name, manifest.version
+        manifest.name,
+        manifest.display_version()
     )))
 }
 
@@ -287,21 +289,31 @@ printf '%s\n' "${XDG_CACHE_HOME:-$home/.cache}"
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    let cached: Option<Package> = fs::read(directory.join("package.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok());
-    let package = if let Some(package) = cached.filter(|p| {
-        p.id == manifest.id
-            && p.version == manifest.version
-            && p.target == target
-            && p.sha256.len() == 64
-            && p.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-            && digest(&directory.join(format!("{}.tar.gz", p.sha256)))
-                .ok()
-                .as_deref()
-                == Some(&p.sha256)
-    }) {
-        package
+    let cached = |directory: &Path| -> Option<(Package, PathBuf)> {
+        let package: Package =
+            serde_json::from_slice(&fs::read(directory.join("package.json")).ok()?).ok()?;
+        if package.id != manifest.id
+            || package.version != manifest.version
+            || package.target != target
+            || package.sha256.len() != 64
+            || !package.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let archive = directory.join(format!("{}.tar.gz", package.sha256));
+        (digest(&archive).ok().as_deref() == Some(&package.sha256)).then_some((package, archive))
+    };
+    let version = manifest.display_version();
+    let (package, archive) = if let Some(cached) = cached(&directory) {
+        cached
+    } else if manifest.local_build.is_some() {
+        // Older editors cached local builds under their base version.
+        cached(&root.join(&manifest.id).join(&manifest.version).join(target)).ok_or_else(|| {
+            format!(
+                "Import the {target} container package for {} {version}",
+                manifest.name
+            )
+        })?
     } else {
         progress(format!(
             "Downloading {} {} for {target}…",
@@ -322,25 +334,28 @@ printf '%s\n' "${XDG_CACHE_HOME:-$home/.cache}"
             return Err("Container package checksum mismatch".into());
         }
         store(&directory, download.path(), &package)?;
-        package
+        let archive = directory.join(format!("{}.tar.gz", package.sha256));
+        (package, archive)
     };
-    let archive = directory.join(format!("{}.tar.gz", package.sha256));
     let expected = package
         .source_release
         .as_deref()
         .map(|release| (&package, release));
     let prepared = packages::prepare_archive_for_target(&root, &archive, expected, Some(target))?;
     if prepared.manifest.id != manifest.id
-        || prepared.manifest.version != manifest.version
+        || prepared.manifest.display_version() != version
         || prepared.manifest.protocol != manifest.protocol
         || prepared.manifest.execution != focus_addon_sdk::Execution::Workspace
     {
-        return Err("Container package does not match installed addon".into());
+        return Err(format!(
+            "Import the matching {target} container package for {} {version}",
+            manifest.name
+        ));
     }
     progress(format!("Preparing {} inside container…", manifest.name));
     let remote = format!(
         "{cache}/focus-editor/addons/{}/{}/{}/{}",
-        manifest.id, manifest.version, target, package.sha256
+        manifest.id, version, target, package.sha256
     );
     let executable = format!("{remote}/{}", prepared.manifest.executable.display());
     let local_executable = prepared.payload().join(&prepared.manifest.executable);

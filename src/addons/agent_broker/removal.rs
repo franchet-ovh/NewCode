@@ -12,9 +12,10 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 
-type Harnesses = BTreeMap<String, (PathBuf, Manifest)>;
+type Harnesses = BTreeMap<String, (PathBuf, Option<Arc<packages::Binding>>)>;
 
 pub(in crate::addons) fn remove_published(
     root: &Path,
@@ -60,16 +61,14 @@ pub(in crate::addons) fn delete_issue(
     };
     let delete_sessions = |record: &AgentRecord, sessions| {
         let harness = &record.request.assistant;
-        let (directory, manifest) = harnesses.get(harness).ok_or_else(|| {
+        let (directory, pinned) = harnesses.get(harness).ok_or_else(|| {
             format!("Install or update the {harness} addon to delete its saved sessions")
         })?;
-        let _package = packages::Lease::acquire(
-            directory
-                .parent()
-                .ok_or("Missing addon installation directory")?,
-            harness,
-            true,
-        )?;
+        let binding = match pinned {
+            Some(binding) => binding.clone(),
+            None => Arc::new(packages::bind(directory)?),
+        };
+        let manifest = &binding.manifest;
         let cwd = if record.worktree.is_dir() {
             &record.worktree
         } else if record.workspace.is_dir() {
@@ -93,7 +92,7 @@ pub(in crate::addons) fn delete_issue(
                 )
             })?
         } else {
-            let mut command = Command::new(directory.join(&manifest.executable));
+            let mut command = Command::new(binding.payload.join(&manifest.executable));
             command.arg("--agent-delete-sessions").current_dir(cwd);
             process::restrict_credentials(&mut command, manifest);
             command

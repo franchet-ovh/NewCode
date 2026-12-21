@@ -169,6 +169,9 @@ fn rejects_stale_addon_views_and_keeps_host_responsive() {
     let mut host = Addons::default();
     host.context.generation = 1;
     host.entries.push(Addon {
+        binding: Some(Arc::new(
+            packages::Binding::legacy_fixture(&fixture.0, &manifest).unwrap(),
+        )),
         manifest,
         directory: fixture.0.clone(),
         storage: fixture.0.join("data"),

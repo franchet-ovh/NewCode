@@ -1,6 +1,7 @@
 use super::*;
 fn addon(id: &str) -> Addon {
     Addon {
+        binding: None,
         storage: Default::default(),
         manifest: Manifest {
             id: id.into(),

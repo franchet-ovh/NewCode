@@ -49,6 +49,7 @@ use std::{
 pub(crate) struct Addon {
     pub manifest: Manifest,
     directory: PathBuf,
+    binding: Option<Arc<packages::Binding>>,
     storage: PathBuf,
     enabled: bool,
     process: Option<Process>,
@@ -62,6 +63,23 @@ pub(crate) struct Addon {
     seed: serde_json::Value,
     status: String,
 }
+impl Addon {
+    fn use_binding(&mut self, binding: Arc<packages::Binding>) {
+        if self
+            .binding
+            .as_ref()
+            .is_none_or(|old| old.payload != binding.payload)
+        {
+            self.icon = None;
+            self.view = View::default();
+            self.values.clear();
+            self.status.clear();
+        }
+        self.manifest = binding.manifest.clone();
+        self.binding = Some(binding);
+    }
+}
+
 struct Task {
     addon: String,
     process_generation: u64,
@@ -117,6 +135,8 @@ pub(crate) struct Addons {
     generation: Arc<AtomicU64>,
     process_generation: u64,
     retiring: BTreeMap<String, mpsc::Receiver<()>>,
+    restarting: std::collections::BTreeSet<String>,
+    discovery_retry: Option<std::time::Instant>,
     tx: mpsc::Sender<Completion>,
     rx: mpsc::Receiver<Completion>,
     confirm: Option<Task>,
@@ -153,6 +173,8 @@ impl Default for Addons {
             generation: Arc::new(AtomicU64::new(0)),
             process_generation: 0,
             retiring: BTreeMap::new(),
+            restarting: Default::default(),
+            discovery_retry: None,
             tx,
             rx,
             confirm: None,
@@ -284,6 +306,12 @@ impl Addons {
         }
     }
     pub fn activate(&mut self, id: String, ctx: &egui::Context) {
+        if !self.restarting.contains(&id) {
+            self.activate_addon(id, ctx, true);
+        }
+    }
+
+    fn activate_addon(&mut self, id: String, ctx: &egui::Context, reattach: bool) {
         if self.installation_pending(&id) || self.retiring.contains_key(&id) {
             return;
         }
@@ -312,12 +340,33 @@ impl Addons {
             context.storage = addon.storage.clone();
             context.state = addon.seed.clone();
             addon.surface = Default::default();
-            if let Some((incarnation, process)) = self.agent_broker.reattach(&id, &context) {
+            if reattach
+                && let Some((incarnation, process)) = self.agent_broker.reattach(&id, &context)
+            {
+                addon.use_binding(process.binding.clone());
                 addon.incarnation = incarnation;
                 addon.process = Some(process);
                 addon.error = None;
             } else {
-                match Process::start(&addon.directory, &addon.manifest, &context, ctx) {
+                let binding = match &addon.binding {
+                    Some(binding) => binding.clone(),
+                    None => match packages::try_bind(&addon.directory) {
+                        Ok(Some(binding)) => Arc::new(binding),
+                        Ok(None) => {
+                            if !reattach {
+                                self.restarting.insert(id);
+                            }
+                            ctx.request_repaint_after(Duration::from_millis(100));
+                            return;
+                        }
+                        Err(error) => {
+                            addon.error = Some(error);
+                            return;
+                        }
+                    },
+                };
+                addon.use_binding(binding.clone());
+                match Process::start_bound(binding, &context, ctx) {
                     Ok(process) => {
                         addon.process = Some(process);
                         addon.error = None;
@@ -481,7 +530,7 @@ impl Addons {
                 .map(|addon| {
                     (
                         addon.manifest.id.clone(),
-                        (addon.directory.clone(), addon.manifest.clone()),
+                        (addon.directory.clone(), addon.binding.clone()),
                     )
                 })
                 .collect()
@@ -619,6 +668,17 @@ impl Addons {
         });
         if !self.retiring.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(25));
+        }
+        for id in std::mem::take(&mut self.restarting) {
+            if self.retiring.contains_key(&id) || self.installation_pending(&id) {
+                self.restarting.insert(id);
+                continue;
+            }
+            let active = self.active.clone();
+            let detail = self.detail;
+            self.activate_addon(id, ctx, false);
+            self.active = active;
+            self.detail = detail;
         }
         let starters: Vec<_> = self
             .entries
@@ -843,7 +903,10 @@ impl Addons {
             if let Some(error) = failure {
                 log::warn!("Addon failed id={}", addon.manifest.id);
                 addon.error = Some(error);
-                addon.process = None;
+                if let Some(process) = addon.process.take() {
+                    self.retiring
+                        .insert(addon.manifest.id.clone(), process.retire());
+                }
                 addon.working = false;
             }
         }

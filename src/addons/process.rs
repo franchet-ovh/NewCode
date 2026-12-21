@@ -3,7 +3,6 @@ use eframe::egui;
 use focus_addon_sdk::{Context, Execution, Manifest, Message, read_message, write_message};
 use std::{
     io::BufReader,
-    path::Path,
     process::{Child, Command, Stdio},
     sync::{
         Arc,
@@ -33,7 +32,7 @@ struct Launch {
     child: Option<Child>,
     remote: Option<super::container::Handle>,
     reader_done: Option<Receiver<()>>,
-    _lease: Arc<super::packages::Lease>,
+    _binding: Arc<super::packages::Binding>,
 }
 impl Launch {
     fn stop(mut self) {
@@ -65,7 +64,7 @@ impl Drop for Launch {
                 child: self.child.take(),
                 remote: self.remote.take(),
                 reader_done: self.reader_done.take(),
-                _lease: self._lease.clone(),
+                _binding: self._binding.clone(),
             };
             std::thread::spawn(move || launch.stop());
         }
@@ -73,6 +72,7 @@ impl Drop for Launch {
 }
 
 pub(super) struct Process {
+    pub(super) binding: Arc<super::packages::Binding>,
     pub(super) context: Context,
     snapshot_generation: Arc<std::sync::atomic::AtomicU64>,
     active: Option<Launch>,
@@ -88,23 +88,29 @@ pub(super) struct Process {
     pub last_tick: Instant,
 }
 impl Process {
+    #[cfg(test)]
     pub fn start(
-        directory: &Path,
+        directory: &std::path::Path,
         manifest: &Manifest,
         context: &Context,
         ctx: &egui::Context,
     ) -> Result<Self, String> {
-        let lease = Arc::new(super::packages::Lease::acquire(
-            directory.parent().ok_or("Missing addon directory")?,
-            &manifest.id,
-            true,
-        )?);
+        let binding = super::packages::Binding::legacy_fixture(directory, manifest)?;
+        Self::start_bound(Arc::new(binding), context, ctx)
+    }
+
+    pub(super) fn start_bound(
+        binding: Arc<super::packages::Binding>,
+        context: &Context,
+        ctx: &egui::Context,
+    ) -> Result<Self, String> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let retiring = Arc::new(AtomicBool::new(false));
         let (sender, requests) = mpsc::sync_channel(64);
         let (events, receiver) = mpsc::sync_channel(128);
-        let directory = directory.to_path_buf();
-        let manifest = manifest.clone();
+        let directory = binding.payload.clone();
+        let manifest = binding.manifest.clone();
+        let launch_binding = binding.clone();
         let mut context = context.clone();
         context.persistent_state = super::persistence::load(&context);
         let snapshot = super::persistence::path(&context);
@@ -152,7 +158,7 @@ impl Process {
                 child: Some(child),
                 remote,
                 reader_done: None,
-                _lease: lease,
+                _binding: launch_binding,
             };
             let child = launched.child.as_mut().unwrap();
             let stdout = child.stdout.take().unwrap();
@@ -255,6 +261,7 @@ impl Process {
             (Some(launch()?), None, Some(Instant::now()))
         };
         Ok(Self {
+            binding,
             context: process_context,
             snapshot_generation,
             active,
@@ -323,13 +330,6 @@ impl Process {
                 .and_then(|launch| launch.child.as_mut())
                 .is_none_or(|child| child.try_wait().ok().flatten().is_some())
     }
-    pub fn is_container(&self) -> bool {
-        self.preparing.is_some()
-            || self
-                .active
-                .as_ref()
-                .is_some_and(|launch| launch.remote.is_some())
-    }
     fn shutdown(&mut self) -> impl FnOnce() + Send + 'static {
         self.cancelled.store(true, Ordering::Relaxed);
         self.retiring.store(true, Ordering::Relaxed);
@@ -347,6 +347,7 @@ impl Process {
     pub fn retire(mut self) -> Receiver<()> {
         let (tx, rx) = mpsc::channel();
         let stop = self.shutdown();
+        drop(self);
         std::thread::spawn(move || {
             stop();
             let _ = tx.send(());

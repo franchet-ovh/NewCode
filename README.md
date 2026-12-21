@@ -43,9 +43,12 @@ menu provides a manual download link. Source-build binaries are also eligible
 when a newer published version exists.
 
 A dot on the **Addons** activity icon means an installed addon has a newer
-compatible published package. Opening Addons does not dismiss the dot; install
-updates there manually. Addon data is preserved. Update checks use the machine
-running the editor, including when its UI is viewed through a remote browser.
+compatible published package. The Addons list shows the workspace release,
+installed default, and compatible catalog version. Update installs the new
+default while the workspace keeps running its current release. Restart on the
+addon row to use the default. Addon details list installed releases and let you
+clean up unused versions while preserving addon data. Update checks use the
+machine running the editor, including when its UI is viewed through a remote browser.
 
 Publishing a GitHub release (including a prerelease) builds the tagged source and attaches:
 
@@ -472,13 +475,13 @@ The bundled Rust Dev Container image updates the stable Rust toolchain during it
 
 Codex and OpenCode addons run inside the connected container and communicate with Focus Editor over Docker stdin/stdout. Their panel still appears in the host editor. OpenCode's HTTP server binds to container-local `127.0.0.1`; no published ports or host access to the container IP are required. Local workspaces run the same addons on the host.
 
-The editor detects the container OS and architecture and obtains the exact installed addon version as a static Linux x86-64 or ARM64 package. These portable packages support both glibc-based distributions and Alpine. Other platforms produce an explicit error. Preparation happens in the background, with progress in the addon status. Verified packages are reused from the host's `container-addons/` cache and staged into `${XDG_CACHE_HOME:-$HOME/.cache}/focus-editor/addons/` inside the container. Containers need a shell and standard tools including `getent`, `cut`, `sha256sum`, and `mktemp`; no Docker client is needed inside them.
+The editor detects the container OS and architecture and obtains the exact release selected by the workspace as a static Linux x86-64 or ARM64 package. These portable packages support both glibc-based distributions and Alpine. Other platforms produce an explicit error. Preparation happens in the background, with progress in the addon status. Verified packages are reused from the host's `container-addons/` cache and staged into `${XDG_CACHE_HOME:-$HOME/.cache}/focus-editor/addons/` inside the container. Containers need a shell and standard tools including `getent`, `cut`, `sha256sum`, and `mktemp`; no Docker client is needed inside them.
 
 Both assistants use the container user's existing CLI configuration, credentials, and environment, including container-local `CODEX_HOME`, `XDG_DATA_HOME`, and provider variables. Focus Editor does not copy host login files or provider variables into these launches. Authenticate the CLI inside the container before enabling its addon. Host-workspace launches retain their normal inherited environment.
 
 The host saves the selected session, draft, and composer choices in workspace-specific addon snapshots, separately for host execution and each container workspace mapping. Container replacement retains these snapshots; backend conversation history stays in its existing container storage. Legacy `sessions.json` selections are imported without deleting the old files. Restart, disable, detach, and editor shutdown retire the owned addon and backend processes without stopping the container.
 
-For offline use or local development, build a matching portable addon package with the musl target and import its `.tar.gz` through **Install local addon…**. The package is cached for container launches without replacing the host installation. Its addon ID and version must match the installed addon. Changing an existing workspace binary setting still takes effect after restarting that addon.
+For offline use or local development, build a matching portable addon package with the musl target and import its `.tar.gz` through **Install local addon…**. The package is cached for container launches without replacing the host installation. Its addon ID, version, and local build timestamp (when present) must match the workspace release. Changing an existing workspace binary setting still takes effect after restarting that addon.
 
 When installing from source on macOS or Linux, use `--container-target` to build and cache matching Codex and OpenCode packages as part of the install. This requires Zig on `PATH`, `cargo-zigbuild`, and the Rust target for the **container's** architecture. The cached packages work without a published addon release.
 

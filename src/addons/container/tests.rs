@@ -11,6 +11,26 @@ fn platforms_are_selected_from_container_os_and_architecture() {
     assert!(target("Linux", "armv7l").is_err());
 }
 
+#[test]
+fn portable_cache_distinguishes_local_releases_of_the_same_base_version() {
+    let mut manifest = Manifest {
+        id: "fixture".into(),
+        version: "1.2.3".into(),
+        local_build: Some("first".into()),
+        ..Default::default()
+    };
+    let root = Path::new("/cache");
+    assert_eq!(
+        package_directory(root, &manifest, TARGETS[0]).unwrap(),
+        root.join("fixture/1.2.3+local.first").join(TARGETS[0])
+    );
+    manifest.local_build = Some("second".into());
+    assert_eq!(
+        package_directory(root, &manifest, TARGETS[1]).unwrap(),
+        root.join("fixture/1.2.3+local.second").join(TARGETS[1])
+    );
+}
+
 fn docker(args: &[&str]) -> Output {
     let output = Command::new("docker").args(args).output().unwrap();
     assert!(
@@ -155,7 +175,7 @@ fn installer_import_uses_selected_root_and_rejects_host_packages() {
             assert!(result.unwrap().contains(platform));
             import_for_install(&data_root, &path).unwrap();
             let directory = data_root
-                .join("container-addons/fixture/1.0.0")
+                .join("container-addons/fixture/1.0.0+local.20261215T000000000000Z")
                 .join(platform);
             let package: Package =
                 serde_json::from_slice(&fs::read(directory.join("package.json")).unwrap()).unwrap();
