@@ -92,6 +92,21 @@ fn malformed_json_is_preserved_and_labels_are_validated() {
 }
 
 #[test]
+fn status_labels_are_available_and_can_be_saved_together() {
+    let workspace = tempfile::tempdir().unwrap();
+    let env = environment();
+    let available = labels(&env);
+    let mut issue = draft("Issue with statuses");
+    for label in ["BACKLOG", "TODO", "DOING", "DONE"] {
+        assert!(available.contains(label));
+        issue.labels.insert(label.into());
+    }
+    let expected = issue.labels.clone();
+    save(workspace.path(), issue, &env).unwrap();
+    assert_eq!(list(workspace.path()).unwrap()[0].labels, expected);
+}
+
+#[test]
 fn queue_prepares_both_phases_and_scopes_jobs_to_the_workspace() {
     let one = tempfile::tempdir().unwrap();
     let two = tempfile::tempdir().unwrap();

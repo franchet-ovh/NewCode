@@ -138,9 +138,12 @@ pub fn catalog(environment: &AgentEnvironment) -> Option<&AssistantCapabilities>
         .as_ref()
 }
 
+pub const STATUS_LABELS: [&str; 4] = ["BACKLOG", "TODO", "DOING", "DONE"];
+
 pub fn labels(environment: &AgentEnvironment) -> BTreeSet<String> {
     let mut labels: BTreeSet<_> = crate::workflow_labels::ISSUE
         .iter()
+        .chain(&STATUS_LABELS)
         .map(|label| (*label).into())
         .collect();
     if environment.review_destination(ID) == "github"
