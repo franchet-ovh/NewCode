@@ -1463,6 +1463,21 @@
       "path": "addons/github",
       "versions": [
         {
+          "version": "0.8.8",
+          "release": "addon_github_0.8.8",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.8.0, <0.9.0",
+          "packages": [],
+          "detached_source": "b6458aaa09f2c7baaca9a0ddff062befde25b50f",
+          "expected_targets": [
+            "aarch64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu"
+          ]
+        },
+        {
           "version": "0.8.7",
           "release": "addon_github_0.8.7",
           "status": "published",
