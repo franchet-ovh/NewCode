@@ -3611,6 +3611,21 @@
       "path": "addons/lsp-rust",
       "versions": [
         {
+          "version": "0.8.8",
+          "release": "addon_lsp-rust_0.8.8",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.8.0, <0.9.0",
+          "packages": [],
+          "detached_source": "1c73dd1ff04b513264cfa2f89affd91755b1254f",
+          "expected_targets": [
+            "aarch64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu"
+          ]
+        },
+        {
           "version": "0.8.7",
           "release": "addon_lsp-rust_0.8.7",
           "status": "published",
