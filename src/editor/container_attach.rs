@@ -133,6 +133,7 @@ impl EditorApp {
                     origin: self.settings.workspace.clone(),
                     ..Default::default()
                 };
+                super::terminal_input::release_focus(ctx);
                 self.attachment_ui.refresh(ctx);
                 ui.close();
             }
@@ -259,9 +260,18 @@ impl EditorApp {
                     for name in &state.containers { ui.selectable_value(&mut state.name, name.clone(), name); }
                 });
                 ui.label("Container name or ID");
-                ui.add(egui::TextEdit::singleline(&mut state.name).desired_width(ui.available_width()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.name)
+                        .id(egui::Id::new("attach_running_container_name"))
+                        .desired_width(ui.available_width()),
+                );
                 ui.label("Absolute workspace path inside the container");
-                ui.add(egui::TextEdit::singleline(&mut state.folder).hint_text("/workspaces/project").desired_width(ui.available_width()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.folder)
+                        .id(egui::Id::new("attach_running_container_workspace"))
+                        .hint_text("/workspaces/project")
+                        .desired_width(ui.available_width()),
+                );
                 attach = ui.add(focus_addon_support::ui_theme::control_button("Save all and attach")).clicked();
             });
             if busy { ui.label("Validating container workspace…"); }
