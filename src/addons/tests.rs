@@ -345,6 +345,7 @@ fn language_manifests_validate_extensions_without_affecting_existing_addons() {
 pub(crate) fn add_image_viewer(addons: &mut Addons) {
     let manifest = toml::from_str(include_str!("../../addons/images/addon.toml")).unwrap();
     addons.entries.push(Addon {
+        binding: None,
         manifest,
         directory: PathBuf::new(),
         storage: PathBuf::new(),
