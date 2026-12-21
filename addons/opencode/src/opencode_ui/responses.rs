@@ -13,6 +13,13 @@ impl OpenCodeUi {
                 self.permission_answer_result(key, result);
                 return;
             }
+            Operation::QuestionAnswer(answer) => {
+                match result {
+                    Ok(_) => self.confirm_question(*answer),
+                    Err(error) => self.question_failed(*answer, error),
+                }
+                return;
+            }
             Operation::Permissions {
                 session,
                 v2,
@@ -54,9 +61,6 @@ impl OpenCodeUi {
                     return;
                 }
                 self.error = Some(error.clone());
-                if matches!(operation, Operation::QuestionAnswer { .. }) && self.uses_v2() {
-                    self.refresh_v2_snapshot();
-                }
                 if matches!(operation, Operation::Session) && error.contains("404") {
                     self.session = None;
                     self.select_session(None);
@@ -158,9 +162,12 @@ impl OpenCodeUi {
                         return;
                     };
                     self.questions = self.session_requests(Value::Array(forms.clone()));
-                    self.form_answers.retain(|id, _| {
-                        self.questions.iter().any(|form| form["id"] == id.as_str())
+                    let mut drafts = std::mem::take(&mut self.form_answers);
+                    drafts.retain(|id, _| {
+                        self.answering(id)
+                            || self.questions.iter().any(|form| form["id"] == id.as_str())
                     });
+                    self.form_answers = drafts;
                     return;
                 }
                 let mut requests = self.session_requests(value);
@@ -173,6 +180,7 @@ impl OpenCodeUi {
                     row["_v2"] = Value::Bool(true);
                     row["sessionID"] = serde_json::json!(self.session);
                 }
+                rows.retain(|row| !self.question_confirmed(string(row, "id")));
                 let target = &mut self.questions;
                 target.retain(|r| r["_v2"] != true);
                 for row in rows {
@@ -198,12 +206,9 @@ impl OpenCodeUi {
                 self.busy = false;
                 self.refresh();
             }
-            Operation::QuestionAnswer { id } => {
-                self.questions.retain(|q| string(q, "id") != id);
-                self.answers.remove(&id);
-                self.form_answers.remove(&id);
-            }
-            Operation::PermissionAnswer(_) | Operation::Permissions { .. } => unreachable!(),
+            Operation::QuestionAnswer(_)
+            | Operation::PermissionAnswer(_)
+            | Operation::Permissions { .. } => unreachable!(),
         }
     }
     fn session_requests(&self, value: Value) -> Vec<Value> {
@@ -211,7 +216,10 @@ impl OpenCodeUi {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|r| r["sessionID"].as_str() == self.session.as_deref())
+            .filter(|r| {
+                r["sessionID"].as_str() == self.session.as_deref()
+                    && !self.question_confirmed(string(r, "id"))
+            })
             .cloned()
             .collect()
     }

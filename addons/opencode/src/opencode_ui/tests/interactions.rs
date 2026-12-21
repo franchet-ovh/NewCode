@@ -124,6 +124,7 @@ fn question_buttons_use_the_matching_protocol_path() {
     assert_eq!(request.body.unwrap()["answers"], json!([["Blue"]]));
     ui.reply(request.id, Ok(Value::Bool(true)));
     assert!(ui.questions.is_empty());
+    assert_eq!(ui.current_answers().len(), 1);
 }
 #[test]
 fn composer_cycles_agents_and_ctrl_enter_submits_once() {
@@ -193,4 +194,128 @@ fn go_button_selects_build_and_preserves_unsent_draft() {
     let request = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
     assert_eq!(request.body.unwrap()["agent"], "build");
     assert_eq!(ui.input, "draft");
+}
+
+#[test]
+fn legacy_answer_retries_then_stays_between_the_tool_and_later_reply() {
+    let ctx = egui::Context::default();
+    ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    let (mut ui, rx, _) = connected();
+    ui.merge_message(
+        json!({"id":"first","role":"assistant","time":{"created":1}}),
+        vec![
+            json!({"id":"intro","type":"text","text":"Earlier transcript"}),
+            json!({"id":"tool","type":"tool","tool":"question","callID":"call"}),
+        ],
+    );
+    let asked = json!({"type":"question.asked","properties":{
+        "sessionID":"session1","id":"q","tool":{"messageID":"first","callID":"call"},
+        "questions":[{"header":"Color choice","question":"Which color?","options":[{"label":"Blue"}]}]
+    }});
+    ui.event(asked.clone());
+
+    let y = |output: &egui::FullOutput, label: &str| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.job.text == label => Some(text.pos.y),
+            _ => None,
+        })
+    };
+    let output = frame(&mut ui, &ctx, vec![]);
+    assert!(y(&output, "Earlier transcript").unwrap() < y(&output, "Which color?").unwrap());
+    assert!(y(&output, "Which color?").unwrap() > 450.0);
+    click(&mut ui, &ctx, "Blue");
+    click(&mut ui, &ctx, "Submit answer");
+    let request = rx.try_recv().unwrap();
+    assert_eq!(request.path, "/question/q/reply");
+    ui.reply(request.id, Err("request failed".into()));
+    assert!(ui.current_answers().is_empty());
+    click(&mut ui, &ctx, "Submit answer");
+    let retry = rx.try_recv().unwrap();
+    assert_eq!(request.body, retry.body);
+
+    ui.event(
+        json!({"type":"question.replied","properties":{"sessionID":"session1","requestID":"q"}}),
+    );
+    assert!(ui.questions.is_empty());
+    assert_eq!(ui.current_answers().len(), 1);
+    ui.reply(retry.id, Ok(Value::Bool(true)));
+    ui.event(asked.clone());
+    assert!(ui.questions.is_empty());
+    assert_eq!(ui.current_answers().len(), 1);
+    ui.merge_message(
+        json!({"id":"later","role":"assistant","time":{"created":2}}),
+        vec![json!({"id":"reply","type":"text","text":"Later reply"})],
+    );
+    let output = frame(&mut ui, &ctx, vec![]);
+    assert!(y(&output, "Color choice").unwrap() < y(&output, "Later reply").unwrap());
+    assert!(y(&output, "Which color?").is_none());
+    assert!(y(&output, "Submit answer").is_none());
+    click(&mut ui, &ctx, "Color choice");
+    let output = frame(&mut ui, &ctx, vec![]);
+    assert!(y(&output, "Which color?").is_some());
+    assert!(y(&output, "Blue").is_some());
+    assert!(y(&output, "Submit answer").is_none());
+
+    ui.select_session(Some("other".into()));
+    assert!(ui.current_answers().is_empty());
+    ui.event(
+        json!({"type":"question.asked","properties":{"sessionID":"other","id":"q","questions":[]}}),
+    );
+    assert_eq!(ui.questions.len(), 1);
+    ui.event(
+        json!({"type":"question.rejected","properties":{"sessionID":"other","requestID":"q"}}),
+    );
+    assert!(ui.current_answers().is_empty());
+    ui.select_session(Some("session1".into()));
+    assert_eq!(ui.current_answers().len(), 1);
+}
+
+#[test]
+fn v2_form_answer_survives_refresh_and_dismissal_creates_no_entry() {
+    let ctx = egui::Context::default();
+    let (mut ui, _, _) = connected();
+    let (server, rx, _tx) = Server::capture_as(Protocol::V2);
+    ui.server = Some(server);
+    let form = json!({"id":"form","sessionID":"session1","title":"Deployment",
+        "fields":[{"key":"confirm","title":"Continue?","type":"boolean","required":true}]});
+    ui.questions.push(form.clone());
+    ui.merge_message(
+        json!({"id":"before","role":"assistant","time":{"created":1}}),
+        vec![],
+    );
+    click(&mut ui, &ctx, "Yes");
+    click(&mut ui, &ctx, "Submit answer");
+    let request = rx.try_recv().unwrap();
+    assert_eq!(request.path, "/api/session/session1/form/form/reply");
+    assert_eq!(request.body, Some(json!({"answer":{"confirm":true}})));
+
+    ui.request(
+        Operation::Questions,
+        "GET",
+        "/api/session/session1/form".into(),
+        None,
+    );
+    ui.reply(rx.try_recv().unwrap().id, Ok(json!({"data":[]})));
+    assert!(ui.questions.is_empty());
+    ui.merge_message(
+        json!({"id":"after","role":"assistant","time":{"created":2}}),
+        vec![],
+    );
+    ui.event(json!({"type":"form.replied","data":{"form":form}}));
+    let refresh = rx.try_recv().unwrap();
+    assert_eq!(ui.current_answers().len(), 1);
+    ui.reply(request.id, Ok(Value::Null));
+    ui.reply(refresh.id, Ok(json!({"data":[form]})));
+    assert!(ui.questions.is_empty());
+    assert_eq!(ui.current_answers().len(), 1);
+    assert_eq!(ui.current_answers()[0].position(&ui.messages), (1, None));
+
+    ui.questions
+        .push(json!({"id":"dismiss","sessionID":"session1","title":"Another form","fields":[]}));
+    click(&mut ui, &ctx, "Dismiss");
+    let dismiss = rx.try_recv().unwrap();
+    assert_eq!(dismiss.method, "DELETE");
+    ui.reply(dismiss.id, Ok(Value::Null));
+    assert!(ui.questions.is_empty());
+    assert_eq!(ui.current_answers().len(), 1);
 }

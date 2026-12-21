@@ -75,19 +75,8 @@ impl OpenCodeUi {
         for part in parts {
             merge_part(&mut message.parts, part);
         }
-        self.messages.sort_by(|a, b| {
-            a.info
-                .pointer("/time/created")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .cmp(
-                    &b.info
-                        .pointer("/time/created")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                )
-                .then(a.id.cmp(&b.id))
-        });
+        self.messages
+            .sort_by(|a, b| a.transcript_key().cmp(&b.transcript_key()));
     }
     pub(super) fn event(&mut self, event: Value) {
         log::trace!("OpenCode stream event received");
@@ -141,7 +130,9 @@ impl OpenCodeUi {
         if kind == "question.v2.asked" {
             let mut request = props.clone();
             request["_v2"] = Value::Bool(true);
-            upsert(&mut self.questions, request);
+            if !self.question_confirmed(string(&request, "id")) {
+                upsert(&mut self.questions, request);
+            }
             return;
         }
         match kind {
@@ -192,13 +183,15 @@ impl OpenCodeUi {
                 self.fail_turn(&props["error"], true);
                 self.refresh();
             }
-            "question.asked" => upsert(&mut self.questions, props.clone()),
-            "question.replied"
-            | "question.rejected"
-            | "question.v2.replied"
-            | "question.v2.rejected" => self
-                .questions
-                .retain(|p| string(p, "id") != string(props, "requestID")),
+            "question.asked" if !self.question_confirmed(string(props, "id")) => {
+                upsert(&mut self.questions, props.clone());
+            }
+            "question.replied" | "question.v2.replied" => {
+                self.question_finished(string(props, "requestID"), true);
+            }
+            "question.rejected" | "question.v2.rejected" => {
+                self.question_finished(string(props, "requestID"), false);
+            }
             _ => {}
         }
     }
@@ -268,6 +261,14 @@ impl OpenCodeUi {
         }
         match kind {
             "form.created" | "form.replied" | "form.cancelled" => {
+                if kind != "form.created" {
+                    let id = data["form"]["id"]
+                        .as_str()
+                        .or_else(|| data["formID"].as_str())
+                        .or_else(|| data["formId"].as_str())
+                        .unwrap_or_else(|| string(data, "id"));
+                    self.question_finished(id, kind == "form.replied");
+                }
                 self.request(
                     Operation::Questions,
                     "GET",
