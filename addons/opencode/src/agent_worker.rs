@@ -65,6 +65,7 @@ fn belongs_to(event: &Value, id: &str) -> bool {
         .as_str()
         .or_else(|| properties["sessionId"].as_str())
         .or_else(|| properties["form"]["sessionID"].as_str())
+        .or_else(|| properties["form"]["sessionId"].as_str())
         == Some(id)
 }
 
@@ -99,27 +100,69 @@ fn check_input(event: &Value) -> Result<(), String> {
     match event["type"].as_str().unwrap_or_default() {
         "permission.asked" | "permission.v2.asked" => Err("OpenCode requires permission; unattended work stopped without changing global permissions".into()),
         "question.asked" | "question.v2.asked" => {
-            let questions = properties["questions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|question| question["question"].as_str())
-                .map(|question| format!("- {question}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let detail = if questions.is_empty() {
-                "OpenCode requires user input; inspect the retained session and retry with instructions"
-            } else {
-                &questions
-            };
-            Err(format!("needs_input: {detail}"))
+            let mut lines = Vec::new();
+            for question in properties["questions"].as_array().into_iter().flatten() {
+                if let Some(text) = question["question"].as_str() {
+                    lines.push(format!("- {text}"));
+                    append_choices(&mut lines, question);
+                }
+            }
+            Err(needs_input(lines))
         }
-        "form.created" => Err(format!("needs_input: {}", properties["form"]["title"].as_str().unwrap_or("OpenCode requires user input"))),
+        "form.created" => {
+            let form = &properties["form"];
+            let mut lines = Vec::new();
+            if let Some(title) = form["title"].as_str() {
+                lines.push(title.into());
+            }
+            for field in form["fields"].as_array().into_iter().flatten() {
+                if let Some(title) = field["title"].as_str().or_else(|| field["key"].as_str()) {
+                    lines.push(format!("- {title}"));
+                    if let Some(description) = field["description"].as_str() {
+                        lines.push(format!("  {description}"));
+                    }
+                    if field["type"] == "boolean" {
+                        lines.push("  - Yes".into());
+                        lines.push("  - No".into());
+                    }
+                    append_choices(&mut lines, field);
+                }
+            }
+            Err(needs_input(lines))
+        }
         "session.error" | "session.execution.failed" => Err(session_error(&properties["error"], "OpenCode session failed; inspect the retained session")),
         "session.execution.interrupted" => Err("OpenCode session interrupted".into()),
         _ => Ok(()),
     }
 }
+fn append_choices(lines: &mut Vec<String>, prompt: &Value) {
+    for option in prompt["options"].as_array().into_iter().flatten() {
+        if let Some(label) = option["label"]
+            .as_str()
+            .or_else(|| option["value"].as_str())
+        {
+            let line = match option["description"]
+                .as_str()
+                .filter(|text| !text.is_empty())
+            {
+                Some(description) => format!("  - {label} ({description})"),
+                None => format!("  - {label}"),
+            };
+            lines.push(line);
+        }
+    }
+}
+
+fn needs_input(lines: Vec<String>) -> String {
+    let detail = if lines.is_empty() {
+        "OpenCode requires user input; inspect the retained session and retry with instructions"
+            .into()
+    } else {
+        lines.join("\n")
+    };
+    format!("needs_input: {detail}")
+}
+
 fn prompt_body(input: &AgentWorkerInput) -> Result<Value, String> {
     let mut body = json!({"agent":"build", "parts":[{"type":"text","text":prompt(input)}], "format":{"type":"json_schema","schema":schema()}});
     if !input.session.selection.model.is_empty() {
@@ -235,7 +278,6 @@ fn session_options(input: &AgentWorkerInput, cwd: &std::path::Path) -> Value {
     let mut permission = vec![
         json!({"permission":"*","pattern":"*","action":"allow"}),
         json!({"permission":"external_directory","pattern":"*","action":"deny"}),
-        json!({"permission":"question","pattern":"*","action":"deny"}),
     ];
     for path in std::iter::once(cwd).chain(input.writable_roots.iter().map(|p| p.as_path())) {
         permission.push(json!({"permission":"external_directory","pattern":format!("{}/*", path.display()),"action":"allow"}));
@@ -431,7 +473,7 @@ fn run_turn(
                         check_input(&json!({"type":kind, "properties":pending}))?;
                     }
                 }
-                Err(error) if error.contains("404") => (),
+                Err(error) if error.starts_with("OpenCode HTTP 404") => (),
                 Err(error) => return Err(error),
             }
         }

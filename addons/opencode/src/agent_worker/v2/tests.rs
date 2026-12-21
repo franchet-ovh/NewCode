@@ -71,13 +71,40 @@ fn a_resumed_turn_ignores_old_results_and_follows_the_message_cursor() {
 
 #[test]
 fn native_forms_stop_unattended_work() {
-    let event = json!({"type":"form.created","data":{"form":{"sessionID":"ses_job","title":"Choose a platform"}}});
+    let form = json!({"sessionID":"ses_job","title":"Deployment","fields":[
+        {"key":"platform","title":"Which platform?","description":"Choose a target.",
+            "options":[{"label":"Linux","value":"linux"},{"value":"macOS"}]},
+        {"key":"deploy","title":"Deploy now?","type":"boolean"}
+    ]});
+    let event = json!({"type":"form.created","data":{"form":form}});
     assert!(super::super::belongs_to(&event, "ses_job"));
     assert!(!super::super::belongs_to(&event, "ses_other"));
-    assert_eq!(
-        check_input(&event).unwrap_err(),
-        "needs_input: Choose a platform"
+    let expected = "needs_input: Deployment\n- Which platform?\n  Choose a target.\n  - Linux\n  - macOS\n- Deploy now?\n  - Yes\n  - No";
+    assert_eq!(check_input(&event).unwrap_err(), expected);
+
+    let (mut server, commands, replies) = Server::capture();
+    let worker = std::thread::spawn(move || {
+        for (path, response) in [
+            ("/api/session/ses_job/permission", json!({"data":[]})),
+            ("/api/session/ses_job/form", json!({"data":[form]})),
+        ] {
+            let request = commands.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(request.path, path);
+            replies
+                .send(super::super::Event::Reply(request.id, Ok(response)))
+                .unwrap();
+        }
+    });
+    let result = run_turn(
+        &mut server,
+        "ses_job",
+        "msg_current",
+        false,
+        &Default::default(),
+        &mut |_| Ok(()),
     );
+    worker.join().unwrap();
+    assert_eq!(result.unwrap_err(), expected);
 }
 
 #[test]
