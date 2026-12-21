@@ -4,7 +4,10 @@ use super::EditorApp;
 use crate::settings::Settings;
 use std::path::PathBuf;
 
-pub(super) fn restore_open_files(settings: &Settings) -> (Vec<PathBuf>, Option<PathBuf>, String) {
+pub(super) fn restore_open_files(
+    settings: &Settings,
+    images: bool,
+) -> (Vec<PathBuf>, Option<PathBuf>, String) {
     let same_workspace = match (&settings.workspace, &settings.session_workspace) {
         (Some(current), Some(saved)) => {
             current == saved
@@ -25,7 +28,12 @@ pub(super) fn restore_open_files(settings: &Settings) -> (Vec<PathBuf>, Option<P
         if contents.contains_key(path) {
             continue;
         }
-        if let Ok(text) = std::fs::read_to_string(path) {
+        let content = if images && super::image_viewer::Format::for_path(path).is_some() {
+            path.is_file().then(String::new)
+        } else {
+            std::fs::read_to_string(path).ok()
+        };
+        if let Some(text) = content {
             files.push(path.clone());
             contents.insert(path.clone(), text);
         }
@@ -243,7 +251,8 @@ impl EditorApp {
         self.disk_changes = Default::default();
         self.settings = settings;
         self.settings_path = settings_path;
-        let (files, active, buffer) = restore_open_files(&tab_settings);
+        let (files, active, buffer) =
+            restore_open_files(&tab_settings, self.addons.image_viewer_enabled());
         self.open_files = files;
         self.active_file = active;
         self.buffer = buffer;
@@ -260,6 +269,7 @@ impl EditorApp {
                 eframe::egui::Id::new(("document_editor", self.next_document_id)),
             );
         }
+        self.restore_image_tabs();
         self.initialize_disk_changes();
         self.preview_file = None;
         self.creation = None;

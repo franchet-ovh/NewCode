@@ -2427,6 +2427,11 @@
       ]
     },
     {
+      "id": "images",
+      "path": "addons/images",
+      "versions": []
+    },
+    {
       "id": "local-issues",
       "path": "addons/local-issues",
       "versions": [

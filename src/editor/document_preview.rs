@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, LazyLock, mpsc},
 };
 
-const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RASTER_SIDE: u32 = 4096;
 const MAX_RASTER_PIXELS: u32 = 4_194_304;
 const MIN_ZOOM_STEP: i32 = -4;
@@ -339,6 +339,18 @@ fn embedded_image(data: Arc<Vec<u8>>) -> Option<usvg::ImageKind> {
         ImageType::Webp => Some(usvg::ImageKind::WEBP(data)),
         _ => None,
     }
+}
+
+pub(super) fn rasterize_svg(source: &str, max_side: u32) -> Result<egui::ColorImage, String> {
+    render_svg(
+        source,
+        Scale {
+            width_px: max_side,
+            height_px: max_side,
+            zoom_step: 0,
+        },
+    )
+    .map(|drawing| drawing.image)
 }
 
 fn render_svg(source: &str, scale: Scale) -> Result<Drawing, String> {

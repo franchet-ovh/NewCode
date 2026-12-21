@@ -79,7 +79,7 @@ fn histories_do_not_fall_back_to_local_tabs_and_skip_missing_files() {
     .unwrap();
     let restored = tab_settings(&settings, Some(&history)).unwrap();
     assert_eq!(
-        super::super::persistence::restore_open_files(&restored).0,
+        super::super::persistence::restore_open_files(&restored, false).0,
         [file]
     );
     assert_eq!(settings.open_files.len(), 1);

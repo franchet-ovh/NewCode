@@ -31,7 +31,11 @@ impl EditorApp {
                     .map(|c| c.primary.index.0)
             })
             .unwrap_or(0);
-        let Some(path) = self.active_file.clone() else {
+        let Some(path) = self
+            .active_file
+            .clone()
+            .filter(|path| !self.is_image_tab(path))
+        else {
             self.addons.stop_language();
             self.navigation.client.output = Default::default();
             return;

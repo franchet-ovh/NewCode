@@ -17,7 +17,7 @@ fn restores_order_active_file_and_skips_missing_files() {
         ..Settings::default()
     };
     assert_eq!(
-        restore_open_files(&settings),
+        restore_open_files(&settings, false),
         (
             vec![first.clone(), second.clone()],
             Some(second),
@@ -25,11 +25,11 @@ fn restores_order_active_file_and_skips_missing_files() {
         )
     );
     settings.active_file = Some(root.join("missing.txt"));
-    assert_eq!(restore_open_files(&settings).1, Some(first));
+    assert_eq!(restore_open_files(&settings, false).1, Some(first));
     settings.workspace = Some(root.clone());
-    assert!(restore_open_files(&settings).0.is_empty());
+    assert!(restore_open_files(&settings, false).0.is_empty());
     let old: Settings = toml::from_str("").unwrap();
-    assert!(restore_open_files(&old).0.is_empty());
+    assert!(restore_open_files(&old, false).0.is_empty());
     assert_eq!(old.layout, Layout::Normal);
     std::fs::remove_dir_all(root).unwrap();
 }

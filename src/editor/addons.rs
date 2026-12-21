@@ -96,6 +96,7 @@ impl EditorApp {
         ) {
             self.git_ui.external_change();
             self.explorer_cache.clear();
+            self.images.invalidate();
             // Checkout changes disk contents. Retain every unsaved editor buffer.
             let removed: Vec<_> = self
                 .open_files
@@ -108,6 +109,7 @@ impl EditorApp {
             }
             if !self.dirty
                 && let Some(path) = &self.active_file
+                && !self.is_image_tab(path)
             {
                 match std::fs::read_to_string(path) {
                     Ok(text) => {

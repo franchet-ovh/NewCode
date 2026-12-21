@@ -64,20 +64,36 @@ impl EditorApp {
         // Read before changing tabs or taking the outgoing buffer: failed opens
         // must leave the current file, preview slot, and unsaved edits intact.
         let dirty = self.unsaved_files.contains_key(&path);
-        let disk_version = crate::filesystem::DiskVersion::read(&path);
-        let content = match self
-            .unsaved_files
+        let existing = self.open_files.contains(&path);
+        let image_format = self
+            .document_ids
             .get(&path)
-            .cloned()
-            .or_else(|| self.disk_changes.cached_text(&path))
-            .map(Ok)
-            .unwrap_or_else(|| fs::read_to_string(&path))
-        {
-            Ok(content) => content,
-            Err(error) => {
-                self.status = format!("Could not open file: {error}");
-                log::warn!("Document read failed kind={:?}", error.kind());
-                return false;
+            .and_then(|id| self.images.format(*id))
+            .or_else(|| {
+                (!existing && self.addons.image_viewer_enabled())
+                    .then(|| super::image_viewer::Format::for_path(&path))
+                    .flatten()
+            });
+        let disk_version = image_format
+            .is_none()
+            .then(|| crate::filesystem::DiskVersion::read(&path));
+        let content = if image_format.is_some() {
+            String::new()
+        } else {
+            match self
+                .unsaved_files
+                .get(&path)
+                .cloned()
+                .or_else(|| self.disk_changes.cached_text(&path))
+                .map(Ok)
+                .unwrap_or_else(|| fs::read_to_string(&path))
+            {
+                Ok(content) => content,
+                Err(error) => {
+                    self.status = format!("Could not open file: {error}");
+                    log::warn!("Document read failed kind={:?}", error.kind());
+                    return false;
+                }
             }
         };
         self.clear_columns();
@@ -88,7 +104,6 @@ impl EditorApp {
             self.unsaved_files
                 .insert(outgoing, std::mem::take(&mut self.buffer));
         }
-        let existing = self.open_files.contains(&path);
         if mode == OpenMode::Preview && !existing {
             let replacement = self.preview_file.take().and_then(|preview| {
                 if self.file_is_dirty(&preview) {
@@ -97,6 +112,7 @@ impl EditorApp {
                 if let Some(id) = self.document_ids.remove(&preview) {
                     self.source_history.remove(&id);
                     self.document_previews.forget(id);
+                    self.images.forget(id);
                 }
                 self.disk_changes.forget(&preview);
                 self.open_files.iter().position(|open| open == &preview)
@@ -121,7 +137,9 @@ impl EditorApp {
             );
         }
         self.unsaved_files.remove(&path);
-        if !existing {
+        if let Some(format) = image_format {
+            self.images.register(self.document_ids[&path], format);
+        } else if !existing && let Some(disk_version) = disk_version {
             self.disk_changes
                 .remember(&path, content.clone(), disk_version);
         }
@@ -144,6 +162,9 @@ impl EditorApp {
         }
     }
     pub(super) fn save_document(&mut self, path: &Path) -> bool {
+        if self.is_image_tab(path) {
+            return false;
+        }
         if self.worktree_busy() {
             self.status = "Wait for the Git operation before saving files".into();
             return false;
@@ -206,6 +227,7 @@ impl EditorApp {
         if let Some(id) = self.document_ids.remove(&path) {
             self.source_history.remove(&id);
             self.document_previews.forget(id);
+            self.images.forget(id);
         }
         self.unsaved_files.remove(&path);
         self.keep_preview(&path);

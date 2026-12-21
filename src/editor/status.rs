@@ -126,7 +126,11 @@ impl EditorApp {
         if let Some(message) = self.updates.summary() {
             items.push(Item::label(message));
         }
-        if let Some(path) = self.active_file.clone() {
+        if let Some(path) = self
+            .active_file
+            .as_deref()
+            .filter(|path| !self.is_image_tab(path))
+        {
             let cursor = self
                 .pending_editor_cursor
                 .or_else(|| {
