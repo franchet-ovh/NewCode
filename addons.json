@@ -6,6 +6,21 @@
       "path": "addons/agents",
       "versions": [
         {
+          "version": "0.8.10",
+          "release": "addon_agents_0.8.10",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.8.0, <0.9.0",
+          "packages": [],
+          "detached_source": "de3c115ff40688a8172905ad33827298d2ce302a",
+          "expected_targets": [
+            "aarch64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu"
+          ]
+        },
+        {
           "version": "0.8.9",
           "release": "addon_agents_0.8.9",
           "status": "published",
