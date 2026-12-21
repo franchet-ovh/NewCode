@@ -83,8 +83,6 @@ jobs:
     needs: [prepare, build]
     runs-on: ubuntu-24.04
     environment: release-version
-    permissions:
-      contents: write
     env:
       BASE_SHA: ${{ github.sha }}
       RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
@@ -104,8 +102,19 @@ jobs:
         with:
           pattern: release-editor-*
           path: dist
+      - name: Create editor release App token
+        id: release-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          # Main can change workflow files after the dispatch SHA was pinned.
+          permission-workflows: write
       - name: Publish complete release
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
           GH_REPO: ${{ github.repository }}
         run: python3 scripts/release/manual_editor.py publish
