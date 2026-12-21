@@ -224,7 +224,8 @@ fn attachment_starts_in_container_and_offers_logs_and_detach() {
                 _ => None,
             })
             .collect();
-        assert!(labels.contains(&"Addons"));
+        assert!(!labels.contains(&"Addons"));
+        assert!(!labels.contains(&"Updates"));
         assert!(labels.contains(&"Dev Container"));
     }
     let original = app.dev_container.runtime().unwrap().clone();

@@ -161,6 +161,15 @@ fn drawer_opens_selects_a_panel_and_dismisses_without_changing_documents() {
     frame(&mut app, &ctx, egui::vec2(390.0, 844.0), vec![]);
     click(&mut app, &ctx, egui::pos2(375.0, 400.0));
     assert!(!app.mobile.drawer_open);
+    click(&mut app, &ctx, egui::pos2(40.0, 26.0));
+    let output = frame(&mut app, &ctx, egui::vec2(390.0, 844.0), vec![]);
+    click(
+        &mut app,
+        &ctx,
+        text_position(&output, "Addon Manager").unwrap(),
+    );
+    assert_eq!(app.mobile.panel, Some(MobilePanel::Manager));
+    assert!(!app.mobile.drawer_open);
     assert_eq!(app.buffer, buffer);
 }
 
@@ -470,12 +479,23 @@ fn compact_more_menu_uses_submenu_rows_and_preserves_edit_actions_in_both_themes
         click(&mut app, &ctx, more);
         frame(&mut app, &ctx, size, vec![]);
         let output = frame(&mut app, &ctx, size, vec![]);
+        for label in ["Addons", "Updates"] {
+            assert!(position(&output, label).is_none());
+        }
         let edit = position(&output, "Edit").unwrap();
         click(&mut app, &ctx, edit);
         frame(&mut app, &ctx, size, vec![]);
         let output = frame(&mut app, &ctx, size, vec![]);
         let find = position(&output, "Find in File").expect("Edit submenu should offer Find");
-        for label in ["Save", "Copy", "Paste", "Select All"] {
+        assert!(position(&output, "Indentation Settings…").is_none());
+        for label in [
+            "Save",
+            "Copy",
+            "Paste",
+            "Select All",
+            "Convert Indentation to Spaces",
+            "Convert Indentation to Tabs",
+        ] {
             assert!(position(&output, label).is_some(), "missing {label}");
         }
         for key in ["S", "C", "V", "A", "F"] {
@@ -515,16 +535,20 @@ fn settings_activity_survives_resizing_and_keeps_the_unsaved_document() {
             theme::current(&ctx).metrics.toolbar_height + width * (row + 0.5),
         )
     };
+    click_at_size(&mut app, &ctx, desktop, rail(3.0));
+    assert!(app.sidebar_mode == SidebarMode::AddonManager);
     click_at_size(&mut app, &ctx, desktop, rail(4.0));
     assert!(app.sidebar_mode == SidebarMode::Settings);
     let output = frame(&mut app, &ctx, desktop, vec![]);
     assert!(text_position(&output, "Nord Light").is_some());
+    assert!(text_position(&output, "Check for editor updates").is_some());
     assert!(text_position(&output, "println!").is_some());
     assert!(app.settings.explorer_width <= 151.0);
 
     let output = frame(&mut app, &ctx, compact, vec![]);
     assert_eq!(app.mobile.panel, Some(MobilePanel::Settings));
     assert!(text_position(&output, "Nord Light").is_some());
+    assert!(text_position(&output, "Check for editor updates").is_some());
     assert!(text_position(&output, "println!").is_none());
     let compact_focus = egui::Id::new("compact_settings_focus");
     ctx.memory_mut(|memory| memory.request_focus(compact_focus));
@@ -551,6 +575,12 @@ fn settings_activity_survives_resizing_and_keeps_the_unsaved_document() {
     frame(&mut app, &ctx, compact, vec![]);
     let output = frame(&mut app, &ctx, compact, vec![]);
     assert!(text_position(&output, "Indentation Settings").is_some());
+    for label in [
+        "Convert Indentation to Spaces",
+        "Convert Indentation to Tabs",
+    ] {
+        assert!(text_position(&output, label).is_some());
+    }
     assert_eq!(app.open_files, tabs);
     assert_eq!(app.buffer, buffer);
     assert!(app.dirty);
@@ -684,6 +714,7 @@ fn opt_in_panels_switch_from_the_rail_and_retain_the_view_across_resize() {
     assert_eq!(app.mobile.panel, Some(MobilePanel::Settings));
     let output = frame(&mut app, &ctx, phone, vec![]);
     assert!(text_position(&output, "Nord Light").is_some());
+    assert!(text_position(&output, "Check for editor updates").is_some());
     assert!(text_position(&output, "println!").is_none());
     assert!(!app.mobile.drawer_open);
 

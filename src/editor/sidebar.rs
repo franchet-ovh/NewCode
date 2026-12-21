@@ -114,6 +114,10 @@ impl EditorApp {
                     self.open_indentation_settings(ui.ctx());
                 }
             });
+            theme::card(ui, |ui| {
+                ui.strong("Updates");
+                self.updates.settings_controls(ui, control_height);
+            });
         });
     }
 
