@@ -60,9 +60,9 @@ impl EditorApp {
     }
 
     pub(super) fn update_addons(&mut self, ctx: &egui::Context) {
+        self.addons.manager_tick(ctx, &self.settings.addon_enabled);
         self.addons
             .apply_settings(&self.settings.addon_enabled, &self.settings.addon_state);
-        self.addons.manager_tick(ctx, &self.settings.addon_enabled);
         if let Some(path) = self.addons.take_open_workspace() {
             self.request_workspace(path);
         }

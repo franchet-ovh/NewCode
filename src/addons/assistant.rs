@@ -19,13 +19,6 @@ struct Pending {
     started: Instant,
 }
 impl Addons {
-    pub(super) fn assistant_pending(&self, id: &str) -> bool {
-        self.assistants
-            .pending
-            .values()
-            .any(|p| p.target == id || p.source.addon == id)
-    }
-
     fn installed_assistants(&self) -> Vec<InstalledAssistant> {
         self.entries
             .iter()

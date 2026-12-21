@@ -169,6 +169,9 @@ fn rejects_stale_addon_views_and_keeps_host_responsive() {
     let mut host = Addons::default();
     host.context.generation = 1;
     host.entries.push(Addon {
+        binding: Some(Arc::new(
+            packages::Binding::legacy_fixture(&fixture.0, &manifest).unwrap(),
+        )),
         manifest,
         directory: fixture.0.clone(),
         storage: fixture.0.join("data"),
@@ -342,6 +345,7 @@ fn language_manifests_validate_extensions_without_affecting_existing_addons() {
 pub(crate) fn add_image_viewer(addons: &mut Addons) {
     let manifest = toml::from_str(include_str!("../../addons/images/addon.toml")).unwrap();
     addons.entries.push(Addon {
+        binding: None,
         manifest,
         directory: PathBuf::new(),
         storage: PathBuf::new(),

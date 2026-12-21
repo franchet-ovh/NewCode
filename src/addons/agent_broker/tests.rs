@@ -1,6 +1,7 @@
 use super::*;
 fn addon(id: &str, category: &str, enabled: bool) -> Addon {
     Addon {
+        binding: None,
         manifest: Manifest {
             id: id.into(),
             name: id.into(),
@@ -113,6 +114,9 @@ for line in sys.stdin:
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        entry.binding = Some(Arc::new(
+            packages::Binding::legacy_fixture(&entry.directory, &entry.manifest).unwrap(),
+        ));
         host.entries.push(entry);
     }
     host.activate("agents".into(), &ctx);
@@ -202,6 +206,9 @@ for line in sys.stdin:
             print(json.dumps(value), file=file)
 "#).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        entry.binding = Some(Arc::new(
+            packages::Binding::legacy_fixture(&entry.directory, &entry.manifest).unwrap(),
+        ));
         host.entries.push(entry);
         host.activate(id.into(), &ctx);
     }

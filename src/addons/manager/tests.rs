@@ -95,6 +95,7 @@ fn running_fixture(root: &std::path::Path) -> Addons {
     let manifest = load_manifest(&directory.join("addon.toml")).unwrap();
     let mut host = Addons::default();
     host.entries.push(Addon {
+        binding: None,
         manifest,
         directory,
         storage: root.join("data"),
@@ -113,30 +114,6 @@ fn running_fixture(root: &std::path::Path) -> Addons {
     host.activate("fixture".into(), &egui::Context::default());
     assert!(host.entries[0].process.is_some());
     host
-}
-
-#[test]
-fn update_keeps_process_stopped_until_commit_then_restarts() {
-    let root = tempfile::tempdir().unwrap();
-    let mut host = running_fixture(root.path());
-    let ctx = egui::Context::default();
-    let prepared =
-        packages::prepare_local(root.path(), &host.entries[0].directory.join("addon.toml"))
-            .unwrap();
-    host.stop_managed("fixture").unwrap();
-    host.manager.changing = Some("fixture".into());
-    host.activate("fixture".into(), &ctx);
-    host.tick(&ctx, false, true);
-    assert!(host.entries[0].process.is_none());
-    packages::commit(root.path(), prepared).unwrap();
-    // Both installation failure and success must release the startup guard.
-    let (tx, rx) = mpsc::channel();
-    host.manager.pending = Some(rx);
-    tx.send(Event::Error("simulated failure".into())).unwrap();
-    host.manager_tick(&ctx, &BTreeMap::new());
-    assert!(!host.installation_pending("fixture"));
-    assert!(host.entries[0].process.is_some());
-    assert_eq!(host.manager.error.as_deref(), Some("simulated failure"));
 }
 
 #[test]
@@ -182,32 +159,36 @@ fn saved_settings_reach_the_addon_only_after_restart() {
 }
 
 #[test]
-fn busy_update_is_queued_without_stopping_current_tasks() {
-    let root = tempfile::tempdir().unwrap();
-    let mut host = running_fixture(root.path());
+fn installing_during_active_work_keeps_the_process_until_restart() {
+    let source = tempfile::tempdir().unwrap();
+    let mut host = running_fixture(source.path());
     let ctx = egui::Context::default();
-    let prepared =
-        packages::prepare_local(root.path(), &host.entries[0].directory.join("addon.toml"))
-            .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let fixture = host.entries[0].directory.join("addon.toml");
+    let publish = || {
+        let prepared = packages::prepare_local(root.path(), &fixture).unwrap();
+        packages::commit(root.path(), prepared).unwrap();
+    };
+    publish();
+    host.entries[0].process.take().unwrap().stop_now();
+    host.entries[0].binding = None;
+    host.entries[0].directory = root.path().join("addons/fixture");
+    host.activate("fixture".into(), &ctx);
+    let started = host.entries[0].process.as_ref().unwrap().started;
     host.entries[0].working = true;
-    let (tx, rx) = mpsc::channel();
-    host.manager.pending = Some(rx);
-    tx.send(Event::Prepared(prepared)).unwrap();
-    host.manager_tick(&ctx, &BTreeMap::new());
-    assert!(host.manager_busy());
-    assert!(host.manager.queued.is_some());
+    let manifest = std::fs::read_to_string(&fixture).unwrap();
+    std::fs::write(&fixture, manifest.replace("version='1'", "version='2'")).unwrap();
+    publish();
+    assert_eq!(host.entries[0].process.as_ref().unwrap().started, started);
+    assert_eq!(host.entries[0].manifest.version, "1");
+    host.restart_managed("fixture");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while host.entries[0].process.is_none() && std::time::Instant::now() < deadline {
+        host.tick(&ctx, false, true);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(host.entries[0].manifest.version, "2");
     assert!(host.entries[0].process.is_some());
-    host.manager_tick(&ctx, &BTreeMap::new());
-    assert!(host.manager.queued.is_some());
-    host.entries[0].working = false;
-    host.host_tasks.insert("fixture".into(), 1);
-    assert!(host.upgrade_busy("fixture"));
-    assert!(host.ready_upgrade().is_none());
-    host.action("fixture", "new-task".into());
-    assert!(!host.entries[0].working);
-    host.host_tasks.clear();
-    assert!(host.ready_upgrade().is_some());
-    assert!(!host.manager_busy());
 }
 
 #[test]
@@ -285,22 +266,15 @@ fn manager_empty_and_filtered_lists_fit_narrow_panels() {
         editor_version: env!("CARGO_PKG_VERSION").into(),
         packages: vec![package()],
     });
-    host.manager.installed = false;
     host.manager.detail_visible = true;
     host.manager.selected = Some("fixture".into());
     let ctx = egui::Context::default();
     let mut disabled = BTreeMap::new();
-    for (width, installed, query, expected) in [
-        (150.0, false, "fixture", "Fixture\n1.0.0"),
-        (
-            260.0,
-            false,
-            "absent",
-            "No compatible addons match this editor, platform, and search.",
-        ),
-        (500.0, true, "", "No installed addons match this search."),
+    for (width, query, expected) in [
+        (150.0, "fixture", "Fixture\nCatalog 1.0.0"),
+        (260.0, "absent", "No addons match this search."),
+        (500.0, "absent", "No addons match this search."),
     ] {
-        host.manager.installed = installed;
         host.manager.query = query.into();
         let output = crate::test_frame(
             &ctx,

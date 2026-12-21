@@ -7,12 +7,13 @@ use std::path::Component;
 const MAX_MANIFEST: usize = 64 * 1024;
 
 pub(super) fn load_manifest(path: &Path) -> Result<Manifest, String> {
-    load_manifest_for_target(path, packages::target())
+    read_manifest(path, packages::target(), true)
 }
 
-pub(super) fn load_manifest_for_target(
+fn read_manifest(
     path: &Path,
     target: Option<&str>,
+    require_compatibility: bool,
 ) -> Result<Manifest, String> {
     let directory = path.parent().ok_or("Missing addon directory")?;
     let metadata = fs::metadata(path).map_err(|e| e.to_string())?;
@@ -22,9 +23,9 @@ pub(super) fn load_manifest_for_target(
     let mut legacy: Manifest =
         toml::from_str(&fs::read_to_string(path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-    validate_manifest(directory, &legacy, target)?;
+    validate_manifest(directory, &legacy, target, require_compatibility)?;
     if let Some(embedded) = embedded_manifest(&directory.join(&legacy.executable))? {
-        validate_manifest(directory, &embedded, target)?;
+        validate_manifest(directory, &embedded, target, require_compatibility)?;
         if legacy.target.is_none() {
             legacy.target.clone_from(&embedded.target);
         }
@@ -41,9 +42,17 @@ pub(crate) fn load_package_manifest(
     directory: &Path,
     target: Option<&str>,
 ) -> Result<Manifest, String> {
+    read_package_manifest(directory, target, true)
+}
+
+pub(super) fn read_package_manifest(
+    directory: &Path,
+    target: Option<&str>,
+    require_compatibility: bool,
+) -> Result<Manifest, String> {
     let legacy = directory.join("addon.toml");
     match legacy.symlink_metadata() {
-        Ok(_) => return load_manifest_for_target(&legacy, target),
+        Ok(_) => return read_manifest(&legacy, target, require_compatibility),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
         Err(error) => return Err(error.to_string()),
     }
@@ -61,7 +70,7 @@ pub(crate) fn load_package_manifest(
                 "Addon package must contain exactly one matching embedded executable".into(),
             );
         }
-        validate_manifest(directory, &manifest, target)?;
+        validate_manifest(directory, &manifest, target, require_compatibility)?;
         found = Some(manifest);
     }
     found.ok_or_else(|| "No embedded addon metadata or addon.toml found".into())
@@ -117,6 +126,7 @@ fn validate_manifest(
     directory: &Path,
     manifest: &Manifest,
     target: Option<&str>,
+    require_compatibility: bool,
 ) -> Result<(), String> {
     if manifest.id.is_empty()
         || !manifest
@@ -131,11 +141,13 @@ fn validate_manifest(
     }) {
         return Err("Invalid local addon build timestamp".into());
     }
-    focus_addon_sdk::check_compatibility(
-        manifest.editor_version_req.as_deref(),
-        manifest.protocol,
-        env!("CARGO_PKG_VERSION"),
-    )?;
+    if require_compatibility {
+        focus_addon_sdk::check_compatibility(
+            manifest.editor_version_req.as_deref(),
+            manifest.protocol,
+            env!("CARGO_PKG_VERSION"),
+        )?;
+    }
     if manifest
         .target
         .as_deref()
@@ -214,9 +226,11 @@ fn validate_manifest(
     Ok(())
 }
 
-pub(crate) fn load_installed_manifest(directory: &Path) -> Result<Manifest, String> {
-    let payload = packages::active_payload(directory)?;
-    let manifest = load_package_manifest(&payload, packages::target())?;
+pub(super) fn load_installed_manifest(
+    directory: &Path,
+    payload: &Path,
+) -> Result<Manifest, String> {
+    let manifest = load_package_manifest(payload, packages::target())?;
     if payload != directory {
         let version = format!("v{}", manifest.display_version());
         if payload
@@ -238,8 +252,39 @@ pub(crate) fn load_installed_manifest(directory: &Path) -> Result<Manifest, Stri
 }
 
 impl Addons {
+    pub(super) fn installed_entry(
+        &self,
+        directory: PathBuf,
+        manifest: Manifest,
+        enabled: &BTreeMap<String, bool>,
+    ) -> Result<Addon, String> {
+        let storage = self.addon_storage(&manifest.id)?;
+        Ok(Addon {
+            enabled: !self.suppressed.contains(&manifest.id)
+                && enabled
+                    .get(&manifest.id)
+                    .copied()
+                    .unwrap_or(manifest.enabled_by_default),
+            manifest,
+            storage,
+            directory,
+            binding: None,
+            process: None,
+            error: None,
+            view: View::default(),
+            values: BTreeMap::new(),
+            icon: None,
+            working: false,
+            incarnation: 0,
+            surface: Default::default(),
+            seed: Default::default(),
+            status: String::new(),
+        })
+    }
+
     pub fn discover(&mut self, enabled: &BTreeMap<String, bool>) {
         self.notice = None;
+        self.discovery_retry = None;
         let mut result = || -> Result<Vec<Addon>, String> {
             let root = crate::app_paths::addons().map_err(|e| e.to_string())?;
             fs::create_dir_all(&root).map_err(|e| e.to_string())?;
@@ -254,39 +299,17 @@ impl Addons {
                 {
                     continue;
                 }
-                match load_installed_manifest(&path) {
-                    Ok(manifest) if path.file_name().is_some_and(|n| n == manifest.id.as_str()) => {
-                        let enabled = enabled
-                            .get(&manifest.id)
-                            .copied()
-                            .unwrap_or(manifest.enabled_by_default);
-                        let storage = self.addon_storage(&manifest.id)?;
-                        fs::create_dir_all(&storage).map_err(|e| e.to_string())?;
-                        entries.push(Addon {
-                            manifest,
-                            storage,
-                            directory: path,
-                            enabled,
-                            process: None,
-                            error: None,
-                            view: View::default(),
-                            values: BTreeMap::new(),
-                            icon: None,
-                            working: false,
-                            incarnation: 0,
-                            surface: Default::default(),
-                            seed: Default::default(),
-                            status: String::new(),
-                        });
+                match packages::try_bind(&path) {
+                    Ok(Some(binding)) => {
+                        entries.push(self.installed_entry(path, binding.manifest, enabled)?)
                     }
-                    Ok(_) => {
-                        self.notice =
-                            Some("An addon directory does not match its manifest ID".into())
+                    Ok(None) => {
+                        self.discovery_retry =
+                            Some(std::time::Instant::now() + Duration::from_millis(250))
                     }
                     Err(error) => self.notice = Some(format!("Cannot load addon: {error}")),
                 }
             }
-            entries.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
             Ok(entries)
         };
         match result() {
@@ -296,13 +319,20 @@ impl Addons {
                     .map(|a| (a.manifest.id.clone(), a))
                     .collect();
                 for entry in &mut entries {
-                    if let Some(old) = previous.remove(&entry.manifest.id)
-                        && serde_json::to_value(&old.manifest).ok()
-                            == serde_json::to_value(&entry.manifest).ok()
-                    {
-                        *entry = old;
+                    if let Some(old) = previous.remove(&entry.manifest.id) {
+                        if old.binding.is_some() || old.process.is_some() {
+                            *entry = old;
+                        } else {
+                            entry.seed = old.seed;
+                        }
                     }
                 }
+                entries.extend(
+                    previous
+                        .into_values()
+                        .filter(|addon| addon.binding.is_some() || addon.directory.is_dir()),
+                );
+                entries.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
                 self.entries = entries;
             }
             Err(error) => self.notice = Some(error),

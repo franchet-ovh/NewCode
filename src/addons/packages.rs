@@ -6,9 +6,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::Write,
-    os::unix::fs::symlink,
+    io::{BufRead, BufReader, Write},
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 pub(super) const MAX_ARCHIVE: u64 = 256 * 1024 * 1024;
@@ -104,6 +105,168 @@ pub(super) fn active_payload(directory: &Path) -> Result<PathBuf, String> {
         Some(release) => directory.join(release),
         None => directory.to_owned(),
     })
+}
+
+fn lock_publication(addons: &Path, id: &str) -> Result<Lease, String> {
+    let locks = addons.join(".package-locks");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(lease) = Lease::try_acquire(&locks, id, false)? {
+            return Ok(lease);
+        }
+        if Instant::now() >= deadline {
+            return Err("Another operation is changing this addon. Retry shortly.".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn legacy_mutation_lock(addons: &Path, id: &str) -> Result<Lease, String> {
+    Lease::try_acquire(addons, id, false)?.ok_or_else(|| {
+        "An older addon runtime is using this installation. Stop it and retry.".into()
+    })
+}
+
+fn release_lock(
+    addons: &Path,
+    id: &str,
+    name: &str,
+    shared: bool,
+) -> Result<Option<Lease>, String> {
+    if !focus_addon_sdk::valid_id(id) || !is_release_name(name) {
+        return Err("Invalid addon release lock".into());
+    }
+    // Lease keys use a narrower alphabet than release names.
+    let key = name
+        .replace('_', "_u")
+        .replace('.', "_d")
+        .replace('+', "_p");
+    // Split long names so the lock filename always fits filesystem limits.
+    let (parent, key) = key.split_at(key.len().saturating_sub(200));
+    let directory = addons.join(".release-locks").join(id);
+    let directory = parent.as_bytes().chunks(200).fold(directory, |path, part| {
+        path.join(std::str::from_utf8(part).expect("ASCII release name"))
+    });
+    Lease::try_acquire(&directory, key, shared)
+}
+
+pub(super) struct Binding {
+    pub payload: PathBuf,
+    pub manifest: Manifest,
+    _lease: Lease,
+}
+
+#[cfg(test)]
+impl Binding {
+    pub(super) fn legacy_fixture(directory: &Path, manifest: &Manifest) -> Result<Self, String> {
+        Ok(Self {
+            payload: directory.to_owned(),
+            manifest: manifest.clone(),
+            _lease: Lease::acquire(
+                directory.parent().ok_or("Missing addon directory")?,
+                &manifest.id,
+                true,
+            )?,
+        })
+    }
+}
+
+pub(super) fn bind(directory: &Path) -> Result<Binding, String> {
+    try_bind(directory)?.ok_or_else(|| "Addon installation is being changed. Retry shortly.".into())
+}
+
+// Resolve the pointer and acquire the release lease before a writer can change
+// the installation. Flat installations retain the original process lease.
+pub(super) fn try_bind(directory: &Path) -> Result<Option<Binding>, String> {
+    let addons = directory.parent().ok_or("Missing addons directory")?;
+    let id = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Invalid addon directory")?;
+    let Some(_publication) = Lease::try_acquire(&addons.join(".package-locks"), id, true)? else {
+        return Ok(None);
+    };
+    let Some(legacy) = Lease::try_acquire(addons, id, true)? else {
+        return Ok(None);
+    };
+    if transaction_path(
+        addons
+            .parent()
+            .ok_or("Missing application data directory")?,
+        id,
+    )
+    .exists()
+    {
+        return Err(
+            "An interrupted installation needs recovery. Rescan installed addons first.".into(),
+        );
+    }
+    if !check_release_directory(directory)? {
+        return Err("Addon installation is missing".into());
+    }
+    let release = current_release(directory)?;
+    let (payload, lease) = if let Some(name) = &release {
+        let lease =
+            release_lock(addons, id, name, true)?.ok_or("Addon release is being removed")?;
+        (directory.join(name), lease)
+    } else {
+        (directory.to_owned(), legacy)
+    };
+    let manifest = super::installation::load_installed_manifest(directory, &payload)?;
+    if manifest.id != id {
+        return Err("Addon payload does not match its installation path".into());
+    }
+    Ok(Some(Binding {
+        payload,
+        manifest,
+        _lease: lease,
+    }))
+}
+
+fn same_payload(left: &Path, right: &Path) -> Result<bool, String> {
+    fn compare(left: &Path, right: &Path) -> std::io::Result<bool> {
+        let left_meta = left.symlink_metadata()?;
+        let right_meta = match right.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if left_meta.is_dir() && right_meta.is_dir() {
+            let mut count = 0;
+            for entry in left.read_dir()? {
+                let entry = entry?;
+                if !compare(&entry.path(), &right.join(entry.file_name()))? {
+                    return Ok(false);
+                }
+                count += 1;
+            }
+            return Ok(count == right.read_dir()?.count());
+        }
+        if !left_meta.is_file()
+            || !right_meta.is_file()
+            || left_meta.len() != right_meta.len()
+            || left_meta.permissions().mode() & 0o111 != right_meta.permissions().mode() & 0o111
+        {
+            return Ok(false);
+        }
+        let mut left = BufReader::new(File::open(left)?);
+        let mut right = BufReader::new(File::open(right)?);
+        loop {
+            let a = left.fill_buf()?;
+            let b = right.fill_buf()?;
+            let count = a.len().min(b.len());
+            if a[..count] != b[..count] || (count == 0 && a.len() != b.len()) {
+                return Ok(false);
+            }
+            if count == 0 {
+                return Ok(true);
+            }
+            left.consume(count);
+            right.consume(count);
+        }
+    }
+
+    compare(left, right).map_err(|error| error.to_string())
 }
 
 fn switch_current(directory: &Path, stage: &Path, version: &str) -> Result<(), String> {
@@ -221,10 +384,41 @@ pub(super) fn recover(root: &Path) -> Result<(), String> {
         if path.extension().is_none_or(|s| s != "json") {
             continue;
         }
-        let transaction: Transaction =
-            serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-        let _lease = Lease::acquire(&root.join("addons"), &transaction.id, false)?;
+        let id = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .ok_or("Invalid addon journal name")?;
+        let addons = root.join("addons");
+        let Some(_publication) = Lease::try_acquire(&addons.join(".package-locks"), id, false)?
+        else {
+            continue;
+        };
+        let Some(_legacy) = Lease::try_acquire(&addons, id, false)? else {
+            continue;
+        };
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        let transaction: Transaction = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if transaction.id != id {
+            return Err("Addon journal does not match its installation".into());
+        }
+        let _release = if let Some(switch) = &transaction.switch
+            && (!switch.had_release
+                || addons
+                    .join(&transaction.stage)
+                    .join("previous-release")
+                    .exists())
+        {
+            let Some(lease) = release_lock(&addons, id, &switch.next, false)? else {
+                continue;
+            };
+            Some(lease)
+        } else {
+            None
+        };
         restore(root, &transaction)?;
         let stage = root.join("addons").join(transaction.stage);
         if stage.is_dir() {
@@ -457,7 +651,8 @@ impl Prepared {
 pub(super) fn commit(root: &Path, prepared: Prepared) -> Result<(Manifest, Receipt), String> {
     let id = &prepared.manifest.id;
     let addons = root.join("addons");
-    let _lease = Lease::acquire(&addons, id, false)?;
+    let _publication = lock_publication(&addons, id)?;
+    let _legacy = legacy_mutation_lock(&addons, id)?;
     if transaction_path(root, id).exists() {
         return Err(
             "An interrupted installation needs recovery. Rescan installed addons first.".into(),
@@ -477,7 +672,13 @@ pub(super) fn commit(root: &Path, prepared: Prepared) -> Result<(Manifest, Recei
     if aliases.contains(&version) {
         return Err("Addon asset conflicts with its release directory".into());
     }
-    let switch = if let Some(previous) = current_release(&target)? {
+    let current = current_release(&target)?;
+    let _migration_leases = if current.is_none() {
+        lock_releases(&addons, id, &target)?
+    } else {
+        Vec::new()
+    };
+    let switch = if let Some(previous) = current {
         let mut added_aliases = Vec::new();
         for alias in &aliases {
             let path = target.join(alias);
@@ -495,9 +696,20 @@ pub(super) fn commit(root: &Path, prepared: Prepared) -> Result<(Manifest, Recei
                 Err(error) => return Err(error.to_string()),
             }
         }
+        let release = target.join(&version);
+        let had_release = check_release_directory(&release)?;
+        if had_release && !same_payload(&payload, &release)? {
+            return Err(format!(
+                "Release {version} already exists with different payload files"
+            ));
+        }
+        if had_release && previous == version && added_aliases.is_empty() {
+            let receipt = receipt(root, id).unwrap_or(prepared.receipt);
+            return Ok((prepared.manifest, receipt));
+        }
         Some(ReleaseSwitch {
             previous,
-            had_release: check_release_directory(&target.join(&version))?,
+            had_release,
             next: version.clone(),
             added_aliases,
         })
@@ -513,9 +725,17 @@ pub(super) fn commit(root: &Path, prepared: Prepared) -> Result<(Manifest, Recei
                 super::installation::load_package_manifest(&target, self::target())
             && previous.id == *id
             && let Ok(old_version) = release_name(&previous.display_version())
-            && old_version != version
         {
-            copy_payload(&target, &layout.join(old_version), &previous)?;
+            let old_payload = layout.join(&old_version);
+            copy_payload(&target, &old_payload, &previous)?;
+            if old_version == version {
+                if !same_payload(&payload, &old_payload)? {
+                    return Err(format!(
+                        "Release {version} already exists with different payload files"
+                    ));
+                }
+                fs::remove_dir_all(old_payload).map_err(|e| e.to_string())?;
+            }
         }
         fs::rename(&payload, layout.join(&version)).map_err(|e| e.to_string())?;
         None
@@ -547,10 +767,9 @@ pub(super) fn commit(root: &Path, prepared: Prepared) -> Result<(Manifest, Recei
     let result = (|| -> Result<(), String> {
         if let Some(switch) = &journal.switch {
             let release = target.join(&version);
-            if switch.had_release {
-                fs::rename(&release, stage.join("previous-release")).map_err(|e| e.to_string())?;
+            if !switch.had_release {
+                fs::rename(&payload, release).map_err(|e| e.to_string())?;
             }
-            fs::rename(&payload, release).map_err(|e| e.to_string())?;
             for alias in &switch.added_aliases {
                 symlink(alias_destination(alias), target.join(alias)).map_err(|e| e.to_string())?;
             }
@@ -595,9 +814,139 @@ pub(super) fn commit(root: &Path, prepared: Prepared) -> Result<(Manifest, Recei
     }
     Ok((prepared.manifest, prepared.receipt))
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReleaseState {
+    Default,
+    InUse,
+    Unused,
+    Invalid,
+}
+
+pub(super) struct InstalledRelease {
+    pub version: String,
+    pub state: ReleaseState,
+}
+
+fn release_directories(directory: &Path) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(directory).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if let Ok(name) = entry.file_name().into_string()
+            && is_release_name(&name)
+            && entry.file_type().map_err(|e| e.to_string())?.is_dir()
+        {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn lock_releases(addons: &Path, id: &str, directory: &Path) -> Result<Vec<Lease>, String> {
+    if !check_release_directory(directory)? {
+        return Ok(Vec::new());
+    }
+    release_directories(directory)?
+        .into_iter()
+        .map(|name| {
+            release_lock(addons, id, &name, false)?
+                .ok_or_else(|| format!("Release {} is in use by another workspace", &name[1..]))
+        })
+        .collect()
+}
+
+pub(super) fn inventory(root: &Path, id: &str) -> Result<Vec<InstalledRelease>, String> {
+    let addons = root.join("addons");
+    let _publication = Lease::acquire(&addons.join(".package-locks"), id, true)?;
+    let _legacy = Lease::acquire(&addons, id, true)?;
+    let directory = addons.join(id);
+    if !check_release_directory(&directory)? || transaction_path(root, id).exists() {
+        return Err("The addon installation is missing or needs recovery".into());
+    }
+    let Some(current) = current_release(&directory)? else {
+        let manifest = super::installation::load_package_manifest(&directory, target())?;
+        return Ok(vec![InstalledRelease {
+            version: manifest.display_version().into_owned(),
+            state: ReleaseState::Default,
+        }]);
+    };
+    release_directories(&directory)?
+        .into_iter()
+        .map(|name| {
+            let state = if name == current {
+                ReleaseState::Default
+            } else if release_lock(&addons, id, &name, false)?.is_none() {
+                ReleaseState::InUse
+            } else if validate_release(&directory.join(&name), id, &name).is_ok() {
+                ReleaseState::Unused
+            } else {
+                ReleaseState::Invalid
+            };
+            Ok(InstalledRelease {
+                version: name[1..].into(),
+                state,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn cleanup(root: &Path, id: &str, candidates: &[String]) -> Result<String, String> {
+    let addons = root.join("addons");
+    let _publication = lock_publication(&addons, id)?;
+    let _legacy = legacy_mutation_lock(&addons, id)?;
+    if transaction_path(root, id).exists() {
+        return Err(
+            "An interrupted installation needs recovery. Rescan installed addons first.".into(),
+        );
+    }
+    let directory = addons.join(id);
+    if !check_release_directory(&directory)? {
+        return Err("Addon installation is missing".into());
+    }
+    let current =
+        current_release(&directory)?.ok_or("This addon uses an unversioned installation")?;
+    let stage = staging(root)?;
+    let mut removed = 0;
+    let mut skipped = Vec::new();
+    for version in candidates {
+        let name = release_name(version)?;
+        let path = directory.join(&name);
+        let result = (|| -> Result<(), String> {
+            if name == current {
+                return Err("now the installed default".into());
+            }
+            if !check_release_directory(&path)? {
+                return Err("already absent".into());
+            }
+            let _lease = release_lock(&addons, id, &name, false)?.ok_or("in use")?;
+            validate_release(&path, id, &name)?;
+            fs::rename(path, stage.path().join(name)).map_err(|error| error.to_string())
+        })();
+        match result {
+            Ok(()) => removed += 1,
+            Err(reason) => skipped.push(format!("{version} ({reason})")),
+        }
+    }
+    stage.close().map_err(|e| e.to_string())?;
+    let mut message = format!("Removed {removed} old releases");
+    if !skipped.is_empty() {
+        message.push_str(&format!(". Skipped {}", skipped.join(", ")));
+    }
+    Ok(message)
+}
+
+fn validate_release(path: &Path, id: &str, name: &str) -> Result<(), String> {
+    let manifest = super::installation::read_package_manifest(path, None, false)?;
+    if manifest.id != id || release_name(&manifest.display_version())? != name {
+        return Err("Invalid installed release".into());
+    }
+    Ok(())
+}
+
 pub(super) fn uninstall(root: &Path, id: &str) -> Result<(), String> {
     let addons = root.join("addons");
-    let _lease = Lease::acquire(&addons, id, false)?;
+    let _publication = lock_publication(&addons, id)?;
+    let _legacy = legacy_mutation_lock(&addons, id)?;
     if transaction_path(root, id).exists() {
         return Err(
             "An interrupted installation needs recovery. Rescan installed addons first.".into(),
@@ -612,6 +961,7 @@ pub(super) fn uninstall(root: &Path, id: &str) -> Result<(), String> {
     {
         return Err("Addon installation must not be a symlink".into());
     }
+    let _releases = lock_releases(&addons, id, &target)?;
     let existed = target.exists();
     if existed {
         fs::rename(&target, &saved).map_err(|e| e.to_string())?;

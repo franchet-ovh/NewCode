@@ -41,6 +41,7 @@ fn fixture() -> (tempfile::TempDir, Addons, egui::Context, PathBuf) {
     let mut host = Addons::default();
     host.sync(Some(root.path()), None);
     host.entries.push(Addon {
+        binding: None,
         manifest: Manifest {
             id: "fixture".into(),
             name: "Fixture".into(),
@@ -66,6 +67,10 @@ fn fixture() -> (tempfile::TempDir, Addons, egui::Context, PathBuf) {
         seed: Default::default(),
         status: String::new(),
     });
+    let entry = &mut host.entries[0];
+    entry.binding = Some(Arc::new(
+        packages::Binding::legacy_fixture(&entry.directory, &entry.manifest).unwrap(),
+    ));
     (root, host, egui::Context::default(), path)
 }
 fn wait(host: &mut Addons, ctx: &egui::Context, path: &Path, predicate: impl Fn(&Addons) -> bool) {

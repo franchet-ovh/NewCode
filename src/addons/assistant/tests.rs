@@ -35,6 +35,7 @@ for line in sys.stdin:
         .unwrap();
         fs::set_permissions(directory.join("program"), fs::Permissions::from_mode(0o755)).unwrap();
         host.entries.push(Addon {
+            binding: None,
             manifest: Manifest {
                 id: id.into(),
                 name: id.into(),
@@ -66,6 +67,10 @@ for line in sys.stdin:
             seed: Default::default(),
             status: String::new(),
         });
+        let entry = host.entries.last_mut().unwrap();
+        entry.binding = Some(Arc::new(
+            packages::Binding::legacy_fixture(&entry.directory, &entry.manifest).unwrap(),
+        ));
     }
     let ctx = egui::Context::default();
     host.activate("github".into(), &ctx);

@@ -4,6 +4,7 @@ use focus_addon_sdk::{Manifest, Setting};
 #[test]
 fn disabled_addon_settings_remain_editable_and_failed_drafts_can_be_retried() {
     let addon = Addon {
+        binding: None,
         manifest: Manifest {
             id: "opencode".into(),
             settings: vec![Setting {

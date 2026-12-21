@@ -197,17 +197,26 @@ fn upgrading_a_flat_install_keeps_both_releases_and_switches_the_active_link() {
         "0.8.4"
     );
     assert_eq!(
-        super::super::installation::load_installed_manifest(&directory)
-            .unwrap()
-            .version,
+        super::super::installation::load_installed_manifest(
+            &directory,
+            &active_payload(&directory).unwrap()
+        )
+        .unwrap()
+        .version,
         "0.8.4"
     );
 
-    fs::write(three.path().join("program"), "rebuilt").unwrap();
     install(root.path(), three.path());
+    fs::write(three.path().join("program"), "rebuilt").unwrap();
+    let conflict = prepare_local(root.path(), &three.path().join("addon.toml")).unwrap();
+    assert!(
+        commit(root.path(), conflict)
+            .unwrap_err()
+            .contains("different payload")
+    );
     assert_eq!(
         fs::read_to_string(directory.join("program")).unwrap(),
-        "rebuilt"
+        "0.8.4"
     );
     assert_eq!(
         fs::read_to_string(directory.join("v0.8.3/program")).unwrap(),
@@ -272,7 +281,11 @@ fn timestamped_builds_of_the_same_version_install_as_distinct_releases() {
         fs::write(fixture.path().join("program"), timestamp).unwrap();
         install(root.path(), fixture.path());
 
-        let active = super::super::installation::load_installed_manifest(&directory).unwrap();
+        let active = super::super::installation::load_installed_manifest(
+            &directory,
+            &active_payload(&directory).unwrap(),
+        )
+        .unwrap();
         assert_eq!(active.version, "0.8.2");
         assert_eq!(active.display_version(), format!("0.8.2+local.{timestamp}"));
         assert_eq!(
@@ -351,7 +364,7 @@ fn active_process_lease_blocks_replacement() {
             prepare_local(root.path(), &one.path().join("addon.toml")).unwrap()
         )
         .unwrap_err()
-        .contains("in use")
+        .contains("older addon runtime")
     );
 }
 #[test]
@@ -457,4 +470,40 @@ fn unsafe_archives_and_checksum_mismatches_are_rejected() {
         .collect();
     let prepared = prepare_archive(root.path(), file.path(), Some((&package, "v1"))).unwrap();
     assert_eq!(prepared.receipt.release.as_deref(), Some("v1"));
+}
+
+#[test]
+fn cleanup_and_uninstall_respect_workspace_release_leases() {
+    let root = tempfile::tempdir().unwrap();
+    let one = source("1");
+    let two = source("2");
+    install(root.path(), one.path());
+    let directory = root.path().join("addons/fixture");
+    let old = bind(&directory).unwrap();
+    install(root.path(), two.path());
+    let new = bind(&directory).unwrap();
+    assert_eq!(old.manifest.version, "1");
+    assert_eq!(new.manifest.version, "2");
+    assert_eq!(
+        fs::read_to_string(old.payload.join("program")).unwrap(),
+        "1"
+    );
+    let releases = inventory(root.path(), "fixture").unwrap();
+    assert!(releases[0].state == ReleaseState::InUse);
+    assert!(releases[1].state == ReleaseState::Default);
+    let versions = ["1".into(), "2".into()];
+    let summary = cleanup(root.path(), "fixture", &versions).unwrap();
+    assert!(summary.contains("1 (in use)"));
+    assert!(summary.contains("2 (now the installed default)"));
+    assert!(uninstall(root.path(), "fixture").is_err());
+    drop(old);
+    assert!(
+        cleanup(root.path(), "fixture", &versions)
+            .unwrap()
+            .contains("Removed 1")
+    );
+    assert!(!directory.join("v1").exists());
+    assert!(uninstall(root.path(), "fixture").is_err());
+    drop(new);
+    uninstall(root.path(), "fixture").unwrap();
 }
