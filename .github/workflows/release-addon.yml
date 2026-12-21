@@ -6,7 +6,7 @@ on:
         description: Addon to release
         required: true
         type: choice
-        options: [agents, codex, github, gitlab, local-issues, lsp-python, lsp-rust, opencode]
+        options: [agents, codex, github, gitlab, local-issues, lsp-python, lsp-rust, opencode, images]
       bump:
         description: Addon version increment
         required: true
