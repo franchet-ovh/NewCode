@@ -2723,6 +2723,21 @@
       "path": "addons/gitlab",
       "versions": [
         {
+          "version": "0.1.7",
+          "release": "addon_gitlab_0.1.7",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.8.0, <0.9.0",
+          "packages": [],
+          "detached_source": "10d94bd34a65965fc71f75d2a86ba18ee359b64f",
+          "expected_targets": [
+            "aarch64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu"
+          ]
+        },
+        {
           "version": "0.1.6",
           "release": "addon_gitlab_0.1.6",
           "status": "published",
