@@ -3455,6 +3455,21 @@
       "path": "addons/lsp-python",
       "versions": [
         {
+          "version": "0.8.9",
+          "release": "addon_lsp-python_0.8.9",
+          "status": "planned",
+          "protocol": 1,
+          "editor_version_req": ">=0.8.0, <0.9.0",
+          "packages": [],
+          "detached_source": "7bce1975ecd69c6ef0609807332f5ea6ae23fdaa",
+          "expected_targets": [
+            "aarch64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu"
+          ]
+        },
+        {
           "version": "0.8.8",
           "release": "addon_lsp-python_0.8.8",
           "status": "published",
