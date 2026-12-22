@@ -1,13 +1,92 @@
 use super::*;
 #[test]
-fn ignore_is_idempotent_and_preserves_existing_contents() {
+fn legacy_project_storage_is_imported_without_project_edits() {
+    let workspace = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join(".gitignore"), "existing").unwrap();
-    ignore(root.path()).unwrap();
-    ignore(root.path()).unwrap();
+    let configuration = super::super::fallback_configuration(&Some(workspace.path().into()));
+    let legacy = workspace.path().join(".devcontainer/mounted_files");
+    fs::create_dir_all(legacy.join("codex")).unwrap();
+    fs::write(legacy.join("codex/history"), "conversation").unwrap();
+    fs::write(workspace.path().join(".gitignore"), "existing\n").unwrap();
+    import_legacy(&configuration, root.path()).unwrap();
+    import_legacy(&configuration, root.path()).unwrap();
     assert_eq!(
-        fs::read_to_string(root.path().join(".gitignore")).unwrap(),
-        format!("existing\n{IGNORE}\n")
+        fs::read_to_string(root.path().join("codex/history")).unwrap(),
+        "conversation"
+    );
+    assert!(legacy.join("codex/history").exists());
+    assert_eq!(
+        fs::read_to_string(workspace.path().join(".gitignore")).unwrap(),
+        "existing\n"
+    );
+}
+
+#[test]
+fn conflicting_import_keeps_both_files_and_can_be_retried() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let configuration = super::super::fallback_configuration(&Some(workspace.path().into()));
+    let legacy = workspace.path().join(".devcontainer/mounted_files");
+    fs::create_dir_all(legacy.join("codex")).unwrap();
+    fs::create_dir_all(root.path().join("codex")).unwrap();
+    fs::write(legacy.join("codex/history"), "old").unwrap();
+    fs::write(root.path().join("codex/history"), "new").unwrap();
+    assert!(
+        import_legacy(&configuration, root.path())
+            .unwrap_err()
+            .contains("Conflicting")
+    );
+    assert_eq!(
+        fs::read_to_string(legacy.join("codex/history")).unwrap(),
+        "old"
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("codex/history")).unwrap(),
+        "new"
+    );
+    assert!(!root.path().join(".legacy-imported").exists());
+    fs::write(root.path().join("codex/history"), "old").unwrap();
+    import_legacy(&configuration, root.path()).unwrap();
+}
+
+#[test]
+fn host_backed_legacy_storage_is_imported_without_starting_container() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let configuration = super::super::fallback_configuration(&Some(workspace.path().into()));
+    let legacy = workspace.path().join(".devcontainer/mounted_files");
+    fs::create_dir_all(legacy.join("codex")).unwrap();
+    fs::write(legacy.join("codex/history"), "conversation").unwrap();
+    let mut operations = Vec::new();
+    migrate(
+        &configuration,
+        root.path(),
+        "stopped",
+        |command, operation| {
+            operations.push(operation.to_owned());
+            match operation {
+                "inspect previous container storage" => {
+                    Ok(serde_json::to_vec(&serde_json::json!([{
+                        "Type":"bind", "Source":legacy, "Destination":compose::persistence_target()
+                    }]))
+                    .unwrap())
+                }
+                "stop previous container for storage migration" => Ok(Vec::new()),
+                "copy previous host-backed assistant data" => {
+                    let staged = Path::new(command.get_args().last().unwrap());
+                    fs::create_dir_all(staged.join("codex")).unwrap();
+                    fs::write(staged.join("codex/history"), "conversation").unwrap();
+                    Ok(Vec::new())
+                }
+                _ => panic!("unexpected operation: {operation}"),
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(operations.len(), 3);
+    assert_eq!(
+        fs::read_to_string(root.path().join("codex/history")).unwrap(),
+        "conversation"
     );
 }
 
@@ -133,5 +212,50 @@ fn failed_inspection_does_not_start_the_previous_container() {
             .is_err()
         );
         assert_eq!(calls, 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_failure_preserves_source_and_never_follows_links() {
+    use std::os::unix::fs::symlink;
+    let workspace = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let configuration = super::super::fallback_configuration(&Some(workspace.path().into()));
+    let legacy = workspace.path().join(".devcontainer/mounted_files");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("history"), "conversation").unwrap();
+    symlink("history", legacy.join("link")).unwrap();
+    assert!(import_legacy(&configuration, root.path()).is_err());
+    assert!(!root.path().join(".legacy-imported").exists());
+    assert!(legacy.join("history").is_file());
+    fs::remove_file(legacy.join("link")).unwrap();
+    import_legacy(&configuration, root.path()).unwrap();
+    let external = tempfile::tempdir().unwrap();
+    symlink(external.path(), root.path().join("linked")).unwrap();
+    assert!(import_tree(&legacy, &root.path().join("linked")).is_err());
+    assert!(!external.path().join("history").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn migrated_credentials_are_private_and_tooling_remains_executable() {
+    use std::os::unix::fs::PermissionsExt;
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    for (name, mode) in [("auth.json", 0o644), ("tool", 0o755)] {
+        fs::write(source.path().join(name), "fixture").unwrap();
+        fs::set_permissions(source.path().join(name), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    import_tree(source.path(), destination.path()).unwrap();
+    for (name, mode) in [("auth.json", 0o600), ("tool", 0o700)] {
+        assert_eq!(
+            fs::metadata(destination.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            mode
+        );
     }
 }

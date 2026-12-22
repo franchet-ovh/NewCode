@@ -343,6 +343,7 @@ fn explorer_discovers_changes_and_uses_workspace_paths_and_status_precedence() {
         workspace_folder: "/workspace".into(),
         container_id: "another-backend".into(),
         remote_user: None,
+        workspace_storage: None,
     };
     state.sync_workspace(Some(&workspace), Some(&runtime));
     assert!(state.explorer_decoration(&workspace.join("new")).is_none());

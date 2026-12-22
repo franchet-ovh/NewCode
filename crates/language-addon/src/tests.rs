@@ -65,3 +65,28 @@ fn python_analysis_uses_an_absolute_runtime_interpreter() {
     let path = interpreter(&start, &AtomicBool::new(false)).unwrap();
     assert!(std::path::Path::new(&path).is_absolute());
 }
+
+#[test]
+fn managed_python_tooling_uses_workspace_storage_without_querying_docker() {
+    let mut context = Context {
+        storage: "/host/workspaces/first/addon-data/lsp-python".into(),
+        runtime: Some(focus_addon_sdk::Runtime {
+            host_workspace: "/project".into(),
+            container_id: "unavailable".into(),
+            workspace_folder: "/work".into(),
+            remote_user: None,
+            workspace_storage: Some("/focus-editor-assistant-data".into()),
+        }),
+        ..Default::default()
+    };
+    let first = remote_storage(&context, &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        first,
+        PathBuf::from("/focus-editor-assistant-data/addon-data/lsp-python")
+    );
+    context.runtime.as_mut().unwrap().container_id = "replacement".into();
+    assert_eq!(
+        remote_storage(&context, &AtomicBool::new(false)).unwrap(),
+        first
+    );
+}

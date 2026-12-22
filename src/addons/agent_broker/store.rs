@@ -523,6 +523,7 @@ mod tests {
             container_id: "old-container".into(),
             workspace_folder: "/work".into(),
             remote_user: Some("user".into()),
+            workspace_storage: None,
         };
         job.worktree_runtime = Some(original.clone());
         a.save(&job).unwrap();

@@ -70,9 +70,19 @@ editor executable; incompatibility fails before an existing installation changes
 Optional manifest `execution = "workspace"` runs the addon in the active workspace's
 container, or on the host when the workspace is local. The default is `"host"`.
 Container packages must match the installed addon version and target. The host
-translates `Context.workspace` and scratch `Context.storage` to container paths,
+translates `Context.workspace` and persistent `Context.storage` to container paths,
 clears `Context.runtime`, and transports the existing protocol over `docker exec -i`
 without a TTY. Use local child processes; do not invoke Docker inside the addon.
+
+Managed runtimes optionally carry `Runtime.workspace_storage`, the container path
+of the host workspace's `dev-container/` mount. Host-executed addons that launch
+container tools can use `Context::container_storage` to resolve their persistent
+addon directory. Its host `Context.storage` must use the existing
+`workspaces/<id>/addon-data/<addon-id>` layout. Without a managed mount, storage
+resolves below the supplied container application data root's `workspaces/<id>/`.
+The host uses separate `launches/launch.*` directories inside addon storage for
+supervision and removes only those directories when processes stop.
+
 
 `Context.persistent_state` optionally contains the host's last non-secret snapshot.
 The shared runner's `Panel::persistent_state()` hook publishes changed snapshots

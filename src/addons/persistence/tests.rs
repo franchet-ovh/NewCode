@@ -43,6 +43,7 @@ fn snapshots_are_scoped_and_legacy_session_files_are_preserved() {
         container_id: "first".into(),
         workspace_folder: "/workspace".into(),
         remote_user: None,
+        workspace_storage: None,
     });
     let container_path = path(&context);
     assert_ne!(host_path, container_path);

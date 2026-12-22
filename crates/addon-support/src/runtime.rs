@@ -9,6 +9,9 @@ pub struct Runtime {
     pub container_id: String,
     pub workspace_folder: PathBuf,
     pub remote_user: Option<String>,
+    /// Container path backed by this workspace's host data; absent for attachments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_storage: Option<PathBuf>,
 }
 
 impl Runtime {
@@ -100,6 +103,7 @@ impl From<focus_addon_sdk::Runtime> for Runtime {
             container_id: r.container_id,
             workspace_folder: r.workspace_folder,
             remote_user: r.remote_user,
+            workspace_storage: r.workspace_storage,
         }
     }
 }
@@ -110,6 +114,7 @@ impl From<&Runtime> for focus_addon_sdk::Runtime {
             container_id: r.container_id.clone(),
             workspace_folder: r.workspace_folder.clone(),
             remote_user: r.remote_user.clone(),
+            workspace_storage: r.workspace_storage.clone(),
         }
     }
 }

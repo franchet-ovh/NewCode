@@ -485,6 +485,7 @@ fn session_cleanup_uses_only_a_compatible_current_attachment() {
         container_id: "old-container-A".into(),
         workspace_folder: "/workspace".into(),
         remote_user: None,
+        workspace_storage: None,
     };
     let current = Runtime {
         container_id: "rebuilt-container-B".into(),

@@ -124,6 +124,7 @@ fn success_and_configuration_failures_use_their_expected_levels() {
         container_id: "test".into(),
         workspace_folder: "/workspaces".into(),
         remote_user: None,
+        workspace_storage: None,
     };
     deliver(
         &mut container,
@@ -157,6 +158,7 @@ fn test_runtime(configuration: &Configuration) -> Runtime {
         container_id: "test".into(),
         workspace_folder: configuration.workspace_folder.clone(),
         remote_user: configuration.remote_user.clone(),
+        workspace_storage: None,
     }
 }
 

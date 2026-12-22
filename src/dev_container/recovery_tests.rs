@@ -73,6 +73,22 @@ impl Drop for Fixture {
 #[test]
 #[ignore = "requires Docker daemon and local debian:trixie image; creates and cleans isolated containers/images"]
 fn rebuilds_recover_from_failed_build_and_unstartable_container() {
+    if std::env::var_os("FOCUS_RECOVERY_TEST_CHILD").is_none() {
+        let data = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dev_container::recovery_tests::rebuilds_recover_from_failed_build_and_unstartable_container", "--ignored", "--nocapture"])
+            .env("FOCUS_RECOVERY_TEST_CHILD", "1")
+            .env("FOCUS_TEST_DATA_HOME", data.path())
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     for mode in [StartMode::Rebuild, StartMode::RebuildWithoutCache] {
         let fixture = Fixture::new();
         fixture.dockerfile(false);
@@ -83,7 +99,7 @@ fn rebuilds_recover_from_failed_build_and_unstartable_container() {
             !previous.is_empty(),
             "failed start should leave a container to recover"
         );
-        let storage = fixture.root.path().join(".devcontainer/mounted_files");
+        let storage = crate::app_paths::dev_container(fixture.root.path()).unwrap();
         assert!(!storage.join("codex").exists());
         fs::write(storage.join("sentinel"), "preserve me").unwrap();
 

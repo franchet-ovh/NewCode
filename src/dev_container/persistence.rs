@@ -1,40 +1,133 @@
 //! Workspace-owned assistant data, mounted independently of container lifetime.
 use super::{Configuration, Runtime, compose};
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    path::Path,
+    process::Command,
+};
 
-const IGNORE: &str = "/.devcontainer/mounted_files/";
-
-fn ignore(workspace: &Path) -> Result<(), String> {
-    let path = workspace.join(".gitignore");
-    let mut contents = match fs::read_to_string(&path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(format!("Cannot read .gitignore: {error}")),
-    };
-    if !contents.lines().any(|line| line.trim() == IGNORE) {
-        if !contents.is_empty() && !contents.ends_with('\n') {
-            contents.push('\n');
+fn same_file(a: &Path, b: &Path) -> Result<bool, String> {
+    let mut a = BufReader::new(fs::File::open(a).map_err(|e| e.to_string())?);
+    let mut b = BufReader::new(fs::File::open(b).map_err(|e| e.to_string())?);
+    loop {
+        let left = a.fill_buf().map_err(|e| e.to_string())?;
+        let right = b.fill_buf().map_err(|e| e.to_string())?;
+        if left != right {
+            return Ok(false);
         }
-        contents.push_str(IGNORE);
-        contents.push('\n');
-        fs::write(path, contents)
-            .map_err(|error| format!("Cannot ignore assistant data: {error}"))?;
+        let length = left.len();
+        if length == 0 {
+            return Ok(true);
+        }
+        a.consume(length);
+        b.consume(length);
+    }
+}
+
+// Copy into a private staging directory before publishing each missing entry.
+// Existing files must agree: silently merging different histories would lose data.
+fn import_tree(source: &Path, destination: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(source).map_err(|e| e.to_string())?;
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.is_symlink() => {
+            return Err(format!(
+                "Cannot migrate into symlink {}",
+                destination.display()
+            ));
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.to_string()),
+        _ => {}
+    }
+
+    if metadata.is_symlink() {
+        return Err(format!(
+            "Cannot migrate symlink {}; retain the original data and resolve it manually",
+            source.display()
+        ));
+    }
+    if metadata.is_dir() {
+        fs::create_dir_all(destination).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(destination, fs::Permissions::from_mode(0o700))
+                .map_err(|e| e.to_string())?;
+        }
+        for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            import_tree(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+    } else if metadata.is_file() {
+        if destination.try_exists().map_err(|e| e.to_string())? {
+            if !same_file(source, destination)? {
+                return Err(format!(
+                    "Conflicting assistant data at {}; original data retained",
+                    destination.display()
+                ));
+            }
+        } else {
+            let mut staged = tempfile::NamedTempFile::new_in(
+                destination.parent().ok_or("Missing migration parent")?,
+            )
+            .map_err(|e| e.to_string())?;
+            std::io::copy(
+                &mut fs::File::open(source).map_err(|e| e.to_string())?,
+                &mut staged,
+            )
+            .map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // Preserve executable tooling while keeping credentials private.
+                staged
+                    .as_file()
+                    .set_permissions(fs::Permissions::from_mode(
+                        0o600 | (metadata.permissions().mode() & 0o100),
+                    ))
+                    .map_err(|e| e.to_string())?;
+            }
+            staged
+                .persist_noclobber(destination)
+                .map_err(|e| format!("Cannot save migrated assistant data: {e}"))?;
+        }
+    } else {
+        return Err(format!("Cannot migrate special file {}", source.display()));
+    }
+    Ok(())
+}
+
+fn import_legacy(configuration: &Configuration, root: &Path) -> Result<(), String> {
+    let source = configuration.workspace.join(".devcontainer/mounted_files");
+    let marker = root.join(".legacy-imported");
+    if source.try_exists().map_err(|e| e.to_string())? && !marker.exists() {
+        import_tree(&source, root)?;
+        fs::write(
+            marker,
+            b"Imported project storage; original files retained.\n",
+        )
+        .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
 pub(super) fn prepare(configuration: &Configuration) -> Result<(), String> {
-    ignore(&configuration.workspace)?;
-    let root = configuration.workspace.join(".devcontainer/mounted_files");
-    fs::create_dir_all(&root)
+    let root =
+        crate::app_paths::dev_container(&configuration.workspace).map_err(|e| e.to_string())?;
+    let mut directory = fs::DirBuilder::new();
+    directory.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory
+        .create(&root)
         .map_err(|error| format!("Cannot create assistant storage: {error}"))?;
     let ids = compose::compose(configuration, ["ps", "--all", "-q", &configuration.service])?;
     let id = String::from_utf8_lossy(&ids).trim().to_owned();
     if id.is_empty() {
-        return Ok(());
-    }
-    if root.join("codex").exists() && root.join("share/opencode").exists() {
-        return Ok(());
+        return import_legacy(configuration, &root);
     }
     migrate(configuration, &root, &id, checked)
 }
@@ -68,6 +161,46 @@ fn migrate(
     }) {
         return Ok(());
     }
+    let legacy = configuration.workspace.join(".devcontainer/mounted_files");
+    if let Ok(legacy) = legacy.canonicalize() {
+        if mounts.iter().any(|mount| {
+            mount["Type"] == "bind"
+                && mount["Destination"] == compose::persistence_target()
+                && mount["Source"].as_str().is_some_and(|source| {
+                    Path::new(source)
+                        .canonicalize()
+                        .is_ok_and(|source| source == legacy)
+                })
+        }) {
+            // Quiesce legacy writers before copying, including when both trees exist.
+            run(
+                Command::new("docker").args(["stop", id]),
+                "stop previous container for storage migration",
+            )?;
+            if !root.join(".legacy-imported").exists() {
+                // The old mount may be private to a different container UID.
+                // Docker copies out of stopped containers as the host user.
+                let staged = tempfile::tempdir().map_err(|e| e.to_string())?;
+                run(
+                    Command::new("docker")
+                        .args(["cp", &format!("{id}:{}/.", compose::persistence_target())])
+                        .arg(staged.path()),
+                    "copy previous host-backed assistant data",
+                )?;
+                import_tree(staged.path(), root)?;
+                fs::write(
+                    root.join(".legacy-imported"),
+                    b"Imported project storage; original files retained.\n",
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
+    }
+    import_legacy(configuration, root)?;
+    if root.join("codex").exists() && root.join("share/opencode").exists() {
+        return Ok(());
+    }
     // Starting an old stopped container lets us resolve its actual user's home and
     // environment before Compose replaces it. No shell guesses about usernames.
     run(
@@ -79,6 +212,7 @@ fn migrate(
         container_id: id.to_owned(),
         workspace_folder: configuration.workspace_folder.clone(),
         remote_user: configuration.remote_user.clone(),
+        workspace_storage: None,
     };
     for (relative, expression) in [
         ("codex", "${CODEX_HOME:-$home/.codex}"),
