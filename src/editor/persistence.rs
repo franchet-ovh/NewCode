@@ -230,15 +230,12 @@ impl EditorApp {
             };
         self.attachment_ui = Default::default();
         self.navigation = Default::default();
-        let suppressed = self.addons.suppressed.clone();
-        self.addons = crate::addons::Addons::default();
-        self.addons.enable_update_checks();
-        self.addons.suppressed = suppressed;
-        self.addons
-            .set_workspace_storage(settings.workspace.as_deref());
-        self.addons.discover(&settings.addon_enabled);
-        self.addons
-            .apply_settings(&settings.addon_enabled, &settings.addon_state);
+        self.addons.switch_workspace(
+            settings.workspace.as_deref(),
+            attachment.as_ref().map(|attachment| &attachment.runtime),
+            &settings.addon_enabled,
+            &settings.addon_state,
+        );
         if self.dev_container.is_attached() {
             self.dev_container.detach_attachment();
         }
@@ -309,7 +306,6 @@ impl EditorApp {
         crate::ui_theme::apply(ctx, self.settings.appearance);
         let cwd = self.settings.workspace.clone();
         let runtime = self.dev_container.runtime().cloned();
-        self.addons.sync(cwd.as_deref(), runtime.as_ref());
         self.reset_terminals(ctx, cwd.as_deref(), runtime.as_ref());
         self.status = format!("Workspace: {}", path.display());
         ctx.request_repaint();

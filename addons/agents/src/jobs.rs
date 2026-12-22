@@ -204,6 +204,7 @@ pub fn ensure_issue_available(root: &Path, owner: &str, key: &str) -> Result<(),
     }
     Ok(())
 }
+#[cfg(test)]
 pub fn save(root: &Path, record: &AgentRecord) -> Result<(), String> {
     let directory = root.join("jobs").join(&record.id);
     fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
@@ -216,6 +217,52 @@ pub fn save(root: &Path, record: &AgentRecord) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone)]
+struct JobStore {
+    host: Option<Host>,
+    worker_generation: Option<u64>,
+}
+
+impl JobStore {
+    fn list(&self, _root: &Path) -> Result<Vec<AgentRecord>, String> {
+        if let Some(host) = &self.host {
+            let reply = host.call(Service::AgentJobs {
+                operation: focus_addon_sdk::AgentJobOperation::List,
+            })?;
+            return serde_json::from_str(&reply.result()?).map_err(|error| error.to_string());
+        }
+        #[cfg(test)]
+        return Ok(fs::read_dir(_root.join("jobs"))
+            .map_err(|error| error.to_string())?
+            .flatten()
+            .filter_map(|entry| {
+                let bytes = fs::read(entry.path().join("job.json")).ok()?;
+                let record: AgentRecord = serde_json::from_slice(&bytes).ok()?;
+                (entry.file_name().to_str() == Some(&record.id)).then_some(record)
+            })
+            .collect());
+        #[cfg(not(test))]
+        Err("Workspace job storage requires an updated editor host".into())
+    }
+
+    fn save(&self, _root: &Path, record: &AgentRecord) -> Result<(), String> {
+        if let Some(host) = &self.host {
+            host.call(Service::AgentJobs {
+                operation: focus_addon_sdk::AgentJobOperation::Save {
+                    record: Box::new(record.clone()),
+                    worker_generation: self.worker_generation,
+                },
+            })?
+            .result()?;
+            return Ok(());
+        }
+        #[cfg(test)]
+        return save(_root, record);
+        #[cfg(not(test))]
+        Err("Workspace job storage requires an updated editor host".into())
+    }
+}
+
 struct Running {
     cancel: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -224,6 +271,7 @@ struct Running {
 pub(crate) struct Manager {
     pub root: Option<PathBuf>,
     pub host: Option<Host>,
+    pub runtime: Option<focus_addon_sdk::Runtime>,
     pub environment: focus_addon_sdk::AgentEnvironment,
     pub records: BTreeMap<String, AgentRecord>,
     running: BTreeMap<String, Running>,
@@ -237,6 +285,50 @@ pub(crate) struct Manager {
     pruning: Option<(String, mpsc::Receiver<ServiceReply>)>,
 }
 impl Manager {
+    fn store(&self) -> JobStore {
+        JobStore {
+            host: self.host.clone(),
+            worker_generation: None,
+        }
+    }
+
+    pub fn read(&self, id: &str) -> Result<Option<AgentRecord>, String> {
+        Ok(self
+            .store()
+            .list(&self.load()?)?
+            .into_iter()
+            .find(|record| record.id == id))
+    }
+
+    pub fn save(&self, record: &AgentRecord) -> Result<(), String> {
+        self.store().save(&self.load()?, record)
+    }
+
+    pub fn has_workers(&self) -> bool {
+        !self.running.is_empty()
+    }
+
+    pub fn drain_workers(&mut self) {
+        self.running.retain(|_, running| {
+            if running
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.is_finished())
+            {
+                if let Some(thread) = running.thread.take() {
+                    let _ = thread.join();
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    pub fn invalidate(&mut self) {
+        self.refreshed = None;
+    }
+
     pub fn has_worker_capacity(&self) -> bool {
         self.records
             .values()
@@ -251,7 +343,7 @@ impl Manager {
     pub fn owns(&self, id: &str) -> bool {
         self.running.contains_key(id)
     }
-    pub fn load(&mut self) -> Result<PathBuf, String> {
+    pub fn load(&self) -> Result<PathBuf, String> {
         if let Some(root) = &self.root {
             return Ok(root.clone());
         }
@@ -265,40 +357,31 @@ impl Manager {
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
                 .map_err(|e| e.to_string())?;
         }
-        for entry in fs::read_dir(root.join("jobs"))
-            .map_err(|e| e.to_string())?
-            .flatten()
-        {
-            let Ok(bytes) = fs::read(entry.path().join("job.json")) else {
-                continue;
-            };
-            let Ok(mut record) = serde_json::from_slice::<AgentRecord>(&bytes) else {
-                continue;
-            };
-            if entry.file_name().to_str() != Some(&record.id) {
-                continue;
-            }
-            if active(&record.status)
+        let store = self.store();
+        for mut record in store.list(&root)? {
+            if store.host.is_none()
+                && active(&record.status)
                 && ensure_issue_available(&root, &record.owner, &record.request.key).is_ok()
-                && let Ok(_lease) = Lease::acquire(&root, &record.id, false)
+                && let Some(_lease) = Lease::try_acquire(&root, &record.id, false)?
             {
-                // Re-read after the lease check in case a worker just finished.
-                if let Ok(bytes) = fs::read(entry.path().join("job.json"))
-                    && let Ok(fresh) = serde_json::from_slice::<AgentRecord>(&bytes)
-                {
-                    record = fresh;
-                }
-                if !active(&record.status) {
-                    self.records.insert(record.id.clone(), record);
+                let Some(fresh) = store
+                    .list(&root)?
+                    .into_iter()
+                    .find(|fresh| fresh.id == record.id)
+                else {
                     continue;
+                };
+                record = fresh;
+                if active(&record.status) {
+                    record.status = "interrupted".into();
+                    record.message =
+                        "The previous editor stopped. Worktree retained; retry explicitly.".into();
+                    store.save(&root, &record)?;
                 }
-                record.status = "interrupted".into();
-                record.message =
-                    "The previous editor stopped. Worktree retained; retry explicitly.".into();
-                save(&root, &record)?;
             }
             self.records.insert(record.id.clone(), record);
         }
+        #[cfg(test)]
         self.load_deletions(&root);
         self.startup_issues = self
             .records
@@ -312,6 +395,7 @@ impl Manager {
         self.root = Some(root.clone());
         Ok(root)
     }
+    #[cfg(test)]
     fn load_deletions(&mut self, root: &Path) {
         let Ok(entries) = fs::read_dir(root.join("deletions")) else {
             return;
@@ -364,48 +448,40 @@ impl Manager {
             .refreshed
             .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
         {
-            self.records.retain(|id, record| {
-                if self.running.contains_key(id)
-                    || self.publishing.contains_key(id)
-                    || self.removing.contains_key(&issue_group(record))
-                {
-                    return true;
-                }
-                match fs::read(root.join("jobs").join(id).join("job.json")) {
-                    Ok(bytes) => {
-                        if let Ok(fresh) = serde_json::from_slice::<AgentRecord>(&bytes)
-                            && fresh.id == record.id
+            match self.store().list(&root) {
+                Ok(fresh) => {
+                    let mut records: BTreeMap<_, _> = fresh
+                        .into_iter()
+                        .map(|record| (record.id.clone(), record))
+                        .collect();
+                    for (id, record) in &self.records {
+                        if self.publishing.contains_key(id)
+                            || self.removing.contains_key(&issue_group(record))
                         {
-                            *record = fresh;
+                            records.insert(id.clone(), record.clone());
                         }
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
-                    Err(_) => (),
+                    self.records = records;
+                    #[cfg(test)]
+                    self.load_deletions(&root);
                 }
-                true
-            });
-            self.load_deletions(&root);
+                Err(error) => self.error = Some(error),
+            }
             self.refreshed = Some(Instant::now());
         }
         if let Some(events) = &self.events {
-            for record in events.try_iter() {
-                if root.join("jobs").join(&record.id).join("job.json").exists()
+            for mut record in events.try_iter() {
+                if record.container_worktree {
+                    record.worktree_runtime = self.runtime.clone();
+                }
+                if self.records.contains_key(&record.id)
                     && ensure_issue_available(&root, &record.owner, &record.request.key).is_ok()
                 {
                     self.records.insert(record.id.clone(), record);
                 }
             }
         }
-        self.running.retain(|_, running| {
-            if running.thread.as_ref().is_some_and(|t| t.is_finished()) {
-                if let Some(thread) = running.thread.take() {
-                    let _ = thread.join();
-                }
-                false
-            } else {
-                true
-            }
-        });
+        self.drain_workers();
         self.poll_startup_prune();
     }
     fn poll_startup_prune(&mut self) {
@@ -481,13 +557,15 @@ impl Manager {
             };
         let id = services::job_id(&owner, &request.key);
         ensure_issue_available(&root, &owner, &request.key)?;
-        let job_file = root.join("jobs").join(&id).join("job.json");
-        if !job_file.try_exists().map_err(|error| error.to_string())? {
+        if let Some(record) = self.read(&id)? {
+            self.records.insert(id.clone(), record);
+        } else {
             self.records.remove(&id);
         }
         if let Some(record) = self.records.get(&id)
             && (!request.retry
                 || active(&record.status)
+                || record.status == "deleting"
                 || (matches!(record.status.as_str(), "planned" | "merged")
                     || (record.status == "published"
                         && request.metadata["repair"].as_bool() != Some(true))))
@@ -496,14 +574,13 @@ impl Manager {
         }
         let lease = Lease::acquire(&root, &id, false)?;
         ensure_issue_available(&root, &owner, &request.key)?;
-        match fs::read(&job_file) {
-            Ok(bytes) => {
-                let fresh: AgentRecord =
-                    serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        match self.read(&id)? {
+            Some(fresh) => {
                 if matches!(fresh.status.as_str(), "planned" | "merged")
                     || (fresh.status == "published"
                         && request.metadata["repair"].as_bool() != Some(true))
                     || active(&fresh.status)
+                    || fresh.status == "deleting"
                     || !request.retry
                 {
                     self.records.insert(id.clone(), fresh.clone());
@@ -554,7 +631,7 @@ impl Manager {
                 workspace = fresh.workspace.clone();
                 self.records.insert(id.clone(), fresh);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            None => {
                 self.records.remove(&id);
                 if request.retry {
                     return Err("The job no longer exists".into());
@@ -563,10 +640,16 @@ impl Manager {
                     return Err("An untracked worktree already exists for this issue; inspect it before starting again".into());
                 }
             }
-            Err(error) => return Err(error.to_string()),
         }
         let limit = self.environment.max_parallel_tasks.map_or(1, |n| n.get());
-        let worker_slot = reserve_worker(&root, limit)?;
+        let worker_slot = reserve_worker(
+            if self.environment.root.as_os_str().is_empty() {
+                &root
+            } else {
+                &self.environment.root
+            },
+            limit,
+        )?;
         let workspace = workspace.canonicalize().map_err(|e| e.to_string())?;
         let previous_session = self.records.get(&id).and_then(|r| r.session_id.clone());
         let session_history = self
@@ -640,6 +723,14 @@ impl Manager {
                 .records
                 .get(&id)
                 .and_then(|r| r.worktree_runtime.clone()),
+            container_worktree: self
+                .records
+                .get(&id)
+                .is_some_and(|record| record.container_worktree),
+            session_in_container: self
+                .records
+                .get(&id)
+                .and_then(|record| record.session_in_container),
             request,
             status: "preparing".into(),
             message: if planning {
@@ -666,7 +757,7 @@ impl Manager {
             pr_url: previous_pr,
             tree_fingerprint: None,
         };
-        save(&root, &record)?;
+        self.save(&record)?;
         eprintln!(
             "INFO Job {} preparing {} with {}",
             record.request.key,
@@ -691,12 +782,19 @@ impl Manager {
             .map(|h| h.state.clone())
             .unwrap_or_default();
         let job_root = root.clone();
+        let store = JobStore {
+            host: host.clone(),
+            worker_generation: host.as_ref().map(Host::generation),
+        };
         let thread = thread::Builder::new().spawn(move || {
             let root = job_root;
             let update = |record: &AgentRecord| {
-                let _ = save(&root, record);
+                store
+                    .save(&root, record)
+                    .map_err(|error| format!("Could not save job {}: {error}", record.id))?;
                 let _ = sender.send(record.clone());
                 ctx.request_repaint();
+                Ok(())
             };
             let result = run(
                 &root,
@@ -705,7 +803,7 @@ impl Manager {
                 &cancelled,
                 &update,
                 host.as_ref(),
-                settings,
+                (settings, &store),
             );
             if let Err(error) = result {
                 if job.request.metadata["rebase_repair_pending"] == true
@@ -760,7 +858,11 @@ impl Manager {
                     job.request.key, job.status
                 ),
             }
-            let _ = save(&root, &job);
+            if let Err(error) = store.save(&root, &job) {
+                eprintln!("ERROR Cannot save job {}: {error}", job.id);
+                job.status = "blocked".into();
+                job.message = format!("Could not save final job state: {error}");
+            }
             drop(lease);
             drop(worker_slot);
             let _ = sender.send(job);
@@ -772,7 +874,7 @@ impl Manager {
                 let mut record = record;
                 record.status = "blocked".into();
                 record.message = format!("Cannot start worker thread: {error}");
-                save(&root, &record)?;
+                self.save(&record)?;
                 self.records.insert(id, record.clone());
                 return Ok(record);
             }
@@ -852,12 +954,13 @@ impl Manager {
             Some(Lease::acquire(&root, id, false)?)
         };
         ensure_issue_available(&root, owner, &existing.request.key)?;
-        let bytes = fs::read(root.join("jobs").join(id).join("job.json"))
-            .map_err(|error| format!("Cannot read agent job: {error}"))?;
-        let mut record: AgentRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let mut record = self.read(id)?.ok_or("Unknown agent job")?;
+        if record.container_worktree && record.worktree_runtime.is_none() {
+            return Err("Attach a Dev Container to use the retained container worktree".into());
+        }
         if record.status != existing.status
             || active(&record.status)
-            || matches!(record.status.as_str(), "planned" | "merged")
+            || matches!(record.status.as_str(), "planned" | "merged" | "deleting")
         {
             return Err("Another editor has already claimed or published this job".into());
         }
@@ -984,7 +1087,7 @@ impl Manager {
         record.pr_url = pr_url;
         record.failure = None;
         record.failure = record_failure(&record);
-        save(&root, &record)?;
+        self.save(&record)?;
         eprintln!("INFO Job {} status: {}", record.request.key, record.status);
         if matches!(record.status.as_str(), "publishing" | "merging") {
             if let Some(lease) = lease {
@@ -1007,6 +1110,9 @@ impl Manager {
             .get(id)
             .filter(|r| r.owner == owner)
             .ok_or("Unknown agent job")?;
+        if record.container_worktree && record.worktree_runtime.is_none() {
+            return Err("Attach a Dev Container to use the retained container worktree".into());
+        }
         if !matches!(
             record.status.as_str(),
             "completed" | "publishing" | "merging"
@@ -1132,17 +1238,37 @@ impl SharedSession<'_> {
         cancel: &AtomicBool,
         started: Instant,
     ) -> Result<String, String> {
-        let reply = self.host.request(self.service(command));
-        loop {
-            check_session_deadline(cancel, started)?;
-            match reply.recv_timeout(Duration::from_millis(100)) {
-                Ok(reply) if reply.ok => return Ok(reply.output),
-                Ok(reply) => return Err(reply.output),
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("Shared harness connection closed".into());
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => (),
+        let retry_context = matches!(command, AgentSessionCommand::Reserve);
+        wait_for_host(
+            self.host,
+            self.service(command),
+            cancel,
+            started,
+            retry_context,
+        )
+    }
+}
+
+// A worker can keep using a reservation after a switch. Context-dependent
+// preparation waits for the source workspace when it has not obtained one yet.
+fn wait_for_host(
+    host: &Host,
+    service: Service,
+    cancel: &AtomicBool,
+    started: Instant,
+    retry_context: bool,
+) -> Result<String, String> {
+    let mut reply = host.request(service.clone());
+    loop {
+        check_session_deadline(cancel, started)?;
+        match reply.recv_timeout(Duration::from_millis(100)) {
+            Ok(response) if retry_context && response.code == "context" => {
+                thread::sleep(Duration::from_millis(250));
+                reply = host.request(service.clone());
             }
+            Ok(response) => return response.result(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Host service closed".into()),
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
         }
     }
 }
@@ -1159,7 +1285,7 @@ impl Drop for SharedSession<'_> {
 fn cancel_shared(
     session: &mut SharedSession<'_>,
     record: &mut AgentRecord,
-    update: &impl Fn(&AgentRecord),
+    update: &impl Fn(&AgentRecord) -> Result<(), String>,
 ) {
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut command = AgentSessionCommand::Cancel;
@@ -1175,7 +1301,7 @@ fn cancel_shared(
         for event in reply.events {
             if let Some(thread) = event.session_id {
                 record.remember_session(thread);
-                update(record);
+                let _ = update(record);
             }
         }
         if reply.finished.is_some() {
@@ -1381,7 +1507,11 @@ fn check_shared_metadata(runtime: &Runtime, host_common: &Path) -> Result<PathBu
     Ok(container_common)
 }
 
-fn prepare_publication_rebase(root: &Path, record: &mut AgentRecord) -> Result<(), String> {
+fn prepare_publication_rebase(
+    root: &Path,
+    record: &mut AgentRecord,
+    store: &JobStore,
+) -> Result<(), String> {
     let conflict = rebase_conflict(record)?;
     let worktree = record.worktree.clone();
     let runtime = record.worktree_runtime.clone().map(Runtime::from);
@@ -1402,7 +1532,7 @@ fn prepare_publication_rebase(root: &Path, record: &mut AgentRecord) -> Result<(
             return Err("The worktree changed before conflict resolution".into());
         }
         record.request.metadata["rebase_repair_started"] = serde_json::json!(true);
-        save(root, record)?;
+        store.save(root, record)?;
         let mut args = vec!["-c", "rebase.updateRefs=false", "rebase", "--no-autostash"];
         if record.request.metadata["starter_sha"].is_string() {
             args.extend(["--no-keep-empty", "--force-rebase"]);
@@ -1426,9 +1556,9 @@ fn run(
     record: &mut AgentRecord,
     (manifest, executable): (&Manifest, &Path),
     cancel: &AtomicBool,
-    update: &impl Fn(&AgentRecord),
+    update: &impl Fn(&AgentRecord) -> Result<(), String>,
     host: Option<&Host>,
-    settings: serde_json::Value,
+    (settings, store): (serde_json::Value, &JobStore),
 ) -> Result<(), String> {
     if cancel.load(Ordering::SeqCst) {
         return Err("Cancelled".into());
@@ -1465,19 +1595,14 @@ fn run(
         || record.request.metadata["auto_resume_attempt"].is_u64())
     .then(|| record.session_id.clone())
     .flatten();
-    let runtime_file = root
-        .join("jobs")
-        .join(&record.id)
-        .join("session-runtime.json");
-    if shared.is_some() && record.session_ids().next().is_some() {
-        let saved: Option<Runtime> = match fs::read(&runtime_file) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string())?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.to_string()),
-        };
-        if saved != runtime {
-            return Err("Reconnect the original host workspace or Dev Container to resume the retained session".into());
-        }
+    if record.session_ids().next().is_some()
+        && record
+            .session_in_container
+            .is_some_and(|container| container != runtime.is_some())
+    {
+        return Err(
+            "Attach the required execution environment to resume the retained session".into(),
+        );
     }
     let branch = record.request.branch.clone();
     let rebase_repair = record.request.metadata["rebase_repair_pending"] == true;
@@ -1499,11 +1624,23 @@ fn run(
             &record.workspace,
             &["check-ref-format", "--branch", &branch],
         )?;
-        let saved_runtime = record.worktree_runtime.clone().map(Runtime::from);
-        if saved_runtime.is_some() && saved_runtime != runtime {
-            return Err(
-                "Reconnect the original Dev Container and runtime user before retrying".into(),
-            );
+        if record.container_worktree && runtime.is_none() {
+            return Err("Attach a Dev Container to use the retained container worktree".into());
+        }
+        let saved_runtime = record.container_worktree;
+        if saved_runtime
+            && let Some(runtime) = &runtime
+            && !record.worktree.as_os_str().is_empty()
+            && services::container_worktree_path(
+                runtime,
+                &services::container_checkout_id(root, &record.id)?,
+            )? != record.worktree
+            && services::container_worktree_path(runtime, &record.id)? != record.worktree
+        {
+            return Err("The attached Dev Container has a different worktree path".into());
+        }
+        if saved_runtime {
+            record.worktree_runtime = runtime.as_ref().map(Into::into);
         }
         if record.worktree_runtime.is_none()
             && (record.worktree.is_symlink()
@@ -1516,10 +1653,10 @@ fn run(
             if runtime.host_workspace != record.workspace {
                 return Err("The Dev Container does not belong to the job repository".into());
             }
-            if record.worktree.as_os_str().is_empty() && saved_runtime.is_none() {
+            if record.worktree.as_os_str().is_empty() && !saved_runtime {
                 record.worktree_runtime = Some(runtime.into());
-                save(root, record)?;
-                update(record);
+                record.container_worktree = true;
+                update(record)?;
             }
             let common = git(
                 &record.workspace,
@@ -1527,7 +1664,8 @@ fn run(
             )?;
             let container_common = check_shared_metadata(runtime, Path::new(&common))?;
             if record.worktree.as_os_str().is_empty() {
-                let target = services::container_worktree_path(runtime, &record.id)?;
+                let checkout = services::container_checkout_id(root, &record.id)?;
+                let target = services::container_worktree_path(runtime, &checkout)?;
                 if services::container_worktree_exists(runtime, &target, true)? {
                     return Err(
                         "An untracked container worktree already exists for this issue".into(),
@@ -1535,9 +1673,8 @@ fn run(
                 }
                 check_container_registration(runtime, &target, false)?;
                 record.worktree = target;
-                save(root, record)?;
-                update(record);
-            } else if saved_runtime.is_some() {
+                update(record)?;
+            } else if saved_runtime {
                 exists = services::container_worktree_exists(runtime, &record.worktree, true)?;
                 check_container_registration(runtime, &record.worktree, exists)?;
                 if exists {
@@ -1566,8 +1703,7 @@ fn run(
                     return Err("An untracked worktree already exists for this issue".into());
                 }
                 record.worktree = path;
-                save(root, record)?;
-                update(record);
+                update(record)?;
             }
             exists = record
                 .worktree
@@ -1586,40 +1722,30 @@ fn run(
                     "Reconnect the original worktree to resolve the rebase conflicts".into(),
                 );
             }
-            prepare_publication_rebase(root, record)?;
+            prepare_publication_rebase(root, record, store)?;
             break 'prepare;
         }
         if record.request.metadata["draft_marker"].is_string()
             && record.request.metadata["published_head"].is_null()
             && record.request.metadata["repair"] != true
         {
-            let reply =
-                host.ok_or("Host service unavailable")?
-                    .request(Service::PrepareGithubDraft {
-                        workspace: record.workspace.clone(),
-                        request: record.request.clone(),
-                    });
-            let identity: serde_json::Value = loop {
-                if cancel.load(Ordering::SeqCst) {
-                    return Err("Cancelled".into());
-                }
-                match reply.recv_timeout(Duration::from_millis(25)) {
-                    Ok(reply) => {
-                        break serde_json::from_str(&reply.result()?)
-                            .map_err(|error| error.to_string())?;
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => (),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        return Err("Host service closed".into());
-                    }
-                }
-            };
+            let output = wait_for_host(
+                host.ok_or("Host service unavailable")?,
+                Service::PrepareGithubDraft {
+                    workspace: record.workspace.clone(),
+                    request: record.request.clone(),
+                },
+                cancel,
+                started,
+                true,
+            )?;
+            let identity: serde_json::Value =
+                serde_json::from_str(&output).map_err(|error| error.to_string())?;
             for key in ["starter_sha", "pr_number", "pr_node_id", "pr_url"] {
                 record.request.metadata[key] = identity[key].clone();
             }
             record.pr_url = identity["pr_url"].as_str().map(str::to_owned);
-            save(root, record)?;
-            update(record);
+            update(record)?;
         }
         if let Some(base) = record.request.metadata["base"].as_str() {
             let owner = if record.owner == "local-issues" {
@@ -1750,7 +1876,7 @@ fn run(
                 return Err(error);
             }
             record.request.metadata["repair_prepared"] = serde_json::json!(true);
-            update(record);
+            update(record)?;
         }
     }
     let working_directory = if planning {
@@ -1814,7 +1940,7 @@ fn run(
         );
     }
     record.usage_attempts.push(Default::default());
-    update(record);
+    update(record)?;
     if let Some(session) = shared.as_mut() {
         let (cwd, skill_text) = if let Some(runtime) = &runtime {
             input.writable_roots = input
@@ -1831,12 +1957,8 @@ fn run(
         } else {
             (working_directory.clone(), None)
         };
-        let mut runtime_state = tempfile::NamedTempFile::new_in(runtime_file.parent().unwrap())
-            .map_err(|error| error.to_string())?;
-        serde_json::to_writer(&mut runtime_state, &runtime).map_err(|error| error.to_string())?;
-        runtime_state
-            .persist(&runtime_file)
-            .map_err(|error| error.to_string())?;
+        record.session_in_container = Some(runtime.is_some());
+        store.save(root, record)?;
         if let Err(error) = session.call(
             AgentSessionCommand::Start {
                 cwd,
@@ -1859,8 +1981,8 @@ fn run(
             "Coding and testing in isolated worktree"
         }
         .into();
-        update(record);
         let result = (|| {
+            update(record)?;
             loop {
                 let reply: AgentSessionUpdate = serde_json::from_str(&session.call(
                     AgentSessionCommand::Poll,
@@ -1870,7 +1992,7 @@ fn run(
                 .map_err(|error| error.to_string())?;
                 for event in reply.events {
                     apply_worker_event(record, event)?;
-                    update(record);
+                    update(record)?;
                 }
                 if let Some(result) = reply.finished {
                     session.finished = true;
@@ -1921,12 +2043,12 @@ fn run(
         "Coding and testing in isolated worktree"
     }
     .into();
-    update(record);
+    update(record)?;
     let started = Instant::now();
     loop {
         for event in events.try_iter() {
             apply_worker_event(record, event)?;
-            update(record);
+            update(record)?;
         }
         if cancel.load(Ordering::SeqCst) || started.elapsed() > Duration::from_secs(3600) {
             #[cfg(unix)]
@@ -1990,6 +2112,7 @@ fn fetch(
         loop {
             if !cancelling && cancel.load(Ordering::SeqCst) {
                 host.request(Service::CancelAgentFetch {
+                    workspace: Some(job.workspace.clone()),
                     job_id: Some(job.id.clone()),
                 });
                 cancelling = true;

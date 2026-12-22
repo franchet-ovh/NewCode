@@ -15,6 +15,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 #[derive(Default)]
 struct App {
     jobs: jobs::Manager,
+    other_jobs: BTreeMap<std::path::PathBuf, jobs::Manager>,
     queue: queue::Queue,
     gitlab_queue: queue::Queue,
     local_queue: queue::Queue,
@@ -118,9 +119,27 @@ fn job_row(
 
 impl App {
     fn environment(&mut self, environment: AgentEnvironment) -> Result<(), String> {
-        if self.jobs.root.as_ref() != Some(&environment.root) {
-            self.jobs.load_from(environment.root.clone())?;
-            eprintln!("INFO Loaded {} agent jobs", self.jobs.records.len());
+        let root = environment.workspace_root.clone();
+        #[cfg(test)]
+        let root = root.or_else(|| self.host.is_none().then(|| environment.root.clone()));
+        if self.jobs.root != root {
+            if let Some(previous) = self.jobs.root.clone() {
+                self.other_jobs
+                    .insert(previous, std::mem::take(&mut self.jobs));
+            }
+            if let Some(root) = root {
+                self.jobs = self.other_jobs.remove(&root).unwrap_or_default();
+                self.jobs.host = self.host.clone();
+                if self.jobs.root.is_none() {
+                    self.jobs.load_from(root)?;
+                } else {
+                    self.jobs.invalidate();
+                }
+                eprintln!("INFO Loaded {} agent jobs", self.jobs.records.len());
+            }
+        }
+        if self.jobs.root.is_none() && self.context.workspace.is_some() {
+            return Err("Workspace job storage requires an updated editor host".into());
         }
         if self.jobs.environment.selected != environment.selected {
             eprintln!("INFO Configured harness: {}", environment.selected);
@@ -151,6 +170,7 @@ impl App {
             self.local_recovery = None;
             self.recovery.clear();
         }
+        self.jobs.runtime = self.context.runtime.clone();
         self.jobs.environment = environment;
         Ok(())
     }
@@ -254,11 +274,7 @@ impl App {
         let root = self.jobs.load()?;
         let _lease = Lease::acquire(&root, &expected.id, false)?;
         jobs::ensure_issue_available(&root, &expected.owner, &expected.request.key)?;
-        let mut record: AgentRecord = serde_json::from_slice(
-            &std::fs::read(root.join("jobs").join(&expected.id).join("job.json"))
-                .map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
+        let mut record = self.jobs.read(&expected.id)?.ok_or("Unknown agent job")?;
         if !recovery::same_attempt(expected, &record)
             || !matches!(
                 record.status.as_str(),
@@ -286,7 +302,7 @@ impl App {
         }
         record.diagnostic = None;
         record.failure = None;
-        jobs::save(&root, &record)?;
+        self.jobs.save(&record)?;
         self.jobs.records.insert(record.id.clone(), record);
         Ok(())
     }
@@ -475,7 +491,14 @@ impl Panel for App {
         self.host = Some(host);
     }
     fn context(&mut self, context: focus_addon_sdk::Context, _ctx: &egui::Context) {
+        if let Some(root) = self.jobs.root.clone() {
+            self.other_jobs.insert(root, std::mem::take(&mut self.jobs));
+        }
         self.context = context;
+        self.error = None;
+        self.pending_remove = None;
+        self.notes.clear();
+        self.local_delivered.clear();
         self.local_results.clear();
         self.review_sync = None;
         self.local_recovery = None;
@@ -613,6 +636,10 @@ impl Panel for App {
             .unwrap_or_else(|e| ServiceReply::error("agent", e))
     }
     fn tick(&mut self, ctx: &egui::Context) {
+        self.other_jobs.retain(|_, jobs| {
+            jobs.drain_workers();
+            jobs.has_workers()
+        });
         self.jobs.poll();
         if let Some(workspace) = self.context.workspace.clone()
             && let Some(host) = self.host.clone()
@@ -782,7 +809,7 @@ impl Panel for App {
                             self.context.runtime.as_ref() == Some(runtime)
                                 && !record.worktree.as_os_str().is_empty()
                         } else {
-                            record.worktree.is_dir()
+                            !record.container_worktree && record.worktree.is_dir()
                         };
                         if ui.add_enabled(!deleting && record.status != "deleting" && can_open, egui::Button::new("Open worktree")).clicked()
                             && let Some(host) = &self.host

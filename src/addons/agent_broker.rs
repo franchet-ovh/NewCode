@@ -1,10 +1,11 @@
 //! Routing only. Agent state, orchestration, and publication leases belong to the addon.
 mod removal;
+pub(super) mod store;
 use super::*;
 use focus_addon_sdk::{
     AgentCall, AgentEnvironment, AgentGitContext, AgentHarness, AgentTaskSummary,
 };
-pub(super) use removal::{delete_issue, remove_published};
+pub(super) use removal::{delete_workspace_issue, remove_workspace_job};
 use std::time::Instant;
 
 const TASK_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -12,8 +13,9 @@ const TASK_POLL_INTERVAL: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub(super) struct Broker {
     next: u64,
+    job_scopes: BTreeMap<(u64, u64), (PathBuf, Option<focus_addon_sdk::Runtime>)>,
     session_next: u64,
-    sessions: BTreeMap<(u64, String), (String, u64)>,
+    sessions: BTreeMap<(u64, PathBuf, String), (String, u64)>,
     session_pending: BTreeMap<u64, SessionCall>,
     parked: BTreeMap<u64, (String, Process)>,
     pending: BTreeMap<u64, Pending>,
@@ -34,6 +36,7 @@ struct TaskPoll {
     summary: Option<AgentTaskSummary>,
 }
 pub(super) struct AgentFetch {
+    pub workspace: PathBuf,
     pub job_id: Option<String>,
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -74,6 +77,15 @@ impl Broker {
 impl Addons {
     pub(super) fn route_issue_queue(&mut self, task: Task, ctx: &egui::Context) {
         let provider = task.call.service.issue_provider().unwrap();
+        if let Service::PrepareGithubDraft { workspace, .. } = &task.call.service
+            && self.context.workspace.as_ref() != Some(workspace)
+        {
+            self.respond(
+                task,
+                ServiceReply::error("context", "Open the job workspace to prepare the draft"),
+            );
+            return;
+        }
         let result = (|| {
             if task.addon != "agents"
                 || !self.entries.iter().any(|entry| {
@@ -87,17 +99,6 @@ impl Addons {
             }
             if self.context.workspace.is_none() {
                 return Err("Open a workspace first".into());
-            }
-            if let Service::PrepareGithubDraft { workspace, .. } = &task.call.service
-                && self
-                    .context
-                    .workspace
-                    .as_ref()
-                    .and_then(|path| path.canonicalize().ok())
-                    .as_ref()
-                    != Some(workspace)
-            {
-                return Err("Open the original job workspace to prepare the draft".into());
             }
             let source = self
                 .entries
@@ -221,17 +222,20 @@ impl Addons {
 
     pub(super) fn route_agent_session(&mut self, task: Task, ctx: &egui::Context) {
         use focus_addon_sdk::AgentSessionCommand::{CheckRecovery, Release, Reserve};
+        if let Service::AgentSession {
+            workspace,
+            command: Reserve,
+            ..
+        } = &task.call.service
+            && self.context.workspace.as_ref() != Some(workspace)
+        {
+            self.respond(
+                task,
+                ServiceReply::error("context", "Open the job workspace to reserve its harness"),
+            );
+            return;
+        }
         let result = (|| {
-            if task.addon != "agents"
-                || !self.entries.iter().any(|entry| {
-                    entry.manifest.id == "agents"
-                        && entry.incarnation == task.process_generation
-                        && entry.enabled
-                        && entry.process.is_some()
-                })
-            {
-                return Err("Shared harness sessions are restricted to Agents".to_owned());
-            }
             let Service::AgentSession {
                 assistant,
                 workspace,
@@ -241,7 +245,17 @@ impl Addons {
             else {
                 unreachable!()
             };
-            let key = (task.process_generation, job.clone());
+            if task.addon != "agents"
+                || !self.entries.iter().any(|entry| {
+                    entry.manifest.id == "agents"
+                        && entry.incarnation == task.process_generation
+                        && (entry.enabled || !matches!(command, Reserve | CheckRecovery { .. }))
+                        && entry.process.is_some()
+                })
+            {
+                return Err("Shared harness sessions are restricted to Agents".to_owned());
+            }
+            let key = (task.process_generation, workspace.clone(), job.clone());
             let mut reservation = None;
             let (incarnation, process) = if matches!(command, CheckRecovery { .. }) {
                 if self
@@ -271,16 +285,6 @@ impl Addons {
                     .ok_or("Enable the recorded harness in Addons first")?;
                 (entry.incarnation, entry.process.as_ref())
             } else if matches!(command, Reserve) {
-                if self
-                    .context
-                    .workspace
-                    .as_deref()
-                    .and_then(|path| path.canonicalize().ok())
-                    .as_ref()
-                    != Some(workspace)
-                {
-                    return Err("Open the job's original workspace and reconnect its harness before retrying".into());
-                }
                 if self.agent_broker.sessions.contains_key(&key) {
                     return Err("The job already owns a harness session".into());
                 }
@@ -383,21 +387,25 @@ impl Addons {
             .clone()
             .and_then(|value| serde_json::from_value::<ServiceReply>(value).ok())
             .unwrap_or_else(|| ServiceReply::error("agent", "Invalid harness response"));
-        if let Service::AgentSession { job, .. } = &call.pending.task.call.service {
+        if let Service::AgentSession { workspace, job, .. } = &call.pending.task.call.service {
             if reply.ok {
                 if let Some(runtime) = call.reservation {
                     reply = ServiceReply::success(runtime);
                 } else if serde_json::from_str::<focus_addon_sdk::AgentSessionUpdate>(&reply.output)
                     .is_ok_and(|update| update.finished.is_some())
                 {
-                    self.agent_broker
-                        .sessions
-                        .remove(&(call.pending.task.process_generation, job.clone()));
+                    self.agent_broker.sessions.remove(&(
+                        call.pending.task.process_generation,
+                        workspace.clone(),
+                        job.clone(),
+                    ));
                 }
             } else if call.reservation.is_some() {
-                self.agent_broker
-                    .sessions
-                    .remove(&(call.pending.task.process_generation, job.clone()));
+                self.agent_broker.sessions.remove(&(
+                    call.pending.task.process_generation,
+                    workspace.clone(),
+                    job.clone(),
+                ));
             }
         }
         if matches!(
@@ -418,11 +426,11 @@ impl Addons {
         let owner = self
             .entries
             .iter()
-            .find(|entry| entry.manifest.id == "agents" && entry.enabled && entry.process.is_some())
+            .find(|entry| entry.manifest.id == "agents" && entry.process.is_some())
             .map(|entry| entry.incarnation);
         self.agent_broker
             .sessions
-            .retain(|(source, job), (target, incarnation)| {
+            .retain(|(source, _, job), (target, incarnation)| {
                 if Some(*source) == owner {
                     return true;
                 }
@@ -523,11 +531,13 @@ impl Addons {
             let call = self.agent_broker.session_pending.remove(&id).unwrap();
             let pending = call.pending;
             if call.reservation.is_some()
-                && let Service::AgentSession { job, .. } = &pending.task.call.service
+                && let Service::AgentSession { workspace, job, .. } = &pending.task.call.service
             {
-                self.agent_broker
-                    .sessions
-                    .remove(&(pending.task.process_generation, job.clone()));
+                self.agent_broker.sessions.remove(&(
+                    pending.task.process_generation,
+                    workspace.clone(),
+                    job.clone(),
+                ));
             }
             self.respond(
                 pending.task,
@@ -645,7 +655,13 @@ impl Addons {
 
     fn agent_environment(&self) -> Result<AgentEnvironment, String> {
         Ok(AgentEnvironment {
-            root: crate::app_paths::agents().map_err(|e| e.to_string())?,
+            root: crate::app_paths::agents().map_err(|error| error.to_string())?,
+            workspace_root: self.context.workspace.as_ref().and_then(|_| {
+                self.storage_root
+                    .as_ref()
+                    .filter(|_| self.empty_storage.is_none())
+                    .map(|directory| directory.join("agents"))
+            }),
             max_parallel_tasks: self.max_parallel_agent_tasks(),
             selected: self
                 .entries
@@ -1016,3 +1032,94 @@ impl Addons {
 
 #[cfg(test)]
 mod tests;
+
+impl Addons {
+    pub(super) fn workspace_agent_jobs(&mut self, task: Task, ctx: &egui::Context) {
+        use focus_addon_sdk::AgentJobOperation;
+        let Service::AgentJobs { operation } = &task.call.service else {
+            return;
+        };
+        let permitted = task.addon == "agents"
+            && self.entries.iter().any(|entry| {
+                entry.manifest.id == "agents"
+                    && entry.incarnation == task.process_generation
+                    && entry.process.is_some()
+            });
+        if !permitted {
+            self.respond(
+                task,
+                ServiceReply::error("scope", "Workspace jobs are restricted to Agents"),
+            );
+            return;
+        }
+        if task.call.generation == self.context.generation
+            && let Some(workspace) = &self.context.workspace
+        {
+            self.agent_broker.job_scopes.insert(
+                (task.process_generation, self.context.generation),
+                (workspace.clone(), self.context.runtime.clone()),
+            );
+        }
+        let scope = match operation {
+            AgentJobOperation::Save {
+                worker_generation: Some(origin),
+                ..
+            } => *origin,
+            _ => task.call.generation,
+        };
+        let Some((workspace, runtime)) = self
+            .agent_broker
+            .job_scopes
+            .get(&(task.process_generation, scope))
+            .cloned()
+        else {
+            self.respond(
+                task,
+                ServiceReply::error("context", "Open the job workspace first"),
+            );
+            return;
+        };
+        *self.host_tasks.entry(task.addon.clone()).or_default() += 1;
+        let operation = operation.clone();
+        let tx = self.tx.clone();
+        let generation = self.generation.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let check_scope = || {
+                    if !task.background() && generation.load(Ordering::SeqCst) != scope {
+                        return Err("Workspace changed".into());
+                    }
+                    Ok(())
+                };
+                check_scope()?;
+                let store = store::Store::new(&workspace, runtime)?;
+                match operation {
+                    AgentJobOperation::List => {
+                        serde_json::to_string(&store.refresh()?).map_err(|error| error.to_string())
+                    }
+                    AgentJobOperation::Save {
+                        record,
+                        worker_generation,
+                    } => {
+                        if worker_generation.is_some() {
+                            store.save_worker(&record)?;
+                        } else {
+                            store.save_current(&record, check_scope)?;
+                        }
+                        Ok("Saved".into())
+                    }
+                }
+            })();
+            let reply = result
+                .map(ServiceReply::success)
+                .unwrap_or_else(|error| ServiceReply::error("agent", error));
+            let _ = tx.send(Completion {
+                task,
+                reply,
+                changed: false,
+            });
+            ctx.request_repaint();
+        });
+    }
+}

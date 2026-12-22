@@ -1,9 +1,10 @@
 use super::*;
 #[test]
-fn calls_use_current_generation_and_match_responses_by_id() {
+fn calls_keep_the_generation_at_submission_and_match_responses_by_id() {
     let mut bridge = Bridge::new();
-    let response = bridge.host.request(Service::Agents);
     bridge.generation(7);
+    let response = bridge.host.request(Service::Agents);
+    bridge.generation(8);
     let mut output = Vec::new();
     bridge.flush(&mut output).unwrap();
     let message = focus_addon_sdk::read_message(&mut std::io::Cursor::new(output))

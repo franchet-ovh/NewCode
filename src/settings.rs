@@ -35,6 +35,10 @@ pub(crate) struct Settings {
     pub(crate) right_command: String,
     pub(crate) addon_enabled: std::collections::BTreeMap<String, bool>,
     pub(crate) selected_right_addon: Option<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) agent_jobs: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) agent_deletions: std::collections::BTreeMap<String, Vec<String>>,
     pub(crate) addon_state: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
@@ -55,6 +59,8 @@ impl Default for Settings {
             right_command: String::new(),
             addon_enabled: Default::default(),
             selected_right_addon: None,
+            agent_jobs: Default::default(),
+            agent_deletions: Default::default(),
             addon_state: Default::default(),
         }
     }
@@ -93,6 +99,45 @@ fn load_workspace_file(
 }
 
 pub(crate) fn write_workspace(path: &std::path::Path, settings: &Settings) -> Result<(), String> {
+    let _lock = workspace_lock(path)?;
+    let mut settings = settings.clone();
+    if let Some(saved) = read_workspace_definition::<Settings>(path)? {
+        settings.agent_jobs = saved.agent_jobs;
+        settings.agent_deletions = saved.agent_deletions;
+    }
+    write_workspace_definition(path, &settings)
+}
+
+pub(crate) fn workspace_lock(path: &std::path::Path) -> Result<std::fs::File, String> {
+    let parent = path.parent().ok_or("Missing settings directory")?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(parent.join(".settings.lock"))
+        .map_err(|error| error.to_string())?;
+    lock.lock().map_err(|error| error.to_string())?;
+    Ok(lock)
+}
+
+pub(crate) fn read_workspace_definition<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+) -> Result<Option<T>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str(&text)
+            .map(Some)
+            .map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub(crate) fn write_workspace_definition(
+    path: &std::path::Path,
+    settings: &impl Serialize,
+) -> Result<(), String> {
     use std::io::Write;
     let parent = path.parent().ok_or("Missing settings directory")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;

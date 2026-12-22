@@ -15,36 +15,96 @@ use std::{
     sync::Arc,
 };
 
-type Harnesses = BTreeMap<String, (PathBuf, Option<Arc<packages::Binding>>)>;
+use super::store::Store;
 
-pub(in crate::addons) fn remove_published(
+type Harnesses = BTreeMap<String, (PathBuf, Option<Arc<packages::Binding>>, Value)>;
+
+#[cfg(test)]
+fn remove_published(root: &Path, id: &str, workspace: Option<&Path>) -> Result<(), String> {
+    remove_published_with(root, id, workspace, None)
+}
+
+pub(in crate::addons) fn remove_workspace_job(store: &Store, id: &str) -> Result<(), String> {
+    store.refresh()?;
+    remove_published_with(&store.root, id, Some(&store.workspace), Some(store))
+}
+
+fn remove_published_with(
     root: &Path,
     id: &str,
     workspace: Option<&Path>,
+    store: Option<&Store>,
 ) -> Result<(), String> {
     let _lease = Lease::acquire(root, id, false)?;
     let directory = root.join("jobs").join(id);
-    let record = read_record(&directory)?.ok_or("Unknown agent job")?;
+    let record = read_record(root, id, store)?.ok_or("Unknown agent job")?;
     if record.id != id || record.status != "published" {
         return Err("Only published jobs can be removed".into());
     }
-    if issue_deletion(root, &record.owner, &record.request.key).exists() {
+    let group = job_id(&record.owner, issue_key(&record.owner, &record.request.key));
+    let deleting = if let Some(store) = store {
+        store.deletion(&group)?.is_some()
+    } else {
+        issue_deletion(root, &record.owner, &record.request.key).exists()
+    };
+    if deleting {
         return Err("Issue deletion is pending in Agents".into());
     }
     Worktree::prepare(root, &record, workspace)?.remove(false)?;
-    fs::remove_dir_all(directory).map_err(|error| error.to_string())
+    remove_artifacts(&directory)?;
+    if let Some(store) = store {
+        store.remove(&[id.into()], None)?;
+    }
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(in crate::addons) fn delete_issue(
+#[cfg(test)]
+fn delete_issue(
     root: &Path,
     id: &str,
     group: &str,
     workspace: Option<&Path>,
-    attached_runtime: Option<&Runtime>,
     harnesses: &Harnesses,
     pruning_sources: Option<&[Manifest]>,
     force: bool,
+) -> Result<bool, String> {
+    delete_issue_from(
+        root,
+        id,
+        group,
+        workspace,
+        (harnesses, pruning_sources, force),
+        None,
+    )
+}
+
+pub(in crate::addons) fn delete_workspace_issue(
+    store: &Store,
+    runtime: Option<&crate::dev_container::Runtime>,
+    id: &str,
+    group: &str,
+    harnesses: &Harnesses,
+    pruning_sources: Option<&[Manifest]>,
+    force: bool,
+) -> Result<bool, String> {
+    store.refresh()?;
+    delete_issue_from(
+        &store.root,
+        id,
+        group,
+        Some(&store.workspace),
+        (harnesses, pruning_sources, force),
+        Some((store, runtime)),
+    )
+}
+
+fn delete_issue_from(
+    root: &Path,
+    id: &str,
+    group: &str,
+    workspace: Option<&Path>,
+    (harnesses, pruning_sources, force): (&Harnesses, Option<&[Manifest]>, bool),
+    live: Option<(&Store, Option<&crate::dev_container::Runtime>)>,
 ) -> Result<bool, String> {
     let should_delete = |record: &AgentRecord| {
         let Some(sources) = pruning_sources else {
@@ -63,7 +123,7 @@ pub(in crate::addons) fn delete_issue(
     };
     let delete_sessions = |record: &AgentRecord, sessions| {
         let harness = &record.request.assistant;
-        let (directory, pinned) = harnesses.get(harness).ok_or_else(|| {
+        let (directory, pinned, settings) = harnesses.get(harness).ok_or_else(|| {
             format!("Install or update the {harness} addon to delete its saved sessions")
         })?;
         let binding = match pinned {
@@ -78,21 +138,23 @@ pub(in crate::addons) fn delete_issue(
         } else {
             root
         };
-        let runtime_file = root
-            .join("jobs")
-            .join(&record.id)
-            .join("session-runtime.json");
-        let runtime: Option<crate::dev_container::Runtime> = match fs::read(&runtime_file) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string())?,
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => return Err(error.to_string()),
-        };
-        let runtime = deletion_runtime(runtime.as_ref(), attached_runtime, &record.workspace, cwd)?;
+        let attached = live.and_then(|(_, runtime)| runtime);
+        let container_session = record
+            .session_in_container
+            .unwrap_or(record.container_worktree);
+        let runtime = deletion_runtime(container_session, attached, &record.workspace)?;
         let command = if let Some(runtime) = runtime {
-            container::session_deletion_command(manifest, runtime, cwd).map_err(|error| {
-                format!(
-                    "Reconnect the job workspace Dev Container to delete its saved sessions: {error}"
-                )
+            let cwd = if record.container_worktree
+                && agent::container_worktree_exists(runtime, &record.worktree, false)?
+            {
+                record.worktree.clone()
+            } else {
+                runtime
+                    .container_path(cwd)
+                    .or_else(|_| runtime.container_path(&record.workspace))?
+            };
+            container::session_deletion_command(manifest, runtime, &cwd).map_err(|error| {
+                format!("Reconnect the job workspace Dev Container to delete its saved sessions: {error}")
             })?
         } else {
             let mut command = Command::new(binding.payload.join(&manifest.executable));
@@ -100,13 +162,10 @@ pub(in crate::addons) fn delete_issue(
             process::restrict_credentials(&mut command, manifest);
             command
         };
-        let source = record
-            .workspace
-            .is_dir()
-            .then_some(record.workspace.as_path());
-        let (mut settings, _) = crate::settings::load_workspace(source)?;
-        let settings = settings.addon_state.remove(harness).unwrap_or(Value::Null);
-        let input = AgentSessionDeletion { settings, sessions };
+        let input = AgentSessionDeletion {
+            settings: settings.clone(),
+            sessions,
+        };
         let input = serde_json::to_string(&input).map_err(|error| error.to_string())?;
         let output = focus_addon_support::agent::run(command, Some(input), None).result()?;
         if output.trim() != "Sessions deleted" {
@@ -114,7 +173,7 @@ pub(in crate::addons) fn delete_issue(
         }
         Ok(())
     };
-    delete_issue_with(
+    delete_issue_records(
         root,
         id,
         group,
@@ -122,18 +181,17 @@ pub(in crate::addons) fn delete_issue(
         force || pruning_sources.is_some(),
         should_delete,
         delete_sessions,
+        live.map(|(store, _)| store),
     )
 }
 
-// A saved runtime identifies container-backed sessions, but its container ID may
-// have been replaced by a rebuild. Only the current workspace attachment is usable.
+// Container-backed sessions use the current attachment for the same workspace.
 fn deletion_runtime<'a>(
-    saved: Option<&Runtime>,
+    container_session: bool,
     attached: Option<&'a Runtime>,
     workspace: &Path,
-    cwd: &Path,
 ) -> Result<Option<&'a Runtime>, String> {
-    if saved.is_none() {
+    if !container_session {
         return Ok(None);
     }
     let validate = || {
@@ -148,7 +206,6 @@ fn deletion_runtime<'a>(
         if workspace != attached_workspace {
             return Err("The attached Dev Container belongs to another workspace".into());
         }
-        runtime.container_path(cwd)?;
         Ok(Some(runtime))
     };
     validate().map_err(|error: String| {
@@ -156,6 +213,7 @@ fn deletion_runtime<'a>(
     })
 }
 
+#[cfg(test)]
 fn delete_issue_with(
     root: &Path,
     id: &str,
@@ -163,7 +221,30 @@ fn delete_issue_with(
     workspace: Option<&Path>,
     force_worktree: bool,
     should_delete: impl FnOnce(&AgentRecord) -> Result<bool, String>,
+    delete_sessions: impl FnMut(&AgentRecord, Vec<String>) -> Result<(), String>,
+) -> Result<bool, String> {
+    delete_issue_records(
+        root,
+        id,
+        group,
+        workspace,
+        force_worktree,
+        should_delete,
+        delete_sessions,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delete_issue_records(
+    root: &Path,
+    id: &str,
+    group: &str,
+    workspace: Option<&Path>,
+    force_worktree: bool,
+    should_delete: impl FnOnce(&AgentRecord) -> Result<bool, String>,
     mut delete_sessions: impl FnMut(&AgentRecord, Vec<String>) -> Result<(), String>,
+    store: Option<&Store>,
 ) -> Result<bool, String> {
     if !valid_job_id(id) || !valid_job_id(group) {
         return Err("Invalid agent job ID".into());
@@ -178,14 +259,18 @@ fn delete_issue_with(
     // Start and publish also hold per-job leases. A group lease protects the journal
     // while discovering both job IDs, including when the selected job was already removed.
     let _issue = Lease::acquire(root, &format!("delete-{group}"), false)?;
-    let saved: Option<Vec<AgentRecord>> = match fs::read(&journal) {
-        Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|error| error.to_string())?),
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Err(error) => return Err(error.to_string()),
+    let saved: Option<Vec<AgentRecord>> = if let Some(store) = store {
+        store.deletion(group)?
+    } else {
+        match fs::read(&journal) {
+            Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|error| error.to_string())?),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error.to_string()),
+        }
     };
     let selected = match &saved {
         Some(records) => records.iter().find(|r| r.id == id).cloned(),
-        None => read_record(&jobs.join(id))?,
+        None => read_record(root, id, store)?,
     }
     .filter(|r| r.id == id && job_id(&r.owner, &r.request.key) == id)
     .ok_or("Unknown agent job")?;
@@ -211,7 +296,7 @@ fn delete_issue_with(
     } else {
         let mut records = Vec::new();
         for id in ids.keys() {
-            if let Some(record) = read_record(&jobs.join(id))? {
+            if let Some(record) = read_record(root, id, store)? {
                 if record.id != *id {
                     return Err("Agent job record has an invalid ID".into());
                 }
@@ -262,7 +347,14 @@ fn delete_issue_with(
     }
 
     fs::create_dir_all(&deletions).map_err(|error| error.to_string())?;
-    write_journal(&journal, &records)?;
+    let checkpoint = |records: &[AgentRecord]| {
+        if let Some(store) = store {
+            store.save_deletion(group, records)
+        } else {
+            write_journal(&journal, records)
+        }
+    };
+    checkpoint(&records)?;
 
     let mut deleted = BTreeSet::new();
     for index in 0..records.len() {
@@ -278,7 +370,7 @@ fn delete_issue_with(
         if record.session_ids().next().is_some() {
             records[index].session_id = None;
             records[index].session_history.clear();
-            write_journal(&journal, &records)?;
+            checkpoint(&records)?;
         }
     }
     if let Some(worktree) = worktree {
@@ -287,17 +379,32 @@ fn delete_issue_with(
         }
         worktree.remove(force_worktree)?;
     }
-    for record in records {
-        let directory = jobs.join(record.id);
-        reject_symlink(&directory)?;
-        match fs::remove_dir_all(directory) {
-            Ok(()) => (),
-            Err(error) if error.kind() == ErrorKind::NotFound => (),
-            Err(error) => return Err(error.to_string()),
-        }
+    let ids: Vec<_> = records.into_iter().map(|record| record.id).collect();
+    for id in &ids {
+        remove_artifacts(&jobs.join(id))?;
     }
-    fs::remove_file(journal).map_err(|error| error.to_string())?;
+    if let Some(store) = store {
+        store.remove(&ids, Some(group))?;
+    }
+    fs::remove_file(journal)
+        .or_else(|error| {
+            if error.kind() == ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })
+        .map_err(|error| error.to_string())?;
     Ok(true)
+}
+
+fn remove_artifacts(directory: &Path) -> Result<(), String> {
+    reject_symlink(directory)?;
+    match fs::remove_dir_all(directory) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 fn write_journal(path: &Path, records: &[AgentRecord]) -> Result<(), String> {
@@ -322,8 +429,16 @@ fn reject_symlink(path: &Path) -> Result<(), String> {
     }
 }
 
-fn read_record(directory: &Path) -> Result<Option<AgentRecord>, String> {
-    reject_symlink(directory)?;
+fn read_record(
+    root: &Path,
+    id: &str,
+    store: Option<&Store>,
+) -> Result<Option<AgentRecord>, String> {
+    if let Some(store) = store {
+        return store.read(id);
+    }
+    let directory = root.join("jobs").join(id);
+    reject_symlink(&directory)?;
     let path = directory.join("job.json");
     reject_symlink(&path)?;
     match fs::read(path) {
@@ -355,12 +470,19 @@ impl Worktree {
         workspace: Option<&Path>,
     ) -> Result<Self, String> {
         let id = &record.id;
+        if record.container_worktree && record.worktree_runtime.is_none() {
+            return Err("Attach a Dev Container to remove the retained worktree".into());
+        }
         if let Some(runtime) = &record.worktree_runtime {
             let runtime = Runtime::from(runtime.clone());
             let path = &record.worktree;
             if !valid_job_id(id)
-                || !path.ends_with(Path::new(".local/share/focus-editor/agents/worktrees").join(id))
                 || runtime.host_workspace != record.workspace
+                || (agent::container_worktree_path(
+                    &runtime,
+                    &agent::container_checkout_id(root, id)?,
+                )? != *path
+                    && agent::container_worktree_path(&runtime, id)? != *path)
             {
                 return Err("Invalid container agent worktree path or runtime".into());
             }
@@ -424,6 +546,10 @@ impl Worktree {
         let default_parent = root.join("worktrees");
         let parent = if record.worktree == default_parent.join(id) {
             default_parent
+        } else if let Ok(legacy) = crate::app_paths::agents()
+            && record.worktree == legacy.join("worktrees").join(id)
+        {
+            legacy.join("worktrees")
         } else {
             let common = git(
                 &record.workspace,

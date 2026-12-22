@@ -108,6 +108,7 @@ pub(super) fn execute(
         | Service::SyncGithubWorkflow
         | Service::PrepareGithubIssue { .. }
         | Service::PrepareGithubDraft { .. }
+        | Service::AgentJobs { .. }
         | Service::AgentTaskSummary
         | Service::ManageAddons
         | Service::OpenWorkspace { .. }

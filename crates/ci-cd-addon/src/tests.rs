@@ -563,6 +563,8 @@ fn agent_record(status: &str) -> focus_addon_sdk::AgentRecord {
         workspace: "/tmp/source".into(),
         worktree: "/tmp/worktree".into(),
         worktree_runtime: None,
+        container_worktree: false,
+        session_in_container: None,
         request: focus_addon_sdk::AgentRequest {
             key: "owner/project#42".into(),
             assistant: "codex".into(),

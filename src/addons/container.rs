@@ -421,7 +421,6 @@ pub(super) fn session_deletion_command(
     runtime: &Runtime,
     cwd: &Path,
 ) -> Result<Command, String> {
-    let cwd = runtime.container_path(cwd)?;
     let cwd = cwd.to_str().ok_or("Unsupported container worktree path")?;
     let (executable, _, _) = stage_executable(manifest, runtime, &AtomicBool::new(false), |_| {})?;
     let mut command = runtime.command("sh");

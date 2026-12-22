@@ -168,6 +168,8 @@ pub(crate) fn ready_record(
         workspace: workspace.into(),
         worktree: workspace.join("retained-worktree"),
         worktree_runtime: None,
+        container_worktree: false,
+        session_in_container: None,
         request,
         status: "completed".into(),
         message: String::new(),

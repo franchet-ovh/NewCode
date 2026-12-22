@@ -51,25 +51,28 @@ pub fn run(mut panel: impl Panel) -> Result<(), String> {
         })
         .try_init();
     let mut bridge = crate::host::Bridge::new();
+    let direct = bridge.enable_metadata_calls();
     panel.host(bridge.host.clone());
     let ctx = egui::Context::default();
     ui_theme::apply(&ctx);
     let (tx, rx) = mpsc::sync_channel(128);
+    let read_replies = direct.clone();
     std::thread::spawn(move || {
         let mut reader = BufReader::new(std::io::stdin());
         while let Ok(Some(message)) = read_message(&mut reader) {
-            if tx.send(message).is_err() {
-                return;
+            if !read_replies.reply(&message) && tx.send(message).is_err() {
+                break;
             }
         }
+        read_replies.close();
     });
-    let mut output = std::io::stdout();
+    let output = std::io::stdout();
     let mut generation = 0;
     let mut last_state = String::new();
     let mut last_capabilities = None;
     let mut last_data = None;
     loop {
-        bridge.flush(&mut output)?;
+        bridge.flush(&mut output.lock())?;
         let message = match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(m) => m,
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -80,7 +83,7 @@ pub fn run(mut panel: impl Panel) -> Result<(), String> {
                     &mut last_capabilities,
                     &mut last_data,
                     generation,
-                    &mut output,
+                    &mut output.lock(),
                 )?;
                 continue;
             }
@@ -92,7 +95,7 @@ pub fn run(mut panel: impl Panel) -> Result<(), String> {
                 if params["protocol"].as_u64() != Some(PROTOCOL_VERSION as u64) {
                     return Err("Unsupported addon protocol".into());
                 }
-                write_message(&mut output,&Message::response(message.id.unwrap_or(0),serde_json::json!({"protocol":PROTOCOL_VERSION,"surface":surface::SURFACE_VERSION}))).map_err(|e|e.to_string())?;
+                write_message(&mut output.lock(),&Message::response(message.id.unwrap_or(0),serde_json::json!({"protocol":PROTOCOL_VERSION,"surface":surface::SURFACE_VERSION}))).map_err(|e|e.to_string())?;
                 let context: Context =
                     serde_json::from_value(params["context"].clone()).map_err(|e| e.to_string())?;
                 generation = context.generation;
@@ -133,7 +136,7 @@ pub fn run(mut panel: impl Panel) -> Result<(), String> {
                         Ok(()) => ServiceReply::success("New assistant session is starting"),
                         Err(error) => ServiceReply::error("assistant", error),
                     };
-                    write_message(&mut output, &Message::response(id, reply))
+                    write_message(&mut output.lock(), &Message::response(id, reply))
                         .map_err(|e| e.to_string())?;
                 }
             }
@@ -161,7 +164,7 @@ pub fn run(mut panel: impl Panel) -> Result<(), String> {
                         Ok(json) => ServiceReply::success(json),
                         Err(error) => ServiceReply::error("agent", error),
                     };
-                    write_message(&mut output, &Message::response(id, reply))
+                    write_message(&mut output.lock(), &Message::response(id, reply))
                         .map_err(|error| error.to_string())?;
                 }
             }
@@ -172,7 +175,7 @@ pub fn run(mut panel: impl Panel) -> Result<(), String> {
                         .unwrap_or_else(|e| {
                             ServiceReply::error("agent", format!("Invalid service: {e}"))
                         });
-                    write_message(&mut output, &Message::response(id, reply))
+                    write_message(&mut output.lock(), &Message::response(id, reply))
                         .map_err(|e| e.to_string())?;
                 }
             }
@@ -186,8 +189,11 @@ pub fn run(mut panel: impl Panel) -> Result<(), String> {
                 }
                 panel.tick(&ctx);
                 let frame = surface::render(&ctx, input, panel.state(), |ui| panel.show(ui, &ctx));
-                write_message(&mut output, &Message::notification("surface.frame", frame))
-                    .map_err(|e| e.to_string())?;
+                write_message(
+                    &mut output.lock(),
+                    &Message::notification("surface.frame", frame),
+                )
+                .map_err(|e| e.to_string())?;
             }
             Some("shutdown") => {
                 panel.tick(&ctx);
@@ -197,7 +203,7 @@ pub fn run(mut panel: impl Panel) -> Result<(), String> {
                     &mut last_capabilities,
                     &mut last_data,
                     generation,
-                    &mut output,
+                    &mut output.lock(),
                 )?;
                 break;
             }
@@ -212,9 +218,10 @@ pub fn run(mut panel: impl Panel) -> Result<(), String> {
             &mut last_capabilities,
             &mut last_data,
             generation,
-            &mut output,
+            &mut output.lock(),
         )?;
     }
+    direct.close();
     Ok(())
 }
 
