@@ -373,6 +373,7 @@ fn start(configuration: &Configuration, mode: StartMode) -> Result<Runtime, Stri
         container_id,
         workspace_folder: configuration.workspace_folder.clone(),
         remote_user: configuration.remote_user.clone(),
+        workspace_storage: Some(compose::persistence_target().into()),
     };
     persistence::initialize(&runtime)?;
     Ok(runtime)

@@ -356,20 +356,27 @@ fn capture(
         thread::sleep(Duration::from_millis(25));
     }
 }
-fn remote_home(context: &Context, stop: &AtomicBool) -> Result<PathBuf, String> {
-    let home = PathBuf::from(capture(
+fn remote_storage(context: &Context, stop: &AtomicBool) -> Result<PathBuf, String> {
+    if let Some(root) = context
+        .runtime
+        .as_ref()
+        .and_then(|runtime| runtime.workspace_storage.as_ref())
+    {
+        return context.container_storage(root);
+    }
+    let data = PathBuf::from(capture(
         context,
         "python3",
         &[
             "-c",
-            "import os,pwd; print(pwd.getpwuid(os.getuid()).pw_dir,end='')",
+            "import os,pwd; print(os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.join(pwd.getpwuid(os.getuid()).pw_dir,'.local/share'),'focus-editor'),end='')",
         ],
         stop,
     )?);
-    if !home.is_absolute() {
-        return Err("Container home must be absolute".into());
+    if !data.is_absolute() {
+        return Err("Container data directory must be absolute".into());
     }
-    Ok(home)
+    context.container_storage(&data)
 }
 
 struct InstallLock(std::fs::File);
@@ -512,7 +519,7 @@ fn provision(
             return Ok((interpreter, vec!["-m".into(), "pylsp".into()]));
         }
         let storage = if start.context.runtime.is_some() {
-            remote_home(&start.context, stop)?.join(".cache/focus-editor/lsp-python-v1")
+            remote_storage(&start.context, stop)?.join("python-v1")
         } else {
             start.context.storage.join("python-v1")
         };

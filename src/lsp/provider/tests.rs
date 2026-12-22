@@ -81,6 +81,7 @@ fn navigation_flushes_unsaved_buffers_and_maps_container_locations() {
         container_id: "fixture".into(),
         workspace_folder: "/container/project".into(),
         remote_user: None,
+        workspace_storage: None,
     }));
     p.event(Message::notification(
         "lsp.started",
@@ -493,6 +494,7 @@ fn container_uris_never_leak_host_paths_or_escape_the_mount() {
         container_id: "test".into(),
         workspace_folder: "/code".into(),
         remote_user: None,
+        workspace_storage: None,
     });
     assert_eq!(
         p.uri(Path::new("/workspace/a.py")).unwrap(),

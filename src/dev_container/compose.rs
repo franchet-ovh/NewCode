@@ -65,7 +65,7 @@ pub(super) fn start_override(configuration: &Configuration) -> Result<Value, Str
         .ok_or("Invalid Dev Container volume override")?;
     volumes.retain(|volume| volume["target"] != persistence_target());
     volumes.push(json!({"type":"bind",
-        "source": configuration.workspace.join(".devcontainer/mounted_files"),
+        "source": crate::app_paths::dev_container(&configuration.workspace).map_err(|e| e.to_string())?,
         "target": persistence_target(), "bind": {"create_host_path": false}}));
     service["environment"] = json!({
         "CODEX_HOME": "/focus-editor-assistant-data/codex",

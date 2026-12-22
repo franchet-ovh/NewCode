@@ -261,12 +261,46 @@ pub struct Context {
     pub state: Value,
 }
 
+impl Context {
+    /// Translate host workspace addon storage to its persistent container location.
+    /// `data_root` is the container user's application data root (including focus-editor).
+    pub fn container_storage(&self, data_root: &std::path::Path) -> Result<PathBuf, String> {
+        let runtime = self.runtime.as_ref().ok_or("Missing container runtime")?;
+        let addon = self
+            .storage
+            .file_name()
+            .ok_or("Missing addon storage identity")?;
+        let parent = self
+            .storage
+            .parent()
+            .ok_or("Missing workspace addon storage")?;
+        if parent.file_name() != Some(std::ffi::OsStr::new("addon-data")) {
+            return Err("Addon storage is outside workspace addon-data".into());
+        }
+        let workspace = parent
+            .parent()
+            .and_then(|path| path.file_name())
+            .ok_or("Missing workspace storage identity")?;
+        let root = runtime
+            .workspace_storage
+            .clone()
+            .unwrap_or_else(|| data_root.join("workspaces").join(workspace));
+        if !root.is_absolute() {
+            return Err("Container workspace storage must be absolute".into());
+        }
+        Ok(root.join("addon-data").join(addon))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Runtime {
     pub host_workspace: PathBuf,
     pub container_id: String,
     pub workspace_folder: PathBuf,
     pub remote_user: Option<String>,
+    /// Container path backed by this workspace's host data; absent for attachments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_storage: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

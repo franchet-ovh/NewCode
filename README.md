@@ -283,10 +283,12 @@ Installed addons live beside the logs directory:
 ~/.local/share/focus-editor/
 ├── logs/
 ├── addons/github/       # executables and assets
+├── container-addons/    # shared portable addon packages
 ├── editor-settings.toml # global editor defaults and file-type preferences
 ├── workspaces/<id>/
 │   ├── settings.toml    # workspace settings, tabs, and addon activation
-│   └── addon-data/      # workspace-specific non-secret addon state
+│   ├── addon-data/      # workspace-specific non-secret addon state
+│   └── dev-container/   # managed-container histories, credentials, tooling, and launches
 └── addon-receipts/      # installed source/release metadata
 ```
 
@@ -388,7 +390,7 @@ focus-editor --attach-container my-container --container-workspace /workspaces/m
 
 No `.devcontainer`, Compose file, host-path setting, or user setting is required. Focus Editor discovers the host directory from Docker's bind-mount metadata and uses the container's default user for terminals, Git, assistants, and language servers. Explorer, search, editing, and saved files use the corresponding host directory. The folder must be inside a bind mount whose source is accessible on the editor's machine; Docker-managed volumes and container-only folders are unsupported. The container must already be running and unpaused. The two flags also work with `--ui`, `--browser`, and `--headless`; do not supply a positional host workspace with them.
 
-Attachment takes precedence over any project Dev Container configuration. It adds no mounts and does not change `.gitignore` or provision assistant history storage. Codex and OpenCode CLIs must be available and authenticated inside the container. The editor automatically stages their matching addon executables in the container user’s private cache. Assistant histories remain in the container's existing storage, whose persistence is controlled by its owner.
+Attachment takes precedence over any project Dev Container configuration. It adds no mounts and does not change `.gitignore` or provision assistant history storage. Codex and OpenCode CLIs must be available and authenticated inside the container. The editor automatically stages their matching addon executables in the container user’s private application data directory. Assistant histories remain in the container's existing storage, whose persistence is controlled by its owner.
 
 You can also select **Dev Container → Attach to container…** in an already running editor. Choose from the running Docker containers or enter a name/ID, then enter the absolute container workspace path. **Save all and attach** validates the workspace and saves all modified files before switching. Save failures leave the current session open. The editor keeps its process, window, and browser connections while restarting its terminal and services under the container runtime; it does not start, stop, or rebuild the container.
 
@@ -400,7 +402,7 @@ The built-in backend supports Compose-based configurations with `dockerComposeFi
 
 The launcher resolves build settings relative to the first Compose file's directory, matching Compose's normal build-context rules. For example, `.devcontainer/docker-compose.yml` with `context: .` and `dockerfile: ./vscode/Dockerfile` builds from `.devcontainer`, so `COPY ./vscode/files/toto.txt` reads `.devcontainer/vscode/files/toto.txt`. Start and Rebuild supply these resolved build settings through an in-memory override for every buildable service. Relative bind-mount sources resolve from the host workspace containing `.devcontainer`: `./repo:/repo` mounts `<workspace>/repo`, and `./settings.json:/etc/settings.json` mounts `<workspace>/settings.json`. This applies to dependency services as well as the selected service. Absolute bind paths, named volumes, and mount options are preserved. No configuration, Dockerfile, or source file is rewritten, and Docker reports missing build files instead of the launcher guessing a replacement.
 
-Focus Editor mounts `.devcontainer/mounted_files/` from each host workspace to persist Codex and OpenCode data across container restarts and rebuilds. It adds this directory to the workspace’s root `.gitignore` before writing data. Existing container histories are migrated on first startup without overwriting persisted data. Deleting this directory removes the saved container assistant data. Connected window and browser titles include **Devcontainer**.
+Focus Editor mounts `<application-data>/workspaces/<id>/dev-container/` to persist Codex and OpenCode data across container restarts and rebuilds. This directory also holds workspace addon storage, Python tooling, and temporary addon launches. New storage does not modify the project or its `.gitignore`. Existing `.devcontainer/mounted_files/` data is imported before replacing its container mount; original files and existing `.gitignore` entries are retained. Migration stops on conflicting files or unsupported links instead of overwriting data. Older container-only histories are still imported on first startup. Deleting the new directory removes the saved container assistant data. Connected window and browser titles include **Devcontainer**.
 
 Docker Engine is required; the Docker Compose plugin is additionally required for Compose-managed containers. Node.js and `@devcontainers/cli` are not required or installed. The bundled image installs Codex and OpenCode using their official curl installers as `vscode`, with both commands available to noninteractive `docker exec`. Custom images must provide the tools you enable. Dev Container Features and lifecycle commands are not interpreted by Focus Editor; express required setup in the Dockerfile or Compose service instead.
 
@@ -475,7 +477,7 @@ The bundled Rust Dev Container image updates the stable Rust toolchain during it
 
 Codex and OpenCode addons run inside the connected container and communicate with Focus Editor over Docker stdin/stdout. Their panel still appears in the host editor. OpenCode's HTTP server binds to container-local `127.0.0.1`; no published ports or host access to the container IP are required. Local workspaces run the same addons on the host.
 
-The editor detects the container OS and architecture and obtains the exact release selected by the workspace as a static Linux x86-64 or ARM64 package. These portable packages support both glibc-based distributions and Alpine. Other platforms produce an explicit error. Preparation happens in the background, with progress in the addon status. Verified packages are reused from the host's `container-addons/` cache and staged into `${XDG_CACHE_HOME:-$HOME/.cache}/focus-editor/addons/` inside the container. Containers need a shell and standard tools including `getent`, `cut`, `sha256sum`, and `mktemp`; no Docker client is needed inside them.
+The editor detects the container OS and architecture and obtains the exact release selected by the workspace as a static Linux x86-64 or ARM64 package. These portable packages support both glibc-based distributions and Alpine. Other platforms produce an explicit error. Preparation happens in the background, with progress in the addon status. Verified packages are reused from the host's `container-addons/` cache and staged into the container user’s application data directory, normally `${XDG_DATA_HOME:-$HOME/.local/share}/focus-editor/addons/`. Managed containers keep these shared executable copies under `$HOME/.local/share/focus-editor/addons/`, independently of the workspace-specific assistant `XDG_DATA_HOME`. Containers need a shell and standard tools including `getent`, `cut`, `sha256sum`, and `mktemp`; no Docker client is needed inside them.
 
 Both assistants use the container user's existing CLI configuration, credentials, and environment, including container-local `CODEX_HOME`, `XDG_DATA_HOME`, and provider variables. Focus Editor does not copy host login files or provider variables into these launches. Authenticate the CLI inside the container before enabling its addon. Host-workspace launches retain their normal inherited environment.
 
@@ -782,8 +784,10 @@ On first use, the addon automatically installs missing server dependencies:
 
 For a connected Dev Container, installation and execution happen inside the
 container, using its configured user. Containers also need `setsid` and `flock`
-(normally from `util-linux`). Python tooling is cached below that user's
-`~/.cache/focus-editor/`; host executable paths are not copied into the container.
+(normally from `util-linux`). Python tooling is installed in managed workspace
+container storage. Existing-container attachment uses the container user’s
+application data directory under `focus-editor/workspaces/<id>/addon-data/lsp-python/`;
+host executable paths are not copied into the container.
 Files outside the mounted workspace use local tools. Installation failures show
 progress/error details and **Retry** in the addon panel or filename symbol menu;
 backend diagnostics appear under Logs → Addons.

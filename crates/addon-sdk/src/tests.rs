@@ -166,3 +166,55 @@ fn delete_agent_issue_defaults_to_regular_deletion() {
         Service::DeleteAgentIssue { force: true, .. }
     ));
 }
+
+#[test]
+fn container_storage_is_persistent_and_isolated_by_workspace_and_addon() {
+    let mut context = Context {
+        storage: "/host/workspaces/first/addon-data/codex".into(),
+        runtime: Some(Runtime {
+            host_workspace: "/project".into(),
+            container_id: "old-container".into(),
+            workspace_folder: "/work".into(),
+            remote_user: None,
+            workspace_storage: None,
+        }),
+        ..Default::default()
+    };
+    let data = std::path::Path::new("/container/share/focus-editor");
+    let expected = data.join("workspaces/first/addon-data/codex");
+    assert_eq!(context.container_storage(data).unwrap(), expected);
+    context.runtime.as_mut().unwrap().container_id = "replacement".into();
+    assert_eq!(context.container_storage(data).unwrap(), expected);
+    context.storage = "/host/workspaces/second/addon-data/codex".into();
+    assert_ne!(context.container_storage(data).unwrap(), expected);
+    context.runtime.as_mut().unwrap().workspace_storage = Some("/mounted".into());
+    assert_eq!(
+        context.container_storage(data).unwrap(),
+        std::path::Path::new("/mounted/addon-data/codex")
+    );
+    context.storage = "/host/workspaces/second/addon-data/opencode".into();
+    assert_eq!(
+        context.container_storage(data).unwrap(),
+        std::path::Path::new("/mounted/addon-data/opencode")
+    );
+    context.runtime.as_mut().unwrap().workspace_storage = Some("relative".into());
+    assert!(context.container_storage(data).is_err());
+    context.storage = "/unscoped/state".into();
+    assert!(context.container_storage(data).is_err());
+}
+
+#[test]
+fn legacy_runtime_contexts_default_to_container_local_storage() {
+    let runtime: Runtime = serde_json::from_value(serde_json::json!({
+        "host_workspace":"/project", "container_id":"fixture",
+        "workspace_folder":"/work", "remote_user":null
+    }))
+    .unwrap();
+    assert!(runtime.workspace_storage.is_none());
+    assert!(
+        serde_json::to_value(runtime)
+            .unwrap()
+            .get("workspace_storage")
+            .is_none()
+    );
+}

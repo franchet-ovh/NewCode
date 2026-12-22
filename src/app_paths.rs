@@ -35,5 +35,9 @@ pub(crate) fn workspace_dir(path: &std::path::Path) -> io::Result<PathBuf> {
     Ok(data_root()?.join("workspaces").join(id))
 }
 
+pub(crate) fn dev_container(path: &std::path::Path) -> io::Result<PathBuf> {
+    Ok(workspace_dir(path)?.join("dev-container"))
+}
+
 #[cfg(test)]
 mod tests;

@@ -11,6 +11,7 @@ fn relative_and_absolute_workspace_paths_map_identically() {
         workspace_folder: "/workspaces/project".into(),
         container_id: "unused".into(),
         remote_user: None,
+        workspace_storage: None,
     };
     for path in [Path::new("."), root.as_path(), Path::new("src/..")] {
         assert_eq!(
@@ -48,6 +49,7 @@ fn symlinked_workspaces_and_nested_paths_respect_real_boundary() {
         workspace_folder: "/workspaces/project".into(),
         container_id: "unused".into(),
         remote_user: None,
+        workspace_storage: None,
     };
     for path in [root.join("alias/nested"), root.join("workspace/nested")] {
         assert_eq!(

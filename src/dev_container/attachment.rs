@@ -129,6 +129,7 @@ impl Request {
                 container_id: inspection.id,
                 workspace_folder: folder,
                 remote_user: None,
+                workspace_storage: None,
             },
         })
     }

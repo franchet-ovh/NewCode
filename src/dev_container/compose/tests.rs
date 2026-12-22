@@ -169,7 +169,7 @@ fn verify_resolved(configuration: &Configuration) -> Value {
         .unwrap();
     assert_eq!(
         persistence["source"],
-        json!(configuration.workspace.join(".devcontainer/mounted_files"))
+        json!(crate::app_paths::dev_container(&configuration.workspace).unwrap())
     );
     if service["build"]["args"].get("PROJECT_NAME").is_some() {
         assert_eq!(service["build"]["args"]["PROJECT_NAME"], merged["name"]);

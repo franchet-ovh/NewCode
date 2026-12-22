@@ -261,8 +261,18 @@ uname -s
 uname -m
 home=$(getent passwd "$(id -u)" | cut -d: -f6)
 [ -n "$home" ] || home=$HOME
-printf '%s\n' "${XDG_CACHE_HOME:-$home/.cache}"
+data=${XDG_DATA_HOME:-$home/.local/share}
+# Compose redirects assistant XDG data to its workspace mount. Executable
+# copies are shared by the container user, independently of that workspace.
+[ "$data" != "$1/share" ] || data=$home/.local/share
+printf '%s\n' "$data/focus-editor"
 "#,
+            "addon-platform",
+            runtime
+                .workspace_storage
+                .as_deref()
+                .and_then(Path::to_str)
+                .unwrap_or(""),
         ]),
         None,
         cancel,
@@ -272,10 +282,10 @@ printf '%s\n' "${XDG_CACHE_HOME:-$home/.cache}"
         lines.next().unwrap_or_default(),
         lines.next().unwrap_or_default(),
     )?;
-    let cache = lines
+    let data = lines
         .next()
         .filter(|s| Path::new(s).is_absolute())
-        .ok_or("Container user has no absolute cache directory")?;
+        .ok_or("Container user has no absolute data directory")?;
     let root = cache_root()?;
     let directory = package_directory(&root, manifest, target)?;
     fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
@@ -354,7 +364,7 @@ printf '%s\n' "${XDG_CACHE_HOME:-$home/.cache}"
     }
     progress(format!("Preparing {} inside container…", manifest.name));
     let remote = format!(
-        "{cache}/focus-editor/addons/{}/{}/{}/{}",
+        "{data}/addons/{}/{}/{}/{}",
         manifest.id, version, target, package.sha256
     );
     let executable = format!("{remote}/{}", prepared.manifest.executable.display());
@@ -376,7 +386,7 @@ printf '%s\n' "${XDG_CACHE_HOME:-$home/.cache}"
                 "-c",
                 "set -eu; umask 077; mkdir -p -- \"$1\"; chmod 700 \"$1\"; mktemp -d \"$1/stage.XXXXXXXX\"",
                 "addon-stage",
-                &format!("{cache}/focus-editor/addons"),
+                &format!("{data}/addons"),
             ]),
             None,
             cancel,
@@ -413,7 +423,7 @@ printf '%s\n' "${XDG_CACHE_HOME:-$home/.cache}"
         )?;
         guard.path = None;
     }
-    Ok((executable, cache.to_owned(), directory))
+    Ok((executable, data.to_owned(), directory))
 }
 
 pub(super) fn session_deletion_command(
@@ -443,13 +453,15 @@ pub(super) fn prepare(
         .clone()
         .ok_or("Missing container runtime")?
         .into();
-    let (executable, cache, directory) = stage_executable(manifest, &runtime, cancel, progress)?;
+    let (executable, data, directory) = stage_executable(manifest, &runtime, cancel, progress)?;
+    let storage = context.container_storage(Path::new(&data))?;
+    let launches = storage.join("launches");
     let launch = checked(
         runtime.command("sh").args([
             "-c",
-            "umask 077; mktemp -d \"$1/launch.XXXXXXXX\"",
+            "set -eu; umask 077; mkdir -p -- \"$1\"; mktemp -d \"$1/launch.XXXXXXXX\"",
             "addon-launch",
-            &format!("{cache}/focus-editor/addons"),
+            launches.to_str().ok_or("Invalid container launch path")?,
         ]),
         None,
         cancel,
@@ -473,7 +485,7 @@ pub(super) fn prepare(
     command.current_dir(&directory);
     let mut translated = context.clone();
     translated.workspace = Some(runtime.workspace_folder.clone());
-    translated.storage = PathBuf::from(&launch).join("data");
+    translated.storage = storage;
     translated.runtime = None;
     Ok((command, translated, handle))
 }

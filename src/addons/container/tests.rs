@@ -366,13 +366,14 @@ fn live_container_assistants_smoke() {
         let context = Context {
             generation: 7,
             workspace: Some(root.join("project")),
-            storage: root.join("state").join(name),
+            storage: root.join("workspaces/smoke/addon-data").join(name),
             state: serde_json::json!({"autostart":true}),
             runtime: Some(focus_addon_sdk::Runtime {
                 host_workspace: root.join("project"),
                 container_id: container.0.clone(),
                 workspace_folder: "/tmp/project".into(),
                 remote_user: None,
+                workspace_storage: None,
             }),
             ..Default::default()
         };
@@ -388,7 +389,9 @@ fn live_container_assistants_smoke() {
         // A damaged executable in the container must be repaired from the validated host cache.
         let executable = in_container(
             &container,
-            &format!("find /tmp/focus-cache -type f -name focus-addon-{name}"),
+            &format!(
+                "find /tmp/focus-home/share/focus-editor/addons -type f -name focus-addon-{name}"
+            ),
         );
         let executable = executable.trim();
         docker(&[
@@ -404,7 +407,7 @@ fn live_container_assistants_smoke() {
         // Abruptly stop the supervisor: it must still reap the backend's detached children.
         in_container(
             &container,
-            "for record in /tmp/focus-cache/focus-editor/addons/launch.*/supervisor; do read pid start < \"$record\"; kill -TERM \"$pid\"; done",
+            "for record in /tmp/focus-home/share/focus-editor/workspaces/smoke/addon-data/*/launches/launch.*/supervisor; do read pid start < \"$record\"; kill -TERM \"$pid\"; done",
         );
         process.stop_now();
         assert_backend_gone(&container, name);
@@ -421,7 +424,10 @@ fn live_container_assistants_smoke() {
             .recv_timeout(Duration::from_secs(10))
             .unwrap();
         super::super::packages::Lease::acquire(installed.parent().unwrap(), name, false).unwrap();
-        let leftovers = in_container(&container, "find /tmp/focus-cache -type d -name 'launch.*'");
+        let leftovers = in_container(
+            &container,
+            "find /tmp/focus-home/share/focus-editor/workspaces -type d -name 'launch.*'",
+        );
         assert!(
             leftovers.trim().is_empty(),
             "Uncollected launch directories: {leftovers}"

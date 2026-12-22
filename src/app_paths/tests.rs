@@ -7,6 +7,7 @@ fn workspace_identity_is_canonical_and_beside_shared_assets() {
     std::fs::create_dir_all(a.join("nested")).unwrap();
     std::fs::create_dir_all(&b).unwrap();
     let dir = workspace_dir(&a).unwrap();
+    assert_eq!(dev_container(&a).unwrap(), dir.join("dev-container"));
     assert_eq!(
         dir.parent().unwrap(),
         data_root().unwrap().join("workspaces")
