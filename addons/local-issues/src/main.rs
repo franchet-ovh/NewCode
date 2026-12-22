@@ -2,10 +2,9 @@ use focus_addon_sdk::{
     AgentCall, AgentEnvironment, Context, GithubQueuePage, Service, ServiceReply,
 };
 use focus_addon_support::runner::{self, Panel};
-use focus_ci_cd_addon::{
-    local_issues::{self, Issue, STATUS_LABELS, VERIFIED},
-    workflow_labels,
-};
+mod local_issues;
+use focus_ci_cd_addon::workflow_labels;
+use local_issues::{Issue, STATUS_LABELS, VERIFIED};
 use std::{path::PathBuf, sync::mpsc};
 
 include!(concat!(env!("OUT_DIR"), "/addon_info.rs"));

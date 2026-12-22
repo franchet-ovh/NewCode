@@ -2563,27 +2563,72 @@ fn usage_comment_retries_before_publication_and_updates_the_existing_marker() {
 
 #[test]
 fn mixed_review_retries_reconcile_the_matching_branch_and_review() {
-    use crate::local_issues::{
-        self,
-        tests::{draft, environment, ready_record},
-    };
+    use crate::local_issues;
     use focus_addon_sdk::{GitOperation, Service};
 
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path();
-    let mut env = environment();
-    env.review_manager = "github".into();
-    let mut issue = draft("Mixed workflow");
-    issue
-        .labels
-        .extend(["ai:validated", "ai:model:model", "ai:level:medium"].map(str::to_owned));
-    local_issues::save(workspace, issue, &env).unwrap();
-    let mut request = local_issues::queue(workspace, &env).unwrap().pop().unwrap();
+    std::fs::create_dir(workspace.join(".focus-editor")).unwrap();
+    std::fs::write(
+        workspace.join(".focus-editor/issues.json"),
+        json!({
+            "version": 1, "next_id": 2, "issues": [{
+                "id": 1, "revision": 1, "title": "Mixed workflow",
+                "description": "Description", "labels": ["ai:validated"]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut request = focus_addon_sdk::AgentRequest {
+        key: format!("{}:1", workspace.display()),
+        metadata: json!({"number":1,"issue_revision":1,"phase":"implementation",
+            "review_manager":"github", "workflow_attempt":1}),
+        assistant: "harness".into(),
+        remote: String::new(),
+        branch: String::new(),
+        session: focus_addon_sdk::AssistantSession {
+            selection: focus_addon_sdk::AssistantSelection {
+                model: "model".into(),
+                mode: "default".into(),
+                reasoning: Some("medium".into()),
+            },
+            prompt: String::new(),
+        },
+        skill: String::new(),
+        retry: false,
+    };
     request.branch = "focus/local-branch-1".into();
     request.remote = "origin".into();
     request.metadata["base"] = json!("main");
     request.metadata["push_url"] = json!("https://forge.example/owner/project.git");
-    let mut record = ready_record(workspace, request, None);
+    let mut record = focus_addon_sdk::AgentRecord {
+        id: "local-job".into(),
+        owner: local_issues::ID.into(),
+        workspace: workspace.into(),
+        worktree: workspace.join("retained-worktree"),
+        worktree_runtime: None,
+        container_worktree: false,
+        session_in_container: None,
+        request,
+        status: "completed".into(),
+        message: String::new(),
+        session_id: None,
+        session_history: vec![],
+        diagnostic: None,
+        failure: None,
+        result: Some(focus_addon_sdk::AgentResult {
+            status: "ready".into(),
+            summary: "Ready".into(),
+            tests: vec![],
+            title: "Result".into(),
+            body: "Reviewed plan".into(),
+            selection: None,
+        }),
+        usage_attempts: vec![],
+        pr_url: None,
+        tree_fingerprint: None,
+    };
     let mut app = app();
     let url = "https://forge.example/owner/project/pull/42";
     let head = "1111111111111111111111111111111111111111";
@@ -2632,12 +2677,4 @@ fn mixed_review_retries_reconcile_the_matching_branch_and_review() {
             ..
         }
     )));
-    record.pr_url = Some(url.into());
-    local_issues::save_result(workspace, &record, &env).unwrap();
-    assert_eq!(
-        local_issues::list(workspace).unwrap()[0]
-            .review_url
-            .as_deref(),
-        Some(url)
-    );
 }
