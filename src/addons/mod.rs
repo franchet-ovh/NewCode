@@ -100,9 +100,13 @@ impl Task {
                             | focus_addon_sdk::AgentSessionCommand::Release,
                         ..
                     }
+                    | Service::AgentJobs {
+                        operation: focus_addon_sdk::AgentJobOperation::Save {
+                            worker_generation: Some(_),
+                            ..
+                        }
+                    }
                     | Service::CancelAgentFetch { .. }
-                    | Service::DeleteAgentIssue { .. }
-                    | Service::PruneClosedAgentIssue { .. }
             )
     }
 }
@@ -251,6 +255,50 @@ impl Addons {
         }
     }
 
+    pub fn switch_workspace(
+        &mut self,
+        workspace: Option<&Path>,
+        runtime: Option<&Runtime>,
+        enabled: &BTreeMap<String, bool>,
+        state: &BTreeMap<String, serde_json::Value>,
+    ) {
+        self.retain_background_processes();
+        self.entries.retain(|addon| addon.manifest.id == "agents");
+        self.restarting.clear();
+        self.active = None;
+        self.credentials = None;
+        self.manager = Default::default();
+        self.enable_update_checks();
+        self.set_workspace_storage(workspace);
+        self.discover(enabled);
+        if let Some(root) = &self.storage_root {
+            for addon in &mut self.entries {
+                addon.storage = root.join("addon-data").join(&addon.manifest.id);
+            }
+        }
+        self.apply_settings(enabled, state);
+        self.sync(workspace, runtime);
+    }
+
+    fn retain_background_processes(&mut self) {
+        for addon in &mut self.entries {
+            if addon.manifest.id == "agents" {
+                continue;
+            }
+            if let Some(process) = addon.process.take() {
+                if self.agent_broker.has_sessions(addon.incarnation) {
+                    self.agent_broker
+                        .park(addon.manifest.id.clone(), addon.incarnation, process);
+                } else {
+                    self.retiring
+                        .insert(addon.manifest.id.clone(), process.retire());
+                }
+            }
+            addon.error = None;
+            addon.working = false;
+        }
+    }
+
     pub fn sync(&mut self, workspace: Option<&Path>, runtime: Option<&Runtime>) {
         let workspace = workspace.map(Path::to_path_buf);
         if self.context.workspace == workspace && self.runtime.as_ref() == runtime {
@@ -265,6 +313,7 @@ impl Addons {
         self.context.runtime = runtime.map(Into::into);
         self.runtime = runtime.cloned();
         self.context.generation = self.context.generation.wrapping_add(1);
+        self.agent_broker.published.clear();
         self.stop_language();
         self.language_idle = None;
         self.language_paths.clear();
@@ -403,6 +452,10 @@ impl Addons {
             self.respond(task, ServiceReply::error("context", "Workspace changed"));
             return;
         }
+        if matches!(task.call.service, Service::AgentJobs { .. }) {
+            self.workspace_agent_jobs(task, ctx);
+            return;
+        }
         if task.call.service.issue_provider().is_some() {
             self.route_issue_queue(task, ctx);
             return;
@@ -443,9 +496,13 @@ impl Addons {
                 return;
             }
             match &task.call.service {
-                Service::CancelAgentFetch { job_id } => {
+                Service::CancelAgentFetch { workspace, job_id } => {
                     for ((incarnation, _), fetch) in &self.agent_broker.fetches {
-                        if *incarnation == task.process_generation && &fetch.job_id == job_id {
+                        if *incarnation == task.process_generation
+                            && &fetch.job_id == job_id
+                            && workspace.as_ref().or(self.context.workspace.as_ref())
+                                == Some(&fetch.workspace)
+                        {
                             fetch.cancel.store(true, Ordering::SeqCst);
                         }
                     }
@@ -530,7 +587,11 @@ impl Addons {
                 .map(|addon| {
                     (
                         addon.manifest.id.clone(),
-                        (addon.directory.clone(), addon.binding.clone()),
+                        (
+                            addon.directory.clone(),
+                            addon.binding.clone(),
+                            addon.seed.clone(),
+                        ),
                     )
                 })
                 .collect()
@@ -570,11 +631,15 @@ impl Addons {
             addon.working = true;
         }
         *self.host_tasks.entry(task.addon.clone()).or_default() += 1;
-        let fetch_cancel = if let Service::AgentFetch { job_id, .. } = &task.call.service {
+        let fetch_cancel = if let Service::AgentFetch {
+            workspace, job_id, ..
+        } = &task.call.service
+        {
             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.agent_broker.fetches.insert(
                 (task.process_generation, task.request),
                 agent_broker::AgentFetch {
+                    workspace: workspace.clone(),
                     job_id: job_id.clone(),
                     cancel: cancel.clone(),
                 },
@@ -598,15 +663,19 @@ impl Addons {
             } else if let Service::DeleteAgentIssue { id, group, .. }
             | Service::PruneClosedAgentIssue { id, group } = &execution_service
             {
-                crate::app_paths::agents()
-                    .map_err(|error| error.to_string())
-                    .and_then(|root| {
-                        agent_broker::delete_issue(
-                            &root,
+                workspace
+                    .as_deref()
+                    .ok_or_else(|| "Open the job workspace first".to_owned())
+                    .and_then(|workspace| {
+                        let store = agent_broker::store::Store::new(
+                            workspace,
+                            runtime.as_ref().map(Into::into),
+                        )?;
+                        agent_broker::delete_workspace_issue(
+                            &store,
+                            runtime.as_ref(),
                             id,
                             group,
-                            workspace.as_deref(),
-                            runtime.as_ref(),
                             &deletion_harnesses,
                             pruning_sources.as_deref(),
                             matches!(
@@ -624,10 +693,15 @@ impl Addons {
                     })
                     .unwrap_or_else(|error| ServiceReply::error("agent", error))
             } else if let Service::RemoveAgentJob { id } = &execution_service {
-                crate::app_paths::agents()
-                    .map_err(|e| e.to_string())
-                    .and_then(|root| {
-                        agent_broker::remove_published(&root, id, workspace.as_deref())
+                workspace
+                    .as_deref()
+                    .ok_or_else(|| "Open the job workspace first".to_owned())
+                    .and_then(|workspace| {
+                        let store = agent_broker::store::Store::new(
+                            workspace,
+                            runtime.as_ref().map(Into::into),
+                        )?;
+                        agent_broker::remove_workspace_job(&store, id)
                     })
                     .map(|_| ServiceReply::success("Job removed"))
                     .unwrap_or_else(|e| ServiceReply::error("agent", e))
@@ -734,7 +808,15 @@ impl Addons {
             {
                 addon.working = false;
             }
-            self.respond(completion.task, completion.reply);
+            let reply = if matches!(completion.task.call.service, Service::AgentJobs { .. })
+                && !completion.task.background()
+                && completion.task.call.generation != self.context.generation
+            {
+                ServiceReply::error("context", "Workspace changed")
+            } else {
+                completion.reply
+            };
+            self.respond(completion.task, reply);
         }
         let mut tasks = Vec::new();
         let mut assistant_events = Vec::new();

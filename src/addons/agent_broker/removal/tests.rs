@@ -52,6 +52,8 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, AgentRecord) {
         workspace: repo.clone(),
         worktree,
         worktree_runtime: None,
+        container_worktree: false,
+        session_in_container: None,
         request: focus_addon_sdk::AgentRequest {
             key: "owner/repo#1".into(),
             assistant: "codex".into(),
@@ -256,7 +258,6 @@ fn force_issue_deletion_discards_local_files_but_respects_git_worktree_lock() {
             &root,
             &record.id,
             &record.id,
-            None,
             None,
             &Harnesses::new(),
             None,
@@ -489,7 +490,7 @@ fn session_cleanup_uses_only_a_compatible_current_attachment() {
         container_id: "rebuilt-container-B".into(),
         ..saved.clone()
     };
-    let selected = deletion_runtime(Some(&saved), Some(&current), &workspace, &workspace)
+    let selected = deletion_runtime(true, Some(&current), &workspace)
         .unwrap()
         .unwrap();
     assert_eq!(selected.container_id, "rebuilt-container-B");
@@ -501,7 +502,7 @@ fn session_cleanup_uses_only_a_compatible_current_attachment() {
     assert!(args.contains(&std::ffi::OsString::from("rebuilt-container-B")));
     assert!(!args.contains(&std::ffi::OsString::from("old-container-A")));
     assert!(
-        deletion_runtime(Some(&saved), None, &workspace, &workspace)
+        deletion_runtime(true, None, &workspace)
             .unwrap_err()
             .contains("Reconnect")
     );
@@ -509,16 +510,51 @@ fn session_cleanup_uses_only_a_compatible_current_attachment() {
         host_workspace: other.clone(),
         ..current.clone()
     };
-    assert!(deletion_runtime(Some(&saved), Some(&unrelated), &workspace, &workspace).is_err());
-    assert!(deletion_runtime(Some(&saved), Some(&current), &workspace, &other).is_err());
+    assert!(deletion_runtime(true, Some(&unrelated), &workspace).is_err());
+    assert!(selected.container_path(&other).is_err());
     assert!(
-        deletion_runtime(None, Some(&unrelated), &workspace, &workspace)
+        deletion_runtime(false, Some(&unrelated), &workspace)
             .unwrap()
             .is_none()
     );
+    assert!(deletion_runtime(false, None, &workspace).unwrap().is_none());
+}
+
+#[test]
+fn workspace_issue_deletion_clears_the_metadata_and_keeps_the_branch() {
+    if isolated_removal_test("workspace_issue_deletion_clears_the_metadata_and_keeps_the_branch") {
+        return;
+    }
+    let (_temp, repo, _, mut record) = fixture();
+    let store = Store::new(&repo, None).unwrap();
+    let path = store.root.join("worktrees").join(&record.id);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    command(
+        &repo,
+        &[
+            "worktree",
+            "move",
+            record.worktree.to_str().unwrap(),
+            path.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    record.worktree = path.clone();
+    store.save(&record).unwrap();
     assert!(
-        deletion_runtime(None, None, &workspace, &workspace)
-            .unwrap()
-            .is_none()
+        delete_workspace_issue(
+            &store,
+            None,
+            &record.id,
+            &record.id,
+            &Harnesses::new(),
+            None,
+            false,
+        )
+        .unwrap()
     );
+    assert!(store.read(&record.id).unwrap().is_none());
+    assert!(store.deletion(&record.id).unwrap().is_none());
+    assert!(!path.exists());
+    assert!(command(&repo, &["rev-parse", &record.request.branch]).is_ok());
 }

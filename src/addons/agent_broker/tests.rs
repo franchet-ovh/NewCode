@@ -251,7 +251,9 @@ for line in sys.stdin:
     host.spawn(request(AgentSessionCommand::Reserve, 20), &ctx);
     wait_for_reply(&mut host, 20);
 
+    host.retain_background_processes();
     host.sync(Some(&workspace.join("other-workspace")), None);
+    assert_eq!(host.entries[0].incarnation, source);
     assert!(host.entries[1].process.is_none());
     assert!(host.agent_broker.parked.contains_key(&target));
     host.spawn(request(AgentSessionCommand::Poll, 21), &ctx);

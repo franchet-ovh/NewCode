@@ -496,6 +496,10 @@ impl Action {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Service {
+    /// Workspace metadata operations are restricted to the Agents addon.
+    AgentJobs {
+        operation: AgentJobOperation,
+    },
     /// Restricted to Agents: remove a published job and safely forget its worktree.
     RemoveAgentJob {
         id: String,
@@ -514,6 +518,8 @@ pub enum Service {
     },
     /// Cancel the Agents addon’s outstanding preparation fetch.
     CancelAgentFetch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<PathBuf>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         job_id: Option<String>,
     },

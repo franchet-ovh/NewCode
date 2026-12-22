@@ -273,6 +273,8 @@ fn deletion_replies_keep_both_jobs_on_failure_and_clear_both_on_success() {
         workspace: repo,
         worktree: root.join("worktrees").join(&id),
         worktree_runtime: None,
+        container_worktree: false,
+        session_in_container: None,
         request,
         status: "published".into(),
         message: "Published".into(),
@@ -333,6 +335,8 @@ fn startup_prune_snapshots_github_groups_and_refreshes_deleted_jobs() {
         workspace: repo,
         worktree: PathBuf::new(),
         worktree_runtime: None,
+        container_worktree: false,
+        session_in_container: None,
         request,
         status: "merged".into(),
         message: String::new(),
@@ -1240,4 +1244,86 @@ fn container_fingerprint_matches_host_fingerprint_for_publishable_files() {
     assert_eq!(committed, worktree_fingerprint(&repo).unwrap());
     fs::write(repo.join("new file\n"), "edited").unwrap();
     assert_ne!(committed, fingerprint());
+}
+
+#[test]
+fn switching_workspaces_preserves_the_originating_worker() {
+    use crate::{App, Panel};
+    let (temp, repo, worker, manager, manifest, mut request) = fixture();
+    let script = fs::read_to_string(&worker).unwrap();
+    let marker = temp.path().join("finish");
+    assert!(!marker.to_string_lossy().contains('\''));
+    fs::write(
+        &worker,
+        format!(
+            "#!/bin/sh\nwhile [ ! -f '{}' ]; do sleep 0.05; done\n{script}",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    request.session.selection.mode = "plan".into();
+    let ctx = egui::Context::default();
+    let first_root = manager.root.clone().unwrap();
+    let mut app = App {
+        jobs: manager,
+        ..Default::default()
+    };
+    app.jobs.environment.root = first_root.clone();
+    let job = app
+        .jobs
+        .start(
+            "github".into(),
+            repo.clone(),
+            manifest.clone(),
+            worker.clone(),
+            request.clone(),
+            ctx.clone(),
+        )
+        .unwrap();
+    app.context(
+        focus_addon_sdk::Context {
+            workspace: Some(temp.path().join("other")),
+            ..Default::default()
+        },
+        &ctx,
+    );
+    app.environment(focus_addon_sdk::AgentEnvironment {
+        root: first_root.clone(),
+        workspace_root: Some(temp.path().join("other-agents")),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(app.jobs.records.is_empty());
+    assert!(app.other_jobs[&first_root].owns(&job.id));
+    let blocked = app
+        .jobs
+        .start(
+            "github".into(),
+            temp.path().to_path_buf(),
+            manifest,
+            worker,
+            request,
+            ctx.clone(),
+        )
+        .unwrap_err();
+    assert!(admission_busy(&blocked));
+    fs::write(marker, "").unwrap();
+    app.context(
+        focus_addon_sdk::Context {
+            workspace: Some(repo),
+            ..Default::default()
+        },
+        &ctx,
+    );
+    app.environment(focus_addon_sdk::AgentEnvironment {
+        root: first_root,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(wait(&mut app.jobs, &job.id).status, "completed");
+    assert!(
+        app.jobs.records[&job.id]
+            .session_ids()
+            .any(|id| id == "session-1")
+    );
 }

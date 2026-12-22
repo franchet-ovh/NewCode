@@ -185,6 +185,16 @@ pub fn container_worktree_path(runtime: &Runtime, id: &str) -> Result<PathBuf, S
 
 /// Check every directory in the recorded path before using it. A missing checkout
 /// is normal before creation or after cleanup, but a failed Docker command is an error.
+/// Keep checkout names distinct when a container hosts several workspaces.
+pub fn container_checkout_id(root: &Path, id: &str) -> Result<String, String> {
+    let workspace_key = root
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .ok_or("Missing workspace data directory")?;
+    Ok(job_id(workspace_key, id))
+}
+
 pub fn container_worktree_exists(
     runtime: &Runtime,
     path: &Path,

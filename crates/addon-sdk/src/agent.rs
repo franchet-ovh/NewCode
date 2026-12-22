@@ -108,6 +108,10 @@ pub struct AgentRecord {
     pub worktree: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_runtime: Option<crate::Runtime>,
+    #[serde(default)]
+    pub container_worktree: bool,
+    #[serde(default)]
+    pub session_in_container: Option<bool>,
     pub request: AgentRequest,
     pub status: String,
     pub message: String,
@@ -126,6 +130,18 @@ pub struct AgentRecord {
     pub pr_url: Option<String>,
     #[serde(default)]
     pub tree_fingerprint: Option<String>,
+}
+
+/// Requests for the editor-owned workspace metadata store.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum AgentJobOperation {
+    List,
+    Save {
+        record: Box<AgentRecord>,
+        #[serde(default)]
+        worker_generation: Option<u64>,
+    },
 }
 
 /// Counts of the Agents records for one workspace and its host worker limit.
@@ -326,7 +342,10 @@ pub struct AgentHarness {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AgentEnvironment {
+    /// Global storage for legacy records and worker admission leases.
     pub root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<PathBuf>,
     pub harnesses: Vec<AgentHarness>,
     pub sources: Vec<crate::Manifest>,
     pub selected: String,

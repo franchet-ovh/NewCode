@@ -105,7 +105,7 @@ impl Recovery {
                     Some(Ok(Some(_))) if check.workflow_only() => Phase::Ready,
                     Some(Ok(Some(_))) => {
                         check.deadline = Instant::now() + Duration::from_secs(150);
-                        check.harness(jobs, context, host)
+                        check.harness(context, host)
                     }
                     Some(Ok(None)) => {
                         Phase::Deferred("Issue is no longer eligible for automatic recovery".into())
@@ -141,7 +141,7 @@ impl Recovery {
                     if Instant::now() >= check.deadline {
                         Phase::Deferred("Harness status check timed out".into())
                     } else {
-                        check.harness(jobs, context, host)
+                        check.harness(context, host)
                     }
                 }
                 _ => continue,
@@ -212,33 +212,27 @@ impl Check {
         )
     }
 
-    fn harness(&self, jobs: &jobs::Manager, context: &Context, host: &Host) -> Phase {
+    fn harness(&self, context: &Context, host: &Host) -> Phase {
         // Use the time at which this refresh began, including while polling a pending check.
-        let result = (|| {
-            let root = jobs
-                .root
-                .as_deref()
-                .ok_or("Agents storage is unavailable")?;
-            let runtime_file = root
-                .join("jobs")
-                .join(&self.record.id)
-                .join("session-runtime.json");
-            let runtime = match std::fs::read(runtime_file) {
-                Ok(data) => serde_json::from_slice::<Option<Runtime>>(&data)
-                    .map_err(|error| error.to_string())?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error.to_string()),
-            };
+        let result = (|| -> Result<Service, String> {
             let current = context.runtime.clone().map(Runtime::from);
-            if self.record.session_id.is_some() && current != runtime {
-                return Err("Reconnect the original workspace or Dev Container".into());
+            if self.record.session_id.is_some()
+                && self
+                    .record
+                    .session_in_container
+                    .is_some_and(|container| container != current.is_some())
+            {
+                return Err(
+                    "Attach the required execution environment to resume the retained session"
+                        .into(),
+                );
             }
-            let cwd = if let Some(saved) = &self.record.worktree_runtime {
-                if context.runtime.as_ref() != Some(saved) {
-                    return Err("Reconnect the original Dev Container".into());
-                }
+            let cwd = if self.record.container_worktree {
+                let runtime = current
+                    .as_ref()
+                    .ok_or("Attach a Dev Container to use the retained worktree")?;
                 if self.record.worktree.as_os_str().is_empty() {
-                    saved.workspace_folder.clone()
+                    runtime.workspace_folder.clone()
                 } else {
                     self.record.worktree.clone()
                 }
