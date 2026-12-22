@@ -257,6 +257,7 @@ fn force_issue_deletion_discards_local_files_but_respects_git_worktree_lock() {
             &record.id,
             &record.id,
             None,
+            None,
             &Harnesses::new(),
             None,
             force,
@@ -469,4 +470,55 @@ fn published_job_removal_preserves_busy_open_and_modified_worktrees() {
     fs::remove_dir(&record.worktree).unwrap();
     remove_published(&root, &record.id, None).unwrap();
     assert!(!job.exists());
+}
+
+#[test]
+fn session_cleanup_uses_only_a_compatible_current_attachment() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let other = temp.path().join("other");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let saved = Runtime {
+        host_workspace: workspace.clone(),
+        container_id: "old-container-A".into(),
+        workspace_folder: "/workspace".into(),
+        remote_user: None,
+    };
+    let current = Runtime {
+        container_id: "rebuilt-container-B".into(),
+        ..saved.clone()
+    };
+    let selected = deletion_runtime(Some(&saved), Some(&current), &workspace, &workspace)
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.container_id, "rebuilt-container-B");
+    let args: Vec<_> = selected
+        .command("cleanup")
+        .get_args()
+        .map(|arg| arg.to_owned())
+        .collect();
+    assert!(args.contains(&std::ffi::OsString::from("rebuilt-container-B")));
+    assert!(!args.contains(&std::ffi::OsString::from("old-container-A")));
+    assert!(
+        deletion_runtime(Some(&saved), None, &workspace, &workspace)
+            .unwrap_err()
+            .contains("Reconnect")
+    );
+    let unrelated = Runtime {
+        host_workspace: other.clone(),
+        ..current.clone()
+    };
+    assert!(deletion_runtime(Some(&saved), Some(&unrelated), &workspace, &workspace).is_err());
+    assert!(deletion_runtime(Some(&saved), Some(&current), &workspace, &other).is_err());
+    assert!(
+        deletion_runtime(None, Some(&unrelated), &workspace, &workspace)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        deletion_runtime(None, None, &workspace, &workspace)
+            .unwrap()
+            .is_none()
+    );
 }
