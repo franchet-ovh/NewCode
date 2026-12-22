@@ -62,7 +62,7 @@ fn issue_labels(issue: &Item) -> impl Iterator<Item = &str> + Clone {
         .map(|label| label.name.as_str())
 }
 
-pub(crate) fn label_selection<'a>(
+pub fn label_selection<'a>(
     labels: impl Iterator<Item = &'a str> + Clone,
     caps: &AssistantCapabilities,
 ) -> Result<AssistantSelection, String> {
@@ -98,7 +98,7 @@ fn implementation_mode(caps: &AssistantCapabilities) -> Result<String, String> {
         .map(|m| m.id.clone())
         .ok_or("Selected harness has no implementation mode".into())
 }
-pub(crate) const SKILL: &str = include_str!("../skills/solve-issue/SKILL.md");
+pub(crate) const SKILL: &str = crate::SOLVE_ISSUE_SKILL;
 impl App {
     pub(crate) fn auto_merge_enabled(&self, issue: &Item) -> bool {
         has_label(issue, crate::workflow_labels::AUTOMERGE)
@@ -1278,7 +1278,7 @@ Validation
                     plan_key,
                     String::new(),
                     selection,
-                    include_str!("../skills/plan-issue/SKILL.md"),
+                    crate::PLAN_ISSUE_SKILL,
                     "plan",
                 )
             } else {

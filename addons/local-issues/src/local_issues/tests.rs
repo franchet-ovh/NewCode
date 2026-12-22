@@ -1,5 +1,5 @@
 use super::*;
-use focus_addon_sdk::{AgentHarness, AssistantChoice, AssistantModel, Manifest};
+use focus_addon_sdk::{AgentHarness, AgentResult, AssistantChoice, AssistantModel, Manifest};
 
 pub(crate) fn environment() -> AgentEnvironment {
     let source = Manifest {
@@ -197,7 +197,7 @@ fn saves_plan_and_records_local_handoff_idempotently() {
     let workspace = dir.path();
     let env = environment();
     let mut issue = draft("Run both phases");
-    issue.labels.insert(crate::workflow_labels::READY.into());
+    issue.labels.insert(workflow_labels::READY.into());
     save(workspace, issue, &env).unwrap();
     let plan = queue(workspace, &env).unwrap().pop().unwrap();
     let selection = AssistantSelection {
@@ -214,9 +214,7 @@ fn saves_plan_and_records_local_handoff_idempotently() {
     assert_eq!(issue.plan.as_ref().unwrap().body, "Reviewed plan");
     assert!(issue.labels.contains("ai:model:model"));
     assert!(issue.labels.contains("ai:level:medium"));
-    issue
-        .labels
-        .insert(crate::workflow_labels::VALIDATED.into());
+    issue.labels.insert(workflow_labels::VALIDATED.into());
     save(workspace, issue, &env).unwrap();
 
     let implementation = queue(workspace, &env).unwrap().pop().unwrap();
@@ -227,7 +225,7 @@ fn saves_plan_and_records_local_handoff_idempotently() {
     let issue = list(workspace).unwrap().pop().unwrap();
     assert_eq!(issue.revision, 4);
     assert!(issue.labels.contains(VERIFIED));
-    assert!(issue.labels.contains(crate::workflow_labels::VALIDATED));
+    assert!(issue.labels.contains(workflow_labels::VALIDATED));
     assert_eq!(issue.worktree.as_deref(), Some(record.worktree.as_path()));
     assert!(issue.review_url.is_none());
     assert!(queue(workspace, &env).unwrap().is_empty());
@@ -288,5 +286,26 @@ fn forge_handoff_verifies_only_after_publication_and_rejects_stale_results() {
             .unwrap()
             .labels
             .contains(VERIFIED)
+    );
+}
+
+#[test]
+fn saved_document_preserves_the_existing_serialization_format() {
+    let workspace = tempfile::tempdir().unwrap();
+    save(workspace.path(), draft("Issue"), &environment()).unwrap();
+    let path = workspace.path().join(".focus-editor/issues.json");
+    let contents = fs::read_to_string(path).unwrap();
+    assert!(contents.ends_with('\n'));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&contents).unwrap(),
+        json!({
+            "version": 1,
+            "next_id": 2,
+            "issues": [{
+                "id": 1, "revision": 1, "title": "Issue", "description": "Description",
+                "labels": [], "plan": null, "review_url": null,
+                "worktree": null, "result_attempt": null
+            }]
+        })
     );
 }

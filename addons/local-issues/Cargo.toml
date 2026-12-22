@@ -12,6 +12,7 @@ focus-addon-sdk = { path = "../../crates/addon-sdk" }
 focus-addon-support = { path = "../../crates/addon-support" }
 focus-ci-cd-addon = { path = "../../crates/ci-cd-addon" }
 serde_json = "1"
+tempfile = "3"
 
 [build-dependencies]
 serde_json = "1"

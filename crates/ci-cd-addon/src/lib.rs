@@ -623,3 +623,10 @@ pub mod workflow_labels {
     pub const ISSUE: &[&str] = &[READY, VALIDATED, RUNNING, ASKING];
     pub const GITHUB_REVIEW: &[&str] = &[AUTOMERGE, AUTO_MERGE, FIX_TESTS];
 }
+
+/// Shared label-based implementation selection for issue providers.
+pub use automation::label_selection;
+/// Instructions used for implementation requests.
+pub const SOLVE_ISSUE_SKILL: &str = include_str!("../skills/solve-issue/SKILL.md");
+/// Instructions used for planning requests.
+pub const PLAN_ISSUE_SKILL: &str = include_str!("../skills/plan-issue/SKILL.md");

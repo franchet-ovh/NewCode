@@ -545,6 +545,7 @@ dependencies = [
  "focus-addon-support",
  "focus-ci-cd-addon",
  "serde_json",
+ "tempfile",
  "toml",
 ]
 
