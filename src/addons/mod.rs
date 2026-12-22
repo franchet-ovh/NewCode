@@ -606,6 +606,7 @@ impl Addons {
                             id,
                             group,
                             workspace.as_deref(),
+                            runtime.as_ref(),
                             &deletion_harnesses,
                             pruning_sources.as_deref(),
                             matches!(

@@ -35,11 +35,13 @@ pub(in crate::addons) fn remove_published(
     fs::remove_dir_all(directory).map_err(|error| error.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::addons) fn delete_issue(
     root: &Path,
     id: &str,
     group: &str,
     workspace: Option<&Path>,
+    attached_runtime: Option<&Runtime>,
     harnesses: &Harnesses,
     pruning_sources: Option<&[Manifest]>,
     force: bool,
@@ -85,10 +87,11 @@ pub(in crate::addons) fn delete_issue(
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(error.to_string()),
         };
-        let command = if let Some(runtime) = &runtime {
+        let runtime = deletion_runtime(runtime.as_ref(), attached_runtime, &record.workspace, cwd)?;
+        let command = if let Some(runtime) = runtime {
             container::session_deletion_command(manifest, runtime, cwd).map_err(|error| {
                 format!(
-                    "Reconnect the original Dev Container to delete its saved sessions: {error}"
+                    "Reconnect the job workspace Dev Container to delete its saved sessions: {error}"
                 )
             })?
         } else {
@@ -120,6 +123,37 @@ pub(in crate::addons) fn delete_issue(
         should_delete,
         delete_sessions,
     )
+}
+
+// A saved runtime identifies container-backed sessions, but its container ID may
+// have been replaced by a rebuild. Only the current workspace attachment is usable.
+fn deletion_runtime<'a>(
+    saved: Option<&Runtime>,
+    attached: Option<&'a Runtime>,
+    workspace: &Path,
+    cwd: &Path,
+) -> Result<Option<&'a Runtime>, String> {
+    if saved.is_none() {
+        return Ok(None);
+    }
+    let validate = || {
+        let runtime = attached.ok_or("No Dev Container is attached".to_owned())?;
+        let workspace = workspace
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let attached_workspace = runtime
+            .host_workspace
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        if workspace != attached_workspace {
+            return Err("The attached Dev Container belongs to another workspace".into());
+        }
+        runtime.container_path(cwd)?;
+        Ok(Some(runtime))
+    };
+    validate().map_err(|error: String| {
+        format!("Reconnect the job workspace Dev Container to delete its saved sessions: {error}")
+    })
 }
 
 fn delete_issue_with(
