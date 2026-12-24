@@ -1,4 +1,4 @@
-//! Text widget and line number gutter shared by the editor and the WASM experiment.
+//! Text widget and line number gutter shared by the editor.
 
 use eframe::egui::{self, Color32, TextStyle, text::CCursor};
 
