@@ -3,7 +3,7 @@ name = "Images"
 category = "Utilities"
 description = "View PNG, JPEG, GIF, WebP, and SVG files in editor tabs."
 publisher = "Focus Editor project"
-version = "0.1.0"
+version = "0.1.1"
 editor_version_req = ">=0.8.3, <0.9.0"
 protocol = 1
 executable = "focus-addon-images"
