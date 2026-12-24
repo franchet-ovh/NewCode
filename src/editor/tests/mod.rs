@@ -58,6 +58,8 @@ pub(super) fn test_app() -> EditorApp {
         git_ui: crate::git_ui::GitUi::default(),
         addons: crate::addons::Addons::default(),
         updates: Default::default(),
+        log_preferences: Default::default(),
+        log_preferences_path: PathBuf::from("/tmp/focus-logging-test-unused.toml"),
         search_query: String::new(),
         workspace_search: Default::default(),
         pending_editor_cursor: None,

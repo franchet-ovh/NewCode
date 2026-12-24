@@ -150,6 +150,7 @@ pub(crate) struct Addons {
     pub notice: Option<String>,
     cache: crate::assistant_ui::content::CommonMarkCache,
     manager: manager::Manager,
+    log_levels: BTreeMap<String, crate::logging::Level>,
     assistants: assistant::Broker,
     agent_broker: agent_broker::Broker,
 }
@@ -188,6 +189,7 @@ impl Default for Addons {
             notice: None,
             cache: Default::default(),
             manager: Default::default(),
+            log_levels: Default::default(),
             assistants: Default::default(),
             agent_broker: Default::default(),
         }
@@ -238,6 +240,10 @@ impl Addons {
             .as_ref()
             .map(|root| root.join("addon-data").join(id))
             .ok_or_else(|| "Workspace add-on storage is unavailable".into())
+    }
+
+    pub fn set_log_levels(&mut self, levels: &BTreeMap<String, crate::logging::Level>) {
+        self.log_levels = levels.clone();
     }
 
     pub fn apply_settings(
@@ -364,6 +370,11 @@ impl Addons {
         if self.installation_pending(&id) || self.retiring.contains_key(&id) {
             return;
         }
+        let log_level = self
+            .log_levels
+            .get(&id)
+            .copied()
+            .unwrap_or_else(crate::logging::editor_level);
         if self
             .entries
             .iter()
@@ -415,7 +426,7 @@ impl Addons {
                     },
                 };
                 addon.use_binding(binding.clone());
-                match Process::start_bound(binding, &context, ctx) {
+                match Process::start_bound(binding, &context, ctx, log_level) {
                     Ok(process) => {
                         addon.process = Some(process);
                         addon.error = None;

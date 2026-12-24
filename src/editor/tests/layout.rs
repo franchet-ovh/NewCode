@@ -189,3 +189,31 @@ fn glacier_appearance_keeps_activity_icons_visible_in_each_state() {
         }));
     }
 }
+
+#[test]
+fn editor_log_level_persists_for_the_next_launch_without_changing_this_one() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = test_app();
+    app.log_preferences_path = root.path().join("logging.toml");
+    let active = crate::logging::editor_level();
+    let ctx = egui::Context::default();
+    app.save_editor_log_level(&ctx, Some(crate::logging::Level::Debug));
+    assert_eq!(
+        app.log_preferences.editor,
+        Some(crate::logging::Level::Debug)
+    );
+    assert_eq!(
+        crate::logging::config::load(&app.log_preferences_path).editor,
+        Some(crate::logging::Level::Debug)
+    );
+    assert_eq!(crate::logging::editor_level(), active);
+    assert!(app.status.contains("Restart the editor"));
+
+    let blocker = root.path().join("blocker");
+    std::fs::write(&blocker, "not a directory").unwrap();
+    app.log_preferences_path = blocker.join("logging.toml");
+    let previous = app.log_preferences.clone();
+    app.save_editor_log_level(&ctx, Some(crate::logging::Level::Warn));
+    assert_eq!(app.log_preferences, previous);
+    assert!(app.status.contains("Could not save editor log level"));
+}

@@ -115,10 +115,77 @@ impl EditorApp {
                 }
             });
             theme::card(ui, |ui| {
+                ui.strong("Logging");
+                theme::text(
+                    ui,
+                    "Restart the editor to apply. Command-line --log-level and RUST_LOG take precedence.",
+                    focus_addon_sdk::TextRole::Muted,
+                );
+                let mut selected = self.log_preferences.editor;
+                let label = selected.map_or("Use launch default", crate::logging::Level::label);
+                ui.scope(|ui| {
+                    ui.spacing_mut().interact_size.y = control_height;
+                    egui::ComboBox::from_id_salt("settings_editor_log_level")
+                        .width(ui.available_width())
+                        .truncate()
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), control_height],
+                                    egui::Button::selectable(
+                                        selected.is_none(),
+                                        "Use launch default",
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                selected = None;
+                            }
+                            for level in crate::logging::Level::ALL {
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), control_height],
+                                        egui::Button::selectable(
+                                            selected == Some(level),
+                                            level.label(),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    selected = Some(level);
+                                }
+                            }
+                        });
+                });
+                if selected != self.log_preferences.editor {
+                    self.save_editor_log_level(ui.ctx(), selected);
+                }
+            });
+            theme::card(ui, |ui| {
                 ui.strong("Updates");
                 self.updates.settings_controls(ui, control_height);
             });
         });
+    }
+
+    pub(super) fn save_editor_log_level(
+        &mut self,
+        ctx: &egui::Context,
+        level: Option<crate::logging::Level>,
+    ) {
+        let mut next = self.log_preferences.clone();
+        next.editor = level;
+        match crate::logging::config::write(&self.log_preferences_path, &next) {
+            Ok(()) => {
+                self.log_preferences = next;
+                self.status = "Editor log level saved. Restart the editor to apply.".into();
+            }
+            Err(error) => {
+                self.status = format!("Could not save editor log level: {error}");
+            }
+        }
+        ctx.request_repaint();
     }
 
     pub(super) fn select_layout(&mut self, ctx: &egui::Context, layout: Layout) {

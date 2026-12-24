@@ -129,3 +129,39 @@ fn failed_addon_settings_save_rolls_back_state_and_requires_a_workspace() {
     );
     assert_eq!(app.settings.addon_state, previous);
 }
+
+#[test]
+fn addon_log_levels_save_per_editor_without_a_workspace_and_roll_back_on_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = test_app();
+    app.log_preferences_path = root.path().join("logging.toml");
+    assert!(app.settings.workspace.is_none());
+
+    app.save_addon_log_level("codex", Some(crate::logging::Level::Debug))
+        .unwrap();
+    let loaded = crate::logging::config::load(&app.log_preferences_path);
+    assert_eq!(
+        loaded.addons.get("codex"),
+        Some(&crate::logging::Level::Debug)
+    );
+    assert_eq!(app.log_preferences, loaded);
+
+    app.save_addon_log_level("codex", None).unwrap();
+    let loaded = crate::logging::config::load(&app.log_preferences_path);
+    assert!(!loaded.addons.contains_key("codex"));
+    assert_eq!(app.log_preferences, loaded);
+
+    let blocker = root.path().join("blocker");
+    std::fs::write(&blocker, "not a directory").unwrap();
+    app.log_preferences_path = blocker.join("logging.toml");
+    app.log_preferences
+        .addons
+        .insert("opencode".into(), crate::logging::Level::Trace);
+    let previous = app.log_preferences.clone();
+    assert!(
+        app.save_addon_log_level("opencode", Some(crate::logging::Level::Error))
+            .unwrap_err()
+            .contains("Cannot save addon log level")
+    );
+    assert_eq!(app.log_preferences, previous);
+}

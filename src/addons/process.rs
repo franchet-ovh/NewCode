@@ -96,13 +96,14 @@ impl Process {
         ctx: &egui::Context,
     ) -> Result<Self, String> {
         let binding = super::packages::Binding::legacy_fixture(directory, manifest)?;
-        Self::start_bound(Arc::new(binding), context, ctx)
+        Self::start_bound(Arc::new(binding), context, ctx, crate::logging::Level::Info)
     }
 
     pub(super) fn start_bound(
         binding: Arc<super::packages::Binding>,
         context: &Context,
         ctx: &egui::Context,
+        level: crate::logging::Level,
     ) -> Result<Self, String> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let retiring = Arc::new(AtomicBool::new(false));
@@ -131,8 +132,13 @@ impl Process {
                     )));
                     worker_ctx.request_repaint();
                 };
-                let (command, translated, handle) =
-                    super::container::prepare(&manifest, &context, &worker_cancel, progress)?;
+                let (command, translated, handle) = super::container::prepare(
+                    &manifest,
+                    &context,
+                    &worker_cancel,
+                    level,
+                    progress,
+                )?;
                 (command, translated, Some(handle))
             } else {
                 (
@@ -147,7 +153,7 @@ impl Process {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             restrict_credentials(&mut command, &manifest);
-            command.env("FOCUS_ADDON_LOG_LEVEL", log::max_level().as_str());
+            command.env("FOCUS_ADDON_LOG_LEVEL", level.environment_name());
             if worker_cancel.load(Ordering::Relaxed) {
                 return Err("Addon launch cancelled".into());
             }
@@ -234,16 +240,11 @@ impl Process {
                     {
                         break;
                     }
-                    for line in crate::logging::redaction::sanitize(&String::from_utf8_lossy(&line))
-                    {
-                        let (level, text) =
-                            line.split_once(' ').unwrap_or(("DEBUG", line.as_str()));
-                        log::log!(
-                            level.parse::<log::Level>().unwrap_or(log::Level::Debug),
-                            "Addon {}: {}",
-                            id,
-                            text
-                        );
+                    let line = String::from_utf8_lossy(&line);
+                    let (reported, text) = line.split_once(' ').unwrap_or(("DEBUG", &line));
+                    let reported = reported.parse::<log::Level>().unwrap_or(log::Level::Debug);
+                    if level.allows(reported) {
+                        crate::logging::addon(&id, reported, text);
                     }
                 }
             });

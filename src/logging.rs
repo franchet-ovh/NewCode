@@ -1,8 +1,19 @@
 //! Logging configuration and launch argument parsing; protocol content is Debug-only.
-use std::{ffi::OsString, io::Write, path::PathBuf, str::FromStr};
+use std::{
+    ffi::OsString,
+    io::Write,
+    path::PathBuf,
+    str::FromStr,
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+pub(crate) mod config;
 pub(crate) mod process;
 pub(crate) mod redaction;
 pub(crate) mod session;
+pub(crate) use config::{Level, Preferences};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Arguments {
@@ -225,8 +236,50 @@ fn filter(level: Option<log::LevelFilter>, environment: Option<String>) -> Strin
             .unwrap_or_else(|| "warn,focus_editor=info".into())
     }
 }
+fn rust_log_editor_level(environment: &str) -> Level {
+    environment
+        .split(',')
+        .filter_map(|directive| {
+            directive
+                .trim()
+                .rsplit('=')
+                .next()
+                .and_then(|value| log::LevelFilter::from_str(value.trim()).ok())
+        })
+        .map(Level::from_filter)
+        .reduce(Level::most_verbose)
+        .unwrap_or(Level::Info)
+}
+fn resolve(
+    arguments: &Arguments,
+    preferences: &Preferences,
+    environment: Option<String>,
+) -> (String, Level) {
+    if let Some(level) = arguments.level {
+        (filter(Some(level), None), Level::from_filter(level))
+    } else if let Some(environment) = environment.filter(|v| !v.trim().is_empty()) {
+        let inherited = rust_log_editor_level(&environment);
+        (environment, inherited)
+    } else if let Some(level) = preferences.editor {
+        (filter(Some(level.filter()), None), level)
+    } else {
+        (filter(None, None), Level::Info)
+    }
+}
+static ACTIVE_EDITOR_LEVEL: LazyLock<Mutex<Level>> = LazyLock::new(|| Mutex::new(Level::Info));
+static DISK: LazyLock<Mutex<Option<std::fs::File>>> = LazyLock::new(|| Mutex::new(None));
+static READY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn editor_level() -> Level {
+    *ACTIVE_EDITOR_LEVEL
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
 pub(crate) fn init(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
-    init_at(arguments, &session::log_path()?)
+    let preferences = config::path()
+        .map(|path| config::load(&path))
+        .unwrap_or_default();
+    init_with(arguments, &preferences, &session::log_path()?)
 }
 
 pub(crate) fn init_server(
@@ -245,56 +298,103 @@ fn init_at(
     arguments: &Arguments,
     path: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let filter = filter(arguments.level, std::env::var("RUST_LOG").ok());
+    init_with(arguments, &Preferences::default(), path)
+}
+
+fn init_with(
+    arguments: &Arguments,
+    preferences: &Preferences,
+    path: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (filter, inherited_level) = resolve(arguments, preferences, std::env::var("RUST_LOG").ok());
     let detached = std::env::args_os().any(|a| a == "--focus-editor-detached");
     let disk = if detached {
         None
     } else {
         Some(session::fresh_file(path)?)
     };
-    let disk = std::sync::Mutex::new(disk);
     let mut logger = env_logger::Builder::new();
     logger
         .parse_filters(&filter)
         .target(env_logger::Target::Stderr)
         .format(move |buffer, record| {
             let timestamp = buffer.timestamp_millis().to_string();
-            let source = session::Source::from_target(record.target());
             // Protocol records are already redacted and bounded before reaching the facade.
             let messages = redaction::sanitize(&record.args().to_string());
             for message in messages {
-                let text = format!(
-                    "{} {:5} pid={} [{}] {}",
-                    timestamp,
+                let text = publish(
+                    &timestamp,
                     record.level(),
-                    std::process::id(),
                     record.target(),
-                    message
+                    message,
+                    !matches!(record.target().split("::").next(), Some("egui" | "epaint")),
                 );
-                // egui/epaint can log while holding the context lock. Waking that same
-                // context here would recursively acquire it and deadlock the renderer.
-                let repaint =
-                    !matches!(record.target().split("::").next(), Some("egui" | "epaint"));
-                session::push(
-                    session::Entry {
-                        timestamp: timestamp.clone(),
-                        level: record.level(),
-                        source,
-                        text: text.clone(),
-                    },
-                    repaint,
-                );
-                if let Some(file) = disk.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-                    && let Err(error) = writeln!(file, "{text}").and_then(|_| file.flush())
-                {
-                    eprintln!("Could not write current-session application log: {error}");
-                }
                 writeln!(buffer, "{text}")?;
             }
             Ok(())
         });
     logger.try_init()?;
+    *DISK.lock().unwrap_or_else(|error| error.into_inner()) = disk;
+    *ACTIVE_EDITOR_LEVEL
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = inherited_level;
+    READY.store(true, Ordering::Release);
     Ok(())
+}
+
+fn publish(
+    timestamp: &str,
+    level: log::Level,
+    target: &str,
+    message: String,
+    repaint: bool,
+) -> String {
+    let source = session::Source::from_target(target);
+    let text = format!(
+        "{} {:5} pid={} [{}] {}",
+        timestamp,
+        level,
+        std::process::id(),
+        target,
+        message
+    );
+    session::push(
+        session::Entry {
+            timestamp: timestamp.to_owned(),
+            level,
+            source,
+            text: text.clone(),
+        },
+        repaint,
+    );
+    if let Some(file) = DISK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_mut()
+        && let Err(error) = writeln!(file, "{text}").and_then(|_| file.flush())
+    {
+        eprintln!("Could not write current-session application log: {error}");
+    }
+    text
+}
+
+/// Addon stderr has already passed that process's selected level. Publishing it
+/// directly keeps one verbose addon from changing the editor's own filter.
+pub(crate) fn addon(id: &str, level: log::Level, message: &str) {
+    if !READY.load(Ordering::Acquire) || message.trim().is_empty() {
+        return;
+    }
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .to_string();
+    let target = format!("focus_editor::addons::{id}");
+    let detail = format!("Addon {id}: {message}");
+    for message in redaction::sanitize(&detail) {
+        let text = publish(&timestamp, level, &target, message, true);
+        let _ = writeln!(std::io::stderr().lock(), "{text}");
+    }
 }
 
 /// Subprocess diagnostics are never protocol payloads or terminal contents.

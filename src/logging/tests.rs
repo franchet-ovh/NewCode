@@ -4,6 +4,7 @@ fn logger_records_current_session_to_both_sinks_and_redacts() {
         let path = std::path::PathBuf::from(root).join("launch.log");
         super::init_at(&super::Arguments::default(), &path).unwrap();
         assert!(super::session::snapshot().is_empty());
+        super::addon("example", log::Level::Debug, "addon-debug-marker");
         log::info!(target:"focus_editor::git_ui", "git-session-marker");
         let context = eframe::egui::Context::default();
         super::session::attach(&context);
@@ -62,11 +63,17 @@ fn logger_records_current_session_to_both_sinks_and_redacts() {
                 .iter()
                 .any(|e| e.source == super::session::Source::Addons && e.level == log::Level::Warn)
         );
+        assert!(records.iter().any(|e| {
+            e.source == super::session::Source::Addons
+                && e.level == log::Level::Debug
+                && e.text.contains("addon-debug-marker")
+        }));
         assert!(records.iter().all(|e| !e.text.contains("do-not-expose")));
         let disk = std::fs::read_to_string(path).unwrap();
         assert!(!disk.contains("old-history"));
         assert!(!disk.contains("do-not-expose"));
         assert_eq!(disk.matches("git-session-marker").count(), 1);
+        assert!(disk.contains("addon-debug-marker"));
         return;
     }
     let root = std::env::temp_dir().join(format!("focus-logger-smoke-{}", std::process::id()));
@@ -365,4 +372,40 @@ fn panels_is_an_opt_in_independent_of_window_mode() {
             .workspace,
         Some("--panels".into())
     );
+}
+
+use super::config::Preferences;
+
+#[test]
+fn saved_levels_obey_launch_and_environment_precedence() {
+    let preferences = Preferences {
+        editor: Some(Level::Debug),
+        addons: Default::default(),
+    };
+    let (filter, inherited) = resolve(
+        &Arguments {
+            level: Some(log::LevelFilter::Warn),
+            ..Default::default()
+        },
+        &preferences,
+        Some("debug".into()),
+    );
+    assert!(filter.contains("focus_editor=warn"));
+    assert_eq!(inherited, Level::Warn);
+
+    let (filter, inherited) = resolve(
+        &Arguments::default(),
+        &preferences,
+        Some("warn,focus_editor::git_ui=debug".into()),
+    );
+    assert_eq!(filter, "warn,focus_editor::git_ui=debug");
+    assert_eq!(inherited, Level::Debug);
+
+    let (filter, inherited) = resolve(&Arguments::default(), &preferences, None);
+    assert!(filter.contains("focus_editor=debug"));
+    assert_eq!(inherited, Level::Debug);
+
+    let (filter, inherited) = resolve(&Arguments::default(), &Preferences::default(), None);
+    assert_eq!(filter, "warn,focus_editor=info");
+    assert_eq!(inherited, Level::Info);
 }
