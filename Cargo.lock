@@ -1702,9 +1702,6 @@ dependencies = [
  "tiny_http",
  "toml",
  "ttf-parser",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
  "webbrowser",
  "zeroize",
 ]

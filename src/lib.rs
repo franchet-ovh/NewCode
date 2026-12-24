@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 mod filesystem;
 use focus_addon_support::assistant_ui;
 mod addons;
