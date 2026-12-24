@@ -43,8 +43,13 @@ pub trait Panel {
 }
 pub fn run(mut panel: impl Panel) -> Result<(), String> {
     let level = std::env::var("FOCUS_ADDON_LOG_LEVEL").unwrap_or_else(|_| "info".into());
+    let filter = if level.eq_ignore_ascii_case("off") {
+        "off".to_owned()
+    } else {
+        format!("warn,focus_addon={level}")
+    };
     let _ = env_logger::Builder::new()
-        .parse_filters(&format!("warn,focus_addon={level}"))
+        .parse_filters(&filter)
         .format(|buf, record| {
             use std::io::Write;
             writeln!(buf, "{} {}", record.level(), record.args())

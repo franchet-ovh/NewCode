@@ -37,6 +37,7 @@ pub(super) struct Manager {
     restart: Option<String>,
     changing: Option<String>,
     settings: Option<settings::Draft>,
+    log_level: Option<settings::LogLevelDraft>,
     settings_update: Option<settings::SettingsUpdate>,
     agent_parallelism: Option<(u64, String)>,
     update_checks: bool,
@@ -82,6 +83,7 @@ impl Default for Manager {
             restart: None,
             changing: None,
             settings: None,
+            log_level: None,
             settings_update: None,
             agent_parallelism: None,
             update_checks: false,
@@ -158,8 +160,12 @@ impl Addons {
         self.manager.settings_update.take()
     }
 
-    pub fn settings_saved(&mut self, result: Result<(), String>) {
-        if self.manager.selected.as_deref() == Some("agents") {
+    pub fn settings_saved(&mut self, result: Result<(), String>, log_level: bool) {
+        if log_level {
+            if let Some(draft) = &mut self.manager.log_level {
+                draft.saved(result);
+            }
+        } else if self.manager.selected.as_deref() == Some("agents") {
             self.manager.error = result.err();
         } else if let Some(draft) = &mut self.manager.settings {
             draft.saved(result);
@@ -982,6 +988,17 @@ impl Addons {
                         ) {
                             self.manager.settings_update = Some(update);
                         }
+                        let configured_log_level = self.log_levels.get(&id).copied();
+                        if let Some(update) = settings::show_log_level(
+                            ui,
+                            &mut self.manager.log_level,
+                            addon,
+                            self.context.generation,
+                            configured_log_level,
+                            !manager_busy,
+                        ) {
+                            self.manager.settings_update = Some(update);
+                        }
                     }
                     if let (Some(catalog), Some(package)) = (&self.manager.catalog, remote) {
                         theme::card(ui, |ui| {
@@ -1242,6 +1259,7 @@ impl Addons {
                     self.manager.settings_update = Some(settings::SettingsUpdate {
                         addon: "agents".into(),
                         values: BTreeMap::from([("max_parallel_tasks".into(), task_limit.clone())]),
+                        log_level: None,
                     });
                 }
             });
@@ -1298,6 +1316,7 @@ impl Addons {
                         self.manager.settings_update = Some(settings::SettingsUpdate {
                             addon: "agents".into(),
                             values: BTreeMap::from([(key.into(), selected.into())]),
+                            log_level: None,
                         });
                     }
                     if !current.is_empty()
@@ -1324,7 +1343,7 @@ impl Addons {
                         }
                     });
                 if selected != current {
-                    self.manager.settings_update = Some(settings::SettingsUpdate { addon: "agents".into(), values: BTreeMap::from([("harness".into(), selected.clone())]) });
+                    self.manager.settings_update = Some(settings::SettingsUpdate { addon: "agents".into(), values: BTreeMap::from([("harness".into(), selected.clone())]), log_level: None });
                 }
                 if let Some(entry) = self.entries.iter().find(|a| a.manifest.id == selected) {
                     if !entry.enabled && ui.button(format!("Enable {}", entry.manifest.name)).clicked() { action = Some(Action::Enable(selected.clone(), true)); }

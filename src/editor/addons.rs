@@ -7,11 +7,37 @@ impl EditorApp {
             .addons
             .manager_central(ui, &mut self.settings.addon_enabled);
         if let Some(update) = self.addons.take_settings_update() {
-            let result = self.save_addon_settings(&update.addon, update.values);
-            self.addons.settings_saved(result);
+            let log_level = update.log_level.is_some();
+            let result = if let Some(level) = update.log_level {
+                self.save_addon_log_level(&update.addon, level)
+            } else {
+                self.save_addon_settings(&update.addon, update.values)
+            };
+            self.addons.settings_saved(result, log_level);
             ui.ctx().request_repaint();
         }
         visible
+    }
+
+    fn save_addon_log_level(
+        &mut self,
+        id: &str,
+        level: Option<crate::logging::Level>,
+    ) -> Result<(), String> {
+        let mut next = self.log_preferences.clone();
+        match level {
+            Some(level) => {
+                next.addons.insert(id.into(), level);
+            }
+            None => {
+                next.addons.remove(id);
+            }
+        }
+        crate::logging::config::write(&self.log_preferences_path, &next)
+            .map_err(|error| format!("Cannot save addon log level: {error}"))?;
+        self.log_preferences = next;
+        self.addons.set_log_levels(&self.log_preferences.addons);
+        Ok(())
     }
 
     fn save_addon_settings(

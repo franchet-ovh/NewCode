@@ -99,6 +99,8 @@ pub(crate) struct EditorApp {
     git_ui: crate::git_ui::GitUi,
     addons: crate::addons::Addons,
     updates: crate::updates::Updates,
+    log_preferences: crate::logging::Preferences,
+    log_preferences_path: PathBuf,
     search_query: String,
     workspace_search: WorkspaceSearch,
     pending_editor_cursor: Option<usize>,
@@ -118,6 +120,8 @@ impl EditorApp {
         ctx.memory_mut(|memory| *memory = Default::default());
         crate::logging::session::attach(ctx);
         let directory_argument = arguments.workspace.as_deref().filter(|p| p.is_dir());
+        let log_preferences_path = crate::logging::config::path().unwrap_or_default();
+        let log_preferences = crate::logging::config::load(&log_preferences_path);
         let (settings, settings_path) = crate::settings::load_workspace(directory_argument)
             .unwrap_or_else(|error| {
                 log::warn!("{error}");
@@ -162,6 +166,7 @@ impl EditorApp {
                 empty
             });
         let mut addons = crate::addons::Addons::default();
+        addons.set_log_levels(&log_preferences.addons);
         addons.sync(settings.workspace.as_deref(), dev_container.runtime());
         addons.set_workspace_storage(settings.workspace.as_deref());
         addons.discover(&settings.addon_enabled);
@@ -223,6 +228,8 @@ impl EditorApp {
             git_ui: crate::git_ui::GitUi::default(),
             addons,
             updates: crate::updates::Updates::new(),
+            log_preferences,
+            log_preferences_path,
             search_query: String::new(),
             workspace_search: Default::default(),
             pending_editor_cursor: None,

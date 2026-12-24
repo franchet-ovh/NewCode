@@ -446,6 +446,7 @@ pub(super) fn prepare(
     manifest: &Manifest,
     context: &Context,
     cancel: &Arc<AtomicBool>,
+    level: crate::logging::Level,
     progress: impl Fn(String),
 ) -> Result<(Command, Context, Handle), String> {
     let runtime: Runtime = context
@@ -476,10 +477,7 @@ pub(super) fn prepare(
     };
     let mut command = runtime.command_with_env(
         "sh",
-        &[(
-            "FOCUS_ADDON_LOG_LEVEL".into(),
-            log::max_level().as_str().into(),
-        )],
+        &[("FOCUS_ADDON_LOG_LEVEL".into(), level.environment_name())],
     );
     command.args(["-c", "home=$(getent passwd \"$(id -u)\" | cut -d: -f6); [ -n \"$home\" ] || home=$HOME; HOME=$home; export HOME; exec \"$@\"", "addon-runner", &executable, "--container-supervisor", &launch]);
     command.current_dir(&directory);

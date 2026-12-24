@@ -31,3 +31,50 @@ fn retirement_drains_full_ui_queues_and_saves_the_final_snapshot_before_unlockin
     );
     super::super::packages::Lease::acquire(directory.parent().unwrap(), "fixture", false).unwrap();
 }
+
+#[test]
+fn restarted_addons_receive_their_selected_log_level() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("addons/fixture");
+    std::fs::create_dir_all(&directory).unwrap();
+    let program = directory.join("program");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\nprintf '%s' \"$FOCUS_ADDON_LOG_LEVEL\" > level.txt\nwhile IFS= read -r line; do case \"$line\" in *shutdown*) exit 0;; esac; done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let manifest = Manifest {
+        id: "fixture".into(),
+        executable: "program".into(),
+        ..Default::default()
+    };
+    let context = Context {
+        generation: 1,
+        storage: root.path().join("data"),
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    for level in [crate::logging::Level::Debug, crate::logging::Level::Warn] {
+        let binding =
+            super::super::packages::Binding::legacy_fixture(&directory, &manifest).unwrap();
+        let process = Process::start_bound(Arc::new(binding), &context, &ctx, level).unwrap();
+        let expected = level.environment_name();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if std::fs::read_to_string(directory.join("level.txt"))
+                .ok()
+                .as_deref()
+                == Some(expected.as_str())
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Addon did not receive selected log level"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        process.stop_now();
+    }
+}

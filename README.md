@@ -521,6 +521,8 @@ cargo run --release -- --log-level debug .
 
 Supported levels are `trace`, `debug`, `info`, `warn`, `error`, and `off`. Both flag forms work before or after the workspace argument, and background launching forwards the chosen level. Invalid levels fail before the GUI launches.
 
+Settings → Logging saves an editor level for the next launch; restart the editor to apply it. The setting is stored in `$XDG_DATA_HOME/focus-editor/logging.toml` rather than in a workspace. An explicit `--log-level` or non-empty `RUST_LOG` takes precedence during that launch. Each add-on’s details also offer a Logging level: **Use editor level**, or an explicit level for that add-on. Saving does not alter the running process; use Restart on the add-on to apply its level.
+
 - **Debug:** discrete editor/file/search/Git actions, terminal lifecycle and resizing, assistant controls, session and request activity. Codex app-server requests, responses, notifications, and approval/user-input replies include their redacted JSON payloads. Long payloads use numbered chunks rather than silently losing their bodies. Rendering frames, editor text contents, terminal input/output, credentials, and OpenCode protocol payloads are excluded.
 - **Info:** important application, workspace, assistant, Dev Container, and session lifecycle events; successful commits, deletion, and path changes.
 - **Warn:** recoverable operation failures, configuration fallbacks, and connection recovery. **Error** records fatal application failure. **Trace** adds low-level event metadata.
