@@ -162,8 +162,8 @@ fn migrate(
         return Ok(());
     }
     let legacy = configuration.workspace.join(".devcontainer/mounted_files");
-    if let Ok(legacy) = legacy.canonicalize() {
-        if mounts.iter().any(|mount| {
+    if let Ok(legacy) = legacy.canonicalize()
+        && mounts.iter().any(|mount| {
             mount["Type"] == "bind"
                 && mount["Destination"] == compose::persistence_target()
                 && mount["Source"].as_str().is_some_and(|source| {
@@ -171,31 +171,31 @@ fn migrate(
                         .canonicalize()
                         .is_ok_and(|source| source == legacy)
                 })
-        }) {
-            // Quiesce legacy writers before copying, including when both trees exist.
+        })
+    {
+        // Quiesce legacy writers before copying, including when both trees exist.
+        run(
+            Command::new("docker").args(["stop", id]),
+            "stop previous container for storage migration",
+        )?;
+        if !root.join(".legacy-imported").exists() {
+            // The old mount may be private to a different container UID.
+            // Docker copies out of stopped containers as the host user.
+            let staged = tempfile::tempdir().map_err(|e| e.to_string())?;
             run(
-                Command::new("docker").args(["stop", id]),
-                "stop previous container for storage migration",
+                Command::new("docker")
+                    .args(["cp", &format!("{id}:{}/.", compose::persistence_target())])
+                    .arg(staged.path()),
+                "copy previous host-backed assistant data",
             )?;
-            if !root.join(".legacy-imported").exists() {
-                // The old mount may be private to a different container UID.
-                // Docker copies out of stopped containers as the host user.
-                let staged = tempfile::tempdir().map_err(|e| e.to_string())?;
-                run(
-                    Command::new("docker")
-                        .args(["cp", &format!("{id}:{}/.", compose::persistence_target())])
-                        .arg(staged.path()),
-                    "copy previous host-backed assistant data",
-                )?;
-                import_tree(staged.path(), root)?;
-                fs::write(
-                    root.join(".legacy-imported"),
-                    b"Imported project storage; original files retained.\n",
-                )
-                .map_err(|e| e.to_string())?;
-            }
-            return Ok(());
+            import_tree(staged.path(), root)?;
+            fs::write(
+                root.join(".legacy-imported"),
+                b"Imported project storage; original files retained.\n",
+            )
+            .map_err(|e| e.to_string())?;
         }
+        return Ok(());
     }
     import_legacy(configuration, root)?;
     if root.join("codex").exists() && root.join("share/opencode").exists() {
